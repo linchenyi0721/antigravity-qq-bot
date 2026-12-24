@@ -1748,9 +1748,12 @@ async function activateSession(loginInfo = {}) {
             get(_t, prop) {
               if (typeof prop !== 'string' || prop === 'then') return undefined;
               if (prop === 'onGroupListUpdate') {
-                return (_updateType, groupList) => {
-                  if (Array.isArray(groupList) && groupList.length > 0) {
-                    groups = normalizeGroups(groupList);
+                return (arg0, arg1) => {
+                  const list = Array.isArray(arg1)
+                    ? arg1
+                    : (Array.isArray(arg0) ? arg0 : (Array.isArray(arg0?.groupList) ? arg0.groupList : []));
+                  if (list.length > 0) {
+                    groups = normalizeGroups(list);
                     reportStatus();
                   }
                 };

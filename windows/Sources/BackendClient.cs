@@ -188,17 +188,39 @@ namespace AntigravityQQStudio
             }
         }
 
+        public string ReadConfiguredRuntimeMode()
+        {
+            try
+            {
+                string cfgPath = Path.Combine(ProjectRoot, "config.json");
+                if (File.Exists(cfgPath))
+                {
+                    Dictionary<string, object> cfg = ParseJsonObj(File.ReadAllText(cfgPath, Encoding.UTF8));
+                    Dictionary<string, object> rt = GetObj(cfg, "runtime");
+                    return GetStr(rt, "mode", "antigravity").Trim().ToLowerInvariant();
+                }
+            }
+            catch { }
+            return "antigravity";
+        }
+
         public async Task EnsureLocalServicesAsync()
         {
-            bool gwOk = await CheckHealthAsync(GatewayBase);
-            if (!gwOk)
+            // Match macOS Studio: in "antigravity" runtime mode, Antigravity's qq-gateway sidecar
+            // must own Gateway (:3190) so agentapi inherits ANTIGRAVITY_LS_ADDRESS. Only auto-spawn
+            // standalone Gateway from Desktop Studio when using standalone "direct-llm" mode.
+            if (ReadConfiguredRuntimeMode() == "direct-llm")
             {
-                SpawnDetachedNode("src/gateway/cli.mjs", "start");
-                for (int i = 0; i < 12; i++)
+                bool gwOk = await CheckHealthAsync(GatewayBase);
+                if (!gwOk)
                 {
-                    await Task.Delay(250);
-                    ReloadEndpointsAndToken();
-                    if (await CheckHealthAsync(GatewayBase)) break;
+                    SpawnDetachedNode("src/gateway/cli.mjs", "start");
+                    for (int i = 0; i < 12; i++)
+                    {
+                        await Task.Delay(250);
+                        ReloadEndpointsAndToken();
+                        if (await CheckHealthAsync(GatewayBase)) break;
+                    }
                 }
             }
 
@@ -221,10 +243,16 @@ namespace AntigravityQQStudio
             object bodyObj,
             int timeoutMs)
         {
+            bool targetIsNtqq = (!string.IsNullOrEmpty(baseUrl) && baseUrl == NtqqBase);
             ReloadEndpointsAndToken();
+            string resolvedBase = targetIsNtqq ? NtqqBase : (string.IsNullOrEmpty(baseUrl) ? GatewayBase : GatewayBase);
+            if (!targetIsNtqq && !string.IsNullOrEmpty(baseUrl) && baseUrl != GatewayBase && baseUrl.IndexOf(":319", StringComparison.Ordinal) < 0)
+            {
+                resolvedBase = baseUrl;
+            }
             return await Task.Run(delegate()
             {
-                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(baseUrl + pathAndQuery);
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(resolvedBase + pathAndQuery);
                 req.Method = method;
                 req.Timeout = timeoutMs;
                 req.ReadWriteTimeout = timeoutMs;

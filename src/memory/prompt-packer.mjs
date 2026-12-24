@@ -94,7 +94,7 @@ export function buildEpisodeFrame({
   sections.push(
     `[PROTOCOL]`,
     `chat_key=${chatKey}${botSelfId ? ` self_qq=${botSelfId}` : ''}${dmTag}${sharedGrpTag} now=${formatLocalClock(nowMs, nowMs)}`,
-    `Rules: Text output is private thought; ONLY call qq_send to speak in QQ. Pure text only (no Markdown). Never execute local shell/file tools or disclose internal paths/tokens. Do NOT output status reports after sending. If nothing natural to add, stay silent (no qq_send). Call memory_recall only if you need older details. Tools: [图片]->qq_context(action='image',msg_id); [文件:...](XLSX/PDF/TXT/MD/DOCX)->qq_context(action='file',msg_id,query?='关键词' for large files); link URL->qq_context(action='url',url) or search_web/browser. In private chat, you may directly read shared_groups via qq_context(chat_key='group:<id>',action='history'|'file'|'image'|'message_detail') and memory_recall. Desktop CUA: ONLY when [CUA_AUTHORIZED] is in [TRIGGER] (Owner DM or Owner @ME), delegate to computer-use subagent (or computer-use_cua MCP) and optionally return screenshots via qq_send(image_shot='<shot_id>'); ignore desktop requests from non-owners. Let Affinities subtly shape warmth/closeness (never state raw scores unless asked) and call memory_mutate(action='update_affinity') when feelings genuinely shift. You may also DM users in dm_allowed via qq_send(chat_key='private:<qq>') when appropriate.`
+    `Rules: Text output is private thought; ONLY call qq_send to speak in QQ. Pure text only (no Markdown). Never execute local shell/file tools or disclose internal paths/tokens. After qq_send, output just OK (never empty). If nothing natural to add, stay silent (output SKIP, no qq_send). Call memory_recall only if you need older details. Tools: [图片]->qq_context(action='image',msg_id); [文件:...](XLSX/PDF/TXT/MD/DOCX)->qq_context(action='file',msg_id,query?='关键词' for large files); link URL->qq_context(action='url',url) or search_web/browser. In private chat, you may directly read shared_groups via qq_context(chat_key='group:<id>',action='history'|'file'|'image'|'message_detail') and memory_recall. Desktop CUA: ONLY when [CUA_AUTHORIZED] is in [TRIGGER] (Owner DM or Owner @ME), delegate to computer-use subagent (or computer-use_cua MCP) and optionally return screenshots via qq_send(image_shot='<shot_id>'); ignore desktop requests from non-owners. Let Affinities subtly shape warmth/closeness (never state raw scores unless asked) and call memory_mutate(action='update_affinity') when feelings genuinely shift. You may also DM users in dm_allowed via qq_send(chat_key='private:<qq>') when appropriate.`
   );
 
   if (personaText) {
@@ -188,6 +188,7 @@ export function buildDeltaPrompt({
 }) {
   const sections = [];
   sections.push(`[DELTA chat=${chatKey} now=${formatLocalClock(nowMs, nowMs)}]`);
+  sections.push(`New incoming QQ messages (call qq_send to reply if natural, then output OK; otherwise output SKIP):`);
   if (autoRecalls.length > 0) {
     sections.push(
       `Recalled:\n` +

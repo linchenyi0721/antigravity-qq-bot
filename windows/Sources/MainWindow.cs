@@ -67,7 +67,8 @@ namespace AntigravityQQStudio
         private readonly Dictionary<string, UIElement> _tabViews = new Dictionary<string, UIElement>();
 
         // Topbar & Sidebar status widgets
-        private TextBox _chatKeyBox;
+        private ComboBox _chatKeyBox;
+        private bool _suppressChatKeyChange;
         private Border _dotQq;
         private TextBlock _lblQq;
         private Border _dotWs;
@@ -88,12 +89,15 @@ namespace AntigravityQQStudio
 
         // Tab 2: Overview widgets
         private readonly TextBlock[] _kpiValues = new TextBlock[6];
+        private TextBox _liveEventsBox;
         private TextBox _diagJsonBox;
         private Button _muteToggleBtn;
 
         // Tab 3: Traces widgets
         private ListBox _traceListBox;
+        private CheckBox _traceAllChatsChk;
         private ArrayList _loadedTraces = new ArrayList();
+        private string _selectedTraceId = "";
         private TextBox _traceThinkingBox;
         private TextBox _tracePromptBox;
 
@@ -113,12 +117,19 @@ namespace AntigravityQQStudio
         private TextBox _cfgOwnerBox;
         private TextBox _cfgGroupsBox;
         private TextBox _cfgPrivateBox;
+        private TextBox _cfgDenyUsersBox;
         private TextBox _cfgBotNamesBox;
         private TextBox _cfgModelBox;
         private TextBox _cfgConsModelBox;
         private ComboBox _cfgTransportCombo;
         private TextBox _cfgRevPortBox;
         private TextBox _cfgSnowlumaBox;
+        private CheckBox _cfgPersonaDrivenChk;
+        private CheckBox _cfgProactiveChk;
+        private TextBox _cfgActiveProbBox;
+        private TextBox _cfgAmbientProbBox;
+        private TextBox _cfgMaxWakesHrBox;
+        private TextBox _cfgMaxSendsMinBox;
         private CheckBox _cfgWebSearchChk;
         private CheckBox _cfgBrowserChk;
         private CheckBox _cfgCuaChk;
@@ -159,7 +170,12 @@ namespace AntigravityQQStudio
 
             _pollTimer = new DispatcherTimer();
             _pollTimer.Interval = TimeSpan.FromSeconds(4);
-            _pollTimer.Tick += async delegate { await RefreshLiveStatusAsync(false); };
+            _pollTimer.Tick += async delegate
+            {
+                await RefreshLiveStatusAsync(false);
+                if (_activeTab == "traces") await LoadTracesAsync();
+                else if (_activeTab == "memory") await LoadMemoryOverviewAsync();
+            };
 
             Loaded += async delegate
             {
@@ -227,6 +243,23 @@ namespace AntigravityQQStudio
                     _trayIcon = null;
                 }
             }
+        }
+
+        public void RequestCleanExit()
+        {
+            _allowRealExit = true;
+            try { Close(); } catch { }
+            if (Application.Current != null)
+            {
+                Application.Current.Shutdown();
+            }
+        }
+
+        public void BringToFront()
+        {
+            Show();
+            if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+            Activate();
         }
 
         private void InitSystemTray()
@@ -527,6 +560,32 @@ namespace AntigravityQQStudio
                     : AuroraPalette.BrushOf(AuroraPalette.TextMuted);
                 kv.Value.FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal;
             }
+            if (key == "overview") { var _ = RefreshLiveStatusAsync(false); }
+            else if (key == "traces") { var _ = LoadTracesAsync(); }
+            else if (key == "memory") { var _ = LoadMemoryOverviewAsync(); }
+            else if (key == "persona") { var _ = LoadPersonaAsync(); }
+            else if (key == "settings") { var _ = LoadConfigAsync(); }
+        }
+
+        private string GetSelectedChatKey()
+        {
+            if (_chatKeyBox == null) return "";
+            return (_chatKeyBox.Text ?? "").Trim();
+        }
+
+        private void SetSelectedChatKey(string ck)
+        {
+            if (_chatKeyBox == null || string.IsNullOrEmpty(ck)) return;
+            _suppressChatKeyChange = true;
+            try
+            {
+                if (!_chatKeyBox.Items.Contains(ck)) _chatKeyBox.Items.Add(ck);
+                _chatKeyBox.Text = ck;
+            }
+            finally
+            {
+                _suppressChatKeyChange = false;
+            }
         }
 
         private Border BuildTopBar()
@@ -549,7 +608,22 @@ namespace AntigravityQQStudio
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 0, 6, 0)
             });
-            _chatKeyBox = MakeInputBox("group:123456789", 195);
+            _chatKeyBox = new ComboBox
+            {
+                Width = 215,
+                IsEditable = true,
+                Text = "group:123456789",
+                FontSize = 12.5,
+                Padding = new Thickness(7, 4, 7, 4)
+            };
+            _chatKeyBox.SelectionChanged += async delegate
+            {
+                if (_suppressChatKeyChange || _chatKeyBox.SelectedItem == null) return;
+                _suppressChatKeyChange = true;
+                _chatKeyBox.Text = _chatKeyBox.SelectedItem.ToString();
+                _suppressChatKeyChange = false;
+                await RefreshAllTabsAsync();
+            };
             left.Children.Add(_chatKeyBox);
 
             Button refreshBtn = MakeButton("刷新数据", false);
@@ -861,11 +935,14 @@ namespace AntigravityQQStudio
             opsBar.Children.Add(_muteToggleBtn);
 
             Button reloadBtn = MakeButton("🔄 刷新诊断快照", false);
-            reloadBtn.Click += async delegate { await RefreshLiveStatusAsync(true); };
+            reloadBtn.Click += async delegate { await RefreshAllTabsAsync(); };
             opsBar.Children.Add(reloadBtn);
             sp.Children.Add(opsBar);
 
-            _diagJsonBox = MakeMultilineBox(360, true);
+            _liveEventsBox = MakeMultilineBox(180, true);
+            sp.Children.Add(MakeCard("⚡ 实时消息收发与模型唤醒事件流", _liveEventsBox));
+
+            _diagJsonBox = MakeMultilineBox(260, true);
             sp.Children.Add(MakeCard("Gateway 运行与记忆引擎实时快照 (/api/status)", _diagJsonBox));
 
             sv.Content = sp;
@@ -881,11 +958,18 @@ namespace AntigravityQQStudio
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
             DockPanel leftDock = new DockPanel();
+            StackPanel leftTop = new StackPanel { Margin = new Thickness(0, 0, 0, 8) };
             Button reloadTracesBtn = MakeButton("刷新回合列表", false);
-            reloadTracesBtn.Margin = new Thickness(0, 0, 0, 8);
             reloadTracesBtn.Click += async delegate { await LoadTracesAsync(); };
-            DockPanel.SetDock(reloadTracesBtn, Dock.Top);
-            leftDock.Children.Add(reloadTracesBtn);
+            leftTop.Children.Add(reloadTracesBtn);
+
+            _traceAllChatsChk = MakeCheck("显示全部会话轨迹");
+            _traceAllChatsChk.IsChecked = true;
+            _traceAllChatsChk.Checked += async delegate { await LoadTracesAsync(); };
+            _traceAllChatsChk.Unchecked += async delegate { await LoadTracesAsync(); };
+            leftTop.Children.Add(_traceAllChatsChk);
+            DockPanel.SetDock(leftTop, Dock.Top);
+            leftDock.Children.Add(leftTop);
 
             _traceListBox = new ListBox
             {
@@ -1007,25 +1091,42 @@ namespace AntigravityQQStudio
             _cfgOwnerBox = AddFormRow(form, 0, "管理员 QQ (ownerQQ)：");
             _cfgGroupsBox = AddFormRow(form, 1, "群聊白名单 (逗号分隔)：");
             _cfgPrivateBox = AddFormRow(form, 2, "私聊白名单 (逗号分隔)：");
-            _cfgBotNamesBox = AddFormRow(form, 3, "机器人昵称触发词：");
-            _cfgModelBox = AddFormRow(form, 4, "主聊天推理模型：");
-            _cfgConsModelBox = AddFormRow(form, 5, "睡眠记忆整理模型：");
+            _cfgDenyUsersBox = AddFormRow(form, 3, "群友黑名单 (屏蔽 QQ 号)：");
+            _cfgBotNamesBox = AddFormRow(form, 4, "机器人昵称触发词：");
+            _cfgModelBox = AddFormRow(form, 5, "主聊天推理模型：");
+            _cfgConsModelBox = AddFormRow(form, 6, "睡眠记忆整理模型：");
 
             form.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             TextBlock trLbl = new TextBlock { Text = "OneBot 传输模式：", Foreground = AuroraPalette.BrushOf(AuroraPalette.TextMuted), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 6, 10, 6) };
-            Grid.SetRow(trLbl, 6); Grid.SetColumn(trLbl, 0); form.Children.Add(trLbl);
+            Grid.SetRow(trLbl, 7); Grid.SetColumn(trLbl, 0); form.Children.Add(trLbl);
             _cfgTransportCombo = new ComboBox { Width = 220, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 6, 0, 6) };
             _cfgTransportCombo.Items.Add("auto");
             _cfgTransportCombo.Items.Add("reverse-ws");
             _cfgTransportCombo.Items.Add("forward-ws");
             _cfgTransportCombo.Items.Add("both");
             _cfgTransportCombo.SelectedIndex = 0;
-            Grid.SetRow(_cfgTransportCombo, 6); Grid.SetColumn(_cfgTransportCombo, 1); form.Children.Add(_cfgTransportCombo);
+            Grid.SetRow(_cfgTransportCombo, 7); Grid.SetColumn(_cfgTransportCombo, 1); form.Children.Add(_cfgTransportCombo);
 
-            _cfgRevPortBox = AddFormRow(form, 7, "反向 WS 监听端口：");
-            _cfgSnowlumaBox = AddFormRow(form, 8, "SnowLuma 目录 (可选)：");
+            _cfgRevPortBox = AddFormRow(form, 8, "反向 WS 监听端口：");
+            _cfgSnowlumaBox = AddFormRow(form, 9, "SnowLuma 目录 (可选)：");
 
-            sp.Children.Add(MakeCard("基础白名单、模型与 OneBot 传输配置", form));
+            sp.Children.Add(MakeCard("基础白名单、群友黑名单、模型与 OneBot 传输配置", form));
+
+            StackPanel socialStack = new StackPanel();
+            _cfgPersonaDrivenChk = MakeCheck("按人格设定自动调节群聊活跃度（取消勾选后，下方手动填写的两个概率立即生效）");
+            _cfgProactiveChk = MakeCheck("允许群里/私聊安静较久后主动搭话 (proactiveEnabled)");
+            socialStack.Children.Add(_cfgPersonaDrivenChk);
+            socialStack.Children.Add(_cfgProactiveChk);
+
+            Grid socialGrid = new Grid { Margin = new Thickness(0, 6, 0, 0) };
+            socialGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(240) });
+            socialGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            _cfgActiveProbBox = AddFormRow(socialGrid, 0, "活跃跟聊概率 (0 ~ 1)：");
+            _cfgAmbientProbBox = AddFormRow(socialGrid, 1, "群闲聊插话概率 (0 ~ 1，0=仅被叫才回)：");
+            _cfgMaxWakesHrBox = AddFormRow(socialGrid, 2, "每小时最大唤醒次数：");
+            _cfgMaxSendsMinBox = AddFormRow(socialGrid, 3, "每分钟最大发送条数 (防刷屏)：");
+            socialStack.Children.Add(socialGrid);
+            sp.Children.Add(MakeCard("群聊回复频率与防刷屏限流控制", socialStack));
 
             StackPanel cuaStack = new StackPanel();
             _cfgWebSearchChk = MakeCheck("允许联网搜索与读取网页链接 (allowWebSearch)");
@@ -1135,7 +1236,7 @@ namespace AntigravityQQStudio
 
         private async Task RefreshLiveStatusAsync(bool verboseToast)
         {
-            string ck = (_chatKeyBox != null ? _chatKeyBox.Text.Trim() : "group:123456789");
+            string ck = GetSelectedChatKey();
 
             // 1. Gateway /api/status
             try
@@ -1143,6 +1244,59 @@ namespace AntigravityQQStudio
                 Dictionary<string, object> st = await _client.RequestJsonAsync(_client.GatewayBase, "/api/status?chatKey=" + Uri.EscapeDataString(ck), "GET", null, 4000);
                 if (BackendClient.GetBool(st, "ok", false))
                 {
+                    ArrayList known = BackendClient.GetList(st, "knownChats");
+                    if (_chatKeyBox != null && known.Count > 0)
+                    {
+                        _suppressChatKeyChange = true;
+                        try
+                        {
+                            for (int i = 0; i < known.Count; i++)
+                            {
+                                string k = known[i] != null ? known[i].ToString() : "";
+                                if (!string.IsNullOrEmpty(k) && !_chatKeyBox.Items.Contains(k))
+                                {
+                                    _chatKeyBox.Items.Add(k);
+                                }
+                            }
+                        }
+                        finally
+                        {
+                            _suppressChatKeyChange = false;
+                        }
+                        string activeCk = BackendClient.GetStr(st, "activeChatKey", "");
+                        if ((string.IsNullOrEmpty(ck) || ck == "group:123456789") && !known.Contains("group:123456789"))
+                        {
+                            string pick = !string.IsNullOrEmpty(activeCk) ? activeCk : known[0].ToString();
+                            SetSelectedChatKey(pick);
+                        }
+                    }
+
+                    if (_liveEventsBox != null)
+                    {
+                        ArrayList evs = BackendClient.GetList(st, "recentEvents");
+                        if (evs.Count == 0)
+                        {
+                            _liveEventsBox.Text = "(当前进程启动后暂无新事件；发送一条 QQ 消息即可在此实时看到收发与唤醒记录)";
+                        }
+                        else
+                        {
+                            StringBuilder evSb = new StringBuilder();
+                            for (int i = evs.Count - 1; i >= 0; i--)
+                            {
+                                Dictionary<string, object> ev = evs[i] as Dictionary<string, object>;
+                                if (ev == null) continue;
+                                double tsMs = BackendClient.GetDouble(ev, "tsMs", 0);
+                                string timeStr = tsMs > 0
+                                    ? new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(tsMs).ToLocalTime().ToString("HH:mm:ss")
+                                    : "--:--:--";
+                                evSb.Append("[").Append(timeStr).Append("] [")
+                                    .Append(BackendClient.GetStr(ev, "type", "event")).Append("] ")
+                                    .AppendLine(BackendClient.GetStr(ev, "summary", ""));
+                            }
+                            _liveEventsBox.Text = evSb.ToString();
+                        }
+                    }
+
                     if (_diagJsonBox != null) _diagJsonBox.Text = BackendClient.PrettyJson(st);
 
                     Dictionary<string, object> ob = BackendClient.GetObj(st, "onebot");
@@ -1427,9 +1581,9 @@ namespace AntigravityQQStudio
             try
             {
                 Dictionary<string, object> body = new Dictionary<string, object>();
-                body["chatKey"] = _chatKeyBox.Text.Trim();
+                body["chatKey"] = GetSelectedChatKey();
                 await _client.RequestJsonAsync(_client.GatewayBase, "/api/memory/consolidate", "POST", body, 60000);
-                await LoadMemoryOverviewAsync();
+                await RefreshAllTabsAsync();
                 ShowToast("睡眠记忆整理已完成");
             }
             catch (Exception ex)
@@ -1442,23 +1596,36 @@ namespace AntigravityQQStudio
         {
             try
             {
-                string ck = Uri.EscapeDataString(_chatKeyBox.Text.Trim());
-                Dictionary<string, object> res = await _client.RequestJsonAsync(_client.GatewayBase, "/api/traces?limit=35&chatKey=" + ck, "GET", null, 5000);
+                bool allChats = (_traceAllChatsChk != null && _traceAllChatsChk.IsChecked == true);
+                string query = "/api/traces?limit=40" + (allChats ? "" : ("&chatKey=" + Uri.EscapeDataString(GetSelectedChatKey())));
+                Dictionary<string, object> res = await _client.RequestJsonAsync(_client.GatewayBase, query, "GET", null, 5000);
                 _loadedTraces = BackendClient.GetList(res, "traces");
                 _traceListBox.Items.Clear();
+                int restoreIdx = 0;
                 for (int i = 0; i < _loadedTraces.Count; i++)
                 {
                     Dictionary<string, object> t = _loadedTraces[i] as Dictionary<string, object>;
                     if (t == null) continue;
+                    string tid = BackendClient.GetStr(t, "id", "");
+                    if (!string.IsNullOrEmpty(_selectedTraceId) && tid == _selectedTraceId) restoreIdx = i;
                     string label = string.Format(
-                        "#{0} [{1}] {2} ({3} tok)",
+                        "#{0} [{1}] {2} · {3} ({4} tok)",
                         BackendClient.GetInt(t, "turnIndex", 1),
                         BackendClient.GetStr(t, "kind", "reply"),
+                        BackendClient.GetStr(t, "chatKey", ""),
                         BackendClient.GetStr(t, "model", ""),
                         BackendClient.GetInt(t, "actualInputTokens", BackendClient.GetInt(t, "estPromptTokens", 0)));
                     _traceListBox.Items.Add(label);
                 }
-                if (_traceListBox.Items.Count > 0) _traceListBox.SelectedIndex = 0;
+                if (_traceListBox.Items.Count > 0)
+                {
+                    _traceListBox.SelectedIndex = restoreIdx;
+                }
+                else
+                {
+                    _traceThinkingBox.Text = "(暂无回合轨迹，发送一条 QQ 消息触发回复后自动展示)";
+                    _tracePromptBox.Text = "";
+                }
             }
             catch { }
         }
@@ -1470,6 +1637,7 @@ namespace AntigravityQQStudio
             Dictionary<string, object> summary = _loadedTraces[idx] as Dictionary<string, object>;
             string id = BackendClient.GetStr(summary, "id", "");
             if (string.IsNullOrEmpty(id)) return;
+            _selectedTraceId = id;
 
             try
             {
@@ -1478,13 +1646,30 @@ namespace AntigravityQQStudio
                 if (tr == null) return;
 
                 StringBuilder tb = new StringBuilder();
+                tb.AppendFormat(
+                    "会话: {0}  |  模型: {1}  |  耗时: {2} ms  |  输入/缓存/输出 Tokens: {3} / {4} / {5}\n\n",
+                    BackendClient.GetStr(tr, "chatKey", ""),
+                    BackendClient.GetStr(tr, "model", ""),
+                    BackendClient.GetInt(tr, "latencyMs", 0),
+                    BackendClient.GetInt(tr, "actualInputTokens", BackendClient.GetInt(tr, "estPromptTokens", 0)),
+                    BackendClient.GetInt(tr, "actualCacheReadTokens", BackendClient.GetInt(tr, "estCachedTokens", 0)),
+                    BackendClient.GetInt(tr, "actualOutputTokens", 0));
+
+                ArrayList sent = BackendClient.GetList(tr, "sentMessages");
+                if (sent.Count > 0)
+                {
+                    tb.AppendLine("=== 已发往 QQ 的回复 ===");
+                    tb.AppendLine(BackendClient.PrettyJson(sent));
+                    tb.AppendLine();
+                }
+
                 ArrayList thoughts = BackendClient.GetList(tr, "thinking");
                 for (int i = 0; i < thoughts.Count; i++)
                 {
                     Dictionary<string, object> s = thoughts[i] as Dictionary<string, object>;
                     if (s != null)
                     {
-                        tb.Append("--- Step #").Append(BackendClient.GetInt(s, "stepIndex", i + 1)).AppendLine(" ---");
+                        tb.Append("--- 思考 Step #").Append(BackendClient.GetInt(s, "stepIndex", i + 1)).AppendLine(" ---");
                         tb.AppendLine(BackendClient.GetStr(s, "thinking", ""));
                         tb.AppendLine();
                     }
@@ -1492,7 +1677,7 @@ namespace AntigravityQQStudio
                 ArrayList calls = BackendClient.GetList(tr, "toolCalls");
                 if (calls.Count > 0)
                 {
-                    tb.AppendLine("=== Tool Calls ===");
+                    tb.AppendLine("=== 工具调用链 (Tool Calls) ===");
                     tb.AppendLine(BackendClient.PrettyJson(calls));
                 }
                 _traceThinkingBox.Text = tb.Length > 0 ? tb.ToString() : "(本轮无显式 CoT 记录)";
@@ -1505,15 +1690,25 @@ namespace AntigravityQQStudio
         {
             try
             {
-                string ck = Uri.EscapeDataString(_chatKeyBox.Text.Trim());
+                string ck = Uri.EscapeDataString(GetSelectedChatKey());
                 Dictionary<string, object> res = await _client.RequestJsonAsync(_client.GatewayBase, "/api/memory/overview?chatKey=" + ck, "GET", null, 5000);
+                string resolvedCk = BackendClient.GetStr(res, "chatKey", "");
+                if (!string.IsNullOrEmpty(resolvedCk) && GetSelectedChatKey() == "group:123456789" && resolvedCk != "group:123456789")
+                {
+                    SetSelectedChatKey(resolvedCk);
+                }
+
                 Dictionary<string, object> cb = BackendClient.GetObj(res, "coreBlocks");
                 _coreGroupBox.Text = BackendClient.GetStr(BackendClient.GetObj(cb, "group_core"), "content", "");
                 _coreNotesBox.Text = BackendClient.GetStr(BackendClient.GetObj(cb, "working_notes"), "content", "");
 
                 StringBuilder sb = new StringBuilder();
                 ArrayList facts = BackendClient.GetList(res, "facts");
-                sb.AppendLine("=== 事实库 (" + facts.Count + ") ===");
+                sb.AppendLine("=== Tier-2 双时态事实库 (" + facts.Count + ") ===");
+                if (facts.Count == 0)
+                {
+                    sb.AppendLine("  (点击右上角「🌙 立即睡眠整理」或满 16 条消息闲置后自动提炼长期事实)");
+                }
                 for (int i = 0; i < facts.Count; i++)
                 {
                     Dictionary<string, object> f = facts[i] as Dictionary<string, object>;
@@ -1524,15 +1719,63 @@ namespace AntigravityQQStudio
                       .AppendLine(BackendClient.GetStr(f, "content", ""));
                 }
 
+                ArrayList affinities = BackendClient.GetList(res, "affinities");
+                sb.AppendLine().AppendLine("=== Tier-3 好感度与情感关系 (" + affinities.Count + ") ===");
+                for (int i = 0; i < affinities.Count; i++)
+                {
+                    Dictionary<string, object> a = affinities[i] as Dictionary<string, object>;
+                    if (a == null) continue;
+                    sb.AppendFormat(
+                        "{0} (u{1}): {2}/100 [{3}] 情绪:{4} · 互动 {5} 次\n",
+                        BackendClient.GetStr(a, "displayName", "成员"),
+                        BackendClient.GetStr(a, "userId", ""),
+                        Math.Round(BackendClient.GetDouble(a, "score", 50)),
+                        BackendClient.GetStr(a, "stage", "亲近"),
+                        BackendClient.GetStr(a, "mood", "平静"),
+                        BackendClient.GetInt(a, "interactionCount", 0));
+                }
+
                 ArrayList members = BackendClient.GetList(res, "members");
-                sb.AppendLine().AppendLine("=== 成员画像 (" + members.Count + ") ===");
+                sb.AppendLine().AppendLine("=== Tier-3 活跃成员画像 (" + members.Count + ") ===");
                 for (int i = 0; i < members.Count; i++)
                 {
                     Dictionary<string, object> m = members[i] as Dictionary<string, object>;
                     if (m == null) continue;
-                    sb.Append(BackendClient.GetStr(m, "displayName", "")).Append(" (").Append(BackendClient.GetStr(m, "userId", "")).Append("): ")
-                      .AppendLine(BackendClient.GetStr(m, "cardText", ""));
+                    string cardTxt = BackendClient.GetStr(m, "cardText", "");
+                    sb.AppendFormat(
+                        "{0} (u{1}, 消息 {2} 条): {3}\n",
+                        BackendClient.GetStr(m, "displayName", ""),
+                        BackendClient.GetStr(m, "userId", ""),
+                        BackendClient.GetInt(m, "msgCount", 0),
+                        string.IsNullOrEmpty(cardTxt) ? "(待睡眠整理生成画像)" : cardTxt);
                 }
+
+                ArrayList slang = BackendClient.GetList(res, "slang");
+                if (slang.Count > 0)
+                {
+                    sb.AppendLine().AppendLine("=== Tier-3 群黑话词典 (" + slang.Count + ") ===");
+                    for (int i = 0; i < slang.Count; i++)
+                    {
+                        Dictionary<string, object> s = slang[i] as Dictionary<string, object>;
+                        if (s == null) continue;
+                        sb.Append(BackendClient.GetStr(s, "term", "")).Append(" => ")
+                          .AppendLine(BackendClient.GetStr(s, "meaning", ""));
+                    }
+                }
+
+                ArrayList recentMsgs = BackendClient.GetList(res, "recentMessages");
+                sb.AppendLine().AppendLine("=== Tier-4 近期工作记忆对话归档 (" + recentMsgs.Count + ") ===");
+                for (int i = 0; i < recentMsgs.Count; i++)
+                {
+                    Dictionary<string, object> rm = recentMsgs[i] as Dictionary<string, object>;
+                    if (rm == null) continue;
+                    bool isSelf = BackendClient.GetBool(rm, "isSelf", false);
+                    string who = isSelf ? "爱音(ME)" : (BackendClient.GetStr(rm, "senderName", "") + "(u" + BackendClient.GetStr(rm, "userId", "") + ")");
+                    sb.Append("[#").Append(BackendClient.GetInt(rm, "seq", i + 1)).Append("] ")
+                      .Append(who).Append(": ")
+                      .AppendLine(BackendClient.GetStr(rm, "content", ""));
+                }
+
                 _factsListBox.Text = sb.ToString();
             }
             catch { }
@@ -1540,7 +1783,7 @@ namespace AntigravityQQStudio
 
         private async Task SaveCoreBlocksAsync()
         {
-            string ck = _chatKeyBox.Text.Trim();
+            string ck = GetSelectedChatKey();
             try
             {
                 Dictionary<string, object> b1 = new Dictionary<string, object>();
@@ -1563,7 +1806,7 @@ namespace AntigravityQQStudio
             try
             {
                 Dictionary<string, object> body = new Dictionary<string, object>();
-                body["chatKey"] = _chatKeyBox.Text.Trim();
+                body["chatKey"] = GetSelectedChatKey();
                 body["query"] = _recallQueryBox.Text.Trim();
                 body["includeRawMessages"] = true;
                 Dictionary<string, object> res = await _client.RequestJsonAsync(_client.GatewayBase, "/api/memory/recall", "POST", body, 6000);
@@ -1582,7 +1825,7 @@ namespace AntigravityQQStudio
             try
             {
                 Dictionary<string, object> body = new Dictionary<string, object>();
-                body["chat_key"] = _chatKeyBox.Text.Trim();
+                body["chat_key"] = GetSelectedChatKey();
                 body["action"] = "upsert_fact";
                 body["kind"] = "fact";
                 body["content"] = txt;
@@ -1662,14 +1905,23 @@ namespace AntigravityQQStudio
 
                 _cfgOwnerBox.Text = BackendClient.GetStr(cfg, "ownerQQ", "");
                 Dictionary<string, object> allow = BackendClient.GetObj(cfg, "allow");
+                Dictionary<string, object> deny = BackendClient.GetObj(cfg, "deny");
                 ArrayList grps = BackendClient.GetList(allow, "groups");
                 _cfgGroupsBox.Text = JoinList(grps);
                 _cfgPrivateBox.Text = JoinList(BackendClient.GetList(allow, "private"));
+                _cfgDenyUsersBox.Text = JoinList(BackendClient.GetList(deny, "users"));
                 _cfgBotNamesBox.Text = JoinList(BackendClient.GetList(cfg, "botNames"));
 
-                if (grps.Count > 0 && _chatKeyBox.Text == "group:123456789")
+                if (grps.Count > 0 && GetSelectedChatKey() == "group:123456789")
                 {
-                    _chatKeyBox.Text = "group:" + grps[0].ToString();
+                    SetSelectedChatKey("group:" + grps[0].ToString());
+                }
+                else if (grps.Count == 0 && GetSelectedChatKey() == "group:123456789")
+                {
+                    string ownerVal = BackendClient.GetStr(cfg, "ownerQQ", "").Trim();
+                    ArrayList privs = BackendClient.GetList(allow, "private");
+                    if (!string.IsNullOrEmpty(ownerVal)) SetSelectedChatKey("private:" + ownerVal);
+                    else if (privs.Count > 0) SetSelectedChatKey("private:" + privs[0].ToString());
                 }
 
                 Dictionary<string, object> rt = BackendClient.GetObj(cfg, "runtime");
@@ -1687,6 +1939,15 @@ namespace AntigravityQQStudio
                 Dictionary<string, object> rev = BackendClient.GetObj(ob, "reverseWs");
                 _cfgRevPortBox.Text = BackendClient.GetInt(rev, "port", 3001).ToString(CultureInfo.InvariantCulture);
                 _cfgSnowlumaBox.Text = BackendClient.GetStr(ob, "snowlumaHomeDir", "");
+
+                Dictionary<string, object> social = BackendClient.GetObj(cfg, "social");
+                Dictionary<string, object> rl = BackendClient.GetObj(social, "rateLimit");
+                _cfgPersonaDrivenChk.IsChecked = BackendClient.GetBool(social, "personaDrivenEngagement", true);
+                _cfgProactiveChk.IsChecked = BackendClient.GetBool(social, "proactiveEnabled", false);
+                _cfgActiveProbBox.Text = BackendClient.GetDouble(social, "activeReplyProbability", 0.35).ToString(CultureInfo.InvariantCulture);
+                _cfgAmbientProbBox.Text = BackendClient.GetDouble(social, "ambientReplyProbability", 0.0).ToString(CultureInfo.InvariantCulture);
+                _cfgMaxWakesHrBox.Text = BackendClient.GetInt(rl, "maxWakesPerHour", 12).ToString(CultureInfo.InvariantCulture);
+                _cfgMaxSendsMinBox.Text = BackendClient.GetInt(rl, "maxSendsPerMinute", 4).ToString(CultureInfo.InvariantCulture);
             }
             catch { }
         }
@@ -1716,6 +1977,9 @@ namespace AntigravityQQStudio
                 allow["groups"] = SplitCsv(_cfgGroupsBox.Text);
                 allow["private"] = SplitCsv(_cfgPrivateBox.Text);
 
+                Dictionary<string, object> deny = new Dictionary<string, object>();
+                deny["users"] = SplitCsv(_cfgDenyUsersBox.Text);
+
                 int revPort = 3001;
                 int.TryParse(_cfgRevPortBox.Text.Trim(), out revPort);
 
@@ -1736,12 +2000,34 @@ namespace AntigravityQQStudio
                 rt["computerUseAllowOwnerGroupAt"] = (_cfgCuaGroupChk.IsChecked == true);
                 rt["keepDisplayAwake"] = (_cfgKeepAwakeChk.IsChecked == true);
 
+                double activeProb = 0.35;
+                double.TryParse(_cfgActiveProbBox.Text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out activeProb);
+                double ambientProb = 0.0;
+                double.TryParse(_cfgAmbientProbBox.Text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out ambientProb);
+                int maxWakesHr = 12;
+                int.TryParse(_cfgMaxWakesHrBox.Text.Trim(), out maxWakesHr);
+                int maxSendsMin = 4;
+                int.TryParse(_cfgMaxSendsMinBox.Text.Trim(), out maxSendsMin);
+
+                Dictionary<string, object> rl = new Dictionary<string, object>();
+                rl["maxWakesPerHour"] = Math.Max(1, maxWakesHr);
+                rl["maxSendsPerMinute"] = Math.Max(1, maxSendsMin);
+
+                Dictionary<string, object> social = new Dictionary<string, object>();
+                social["personaDrivenEngagement"] = (_cfgPersonaDrivenChk.IsChecked == true);
+                social["proactiveEnabled"] = (_cfgProactiveChk.IsChecked == true);
+                social["activeReplyProbability"] = Math.Max(0.0, Math.Min(1.0, activeProb));
+                social["ambientReplyProbability"] = Math.Max(0.0, Math.Min(1.0, ambientProb));
+                social["rateLimit"] = rl;
+
                 Dictionary<string, object> patch = new Dictionary<string, object>();
                 patch["ownerQQ"] = _cfgOwnerBox.Text.Trim();
                 patch["allow"] = allow;
+                patch["deny"] = deny;
                 patch["botNames"] = SplitCsv(_cfgBotNamesBox.Text);
                 patch["onebot"] = ob;
                 patch["runtime"] = rt;
+                patch["social"] = social;
 
                 await _client.RequestJsonAsync(_client.GatewayBase, "/api/config", "POST", patch, 6000);
                 await RefreshLiveStatusAsync(false);
@@ -1758,7 +2044,7 @@ namespace AntigravityQQStudio
             try
             {
                 Dictionary<string, object> body = new Dictionary<string, object>();
-                body["chatKey"] = _chatKeyBox.Text.Trim();
+                body["chatKey"] = GetSelectedChatKey();
                 body["senderName"] = _simSenderBox.Text.Trim();
                 body["content"] = _simInputBox.Text.Trim();
                 body["persist"] = false;

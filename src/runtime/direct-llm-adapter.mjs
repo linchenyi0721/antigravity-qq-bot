@@ -152,6 +152,14 @@ export class DirectLlmRuntimeAdapter {
     const sharedGroupFiles = chatKey.startsWith('private:') && sharedGroups.length > 0 && typeof this.memory.getRecentMediaIndex === 'function'
       ? this.memory.getRecentMediaIndex(sharedGroups, { types: ['file'], limit: 5 })
       : [];
+    const ownerId = String(this.config.ownerQQ || '').trim();
+    const denyPrivate = this.config.deny?.private || [];
+    const allowedDmUsers = [
+      ...new Set([
+        ...(this.config.allow?.private || []),
+        ...(ownerId && !denyPrivate.includes(ownerId) ? [ownerId] : []),
+      ]),
+    ];
     const frame = buildEpisodeFrame({
       chatKey,
       botSelfId,
@@ -162,6 +170,7 @@ export class DirectLlmRuntimeAdapter {
       sharedGroupFiles,
       workingNotes: this.memory.getCoreBlock(chatKey, 'working_notes').content,
       speakerCards: this.memory.getActiveSpeakerCards(chatKey, activeSpeakerIds),
+      allowedDmUsers,
       autoRecalls,
       slangMatches: this.memory.matchSlangInText(
         chatKey.startsWith('private:') && sharedGroups.length > 0 ? [chatKey, ...sharedGroups] : chatKey,

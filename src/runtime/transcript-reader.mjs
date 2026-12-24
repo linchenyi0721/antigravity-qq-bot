@@ -34,22 +34,35 @@ function readJsonlLines(filePath) {
   return out;
 }
 
+function isTurnStartStep(step) {
+  if (!step) return false;
+  if (step.type === 'USER_INPUT') return true;
+  if (
+    step.type === 'SYSTEM_MESSAGE' &&
+    typeof step.content === 'string' &&
+    step.content.includes('[DELTA chat=')
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function sliceTurnSteps(compactSteps, turnIndex = null) {
-  const userIndices = [];
+  const turnIndices = [];
   compactSteps.forEach((s, i) => {
-    if (s.type === 'USER_INPUT') userIndices.push(i);
+    if (isTurnStartStep(s)) turnIndices.push(i);
   });
 
   let startIdx = 0;
   let endIdx = compactSteps.length;
-  if (userIndices.length > 0) {
+  if (turnIndices.length > 0) {
     const requested = turnIndex === null || turnIndex === undefined ? null : Number(turnIndex);
     const slot =
-      requested !== null && Number.isFinite(requested) && requested >= 1 && userIndices.length >= requested
+      requested !== null && Number.isFinite(requested) && requested >= 1 && turnIndices.length >= requested
         ? requested - 1
-        : userIndices.length - 1;
-    startIdx = userIndices[slot];
-    endIdx = slot + 1 < userIndices.length ? userIndices[slot + 1] : compactSteps.length;
+        : turnIndices.length - 1;
+    startIdx = turnIndices[slot];
+    endIdx = slot + 1 < turnIndices.length ? turnIndices[slot + 1] : compactSteps.length;
   }
 
   return compactSteps.slice(startIdx, endIdx);
@@ -149,6 +162,60 @@ export function inspectTurnSubagentState(
     awaitingSpawnFlush,
     awaitingPostWakePlanner,
     allSettled,
+  };
+}
+
+/**
+ * Fallback turn-completion check directly from `transcript.jsonl` when `ANTIGRAVITY_LS_ADDRESS`
+ * is absent (standalone Desktop Studio mode) and `agentapi get-conversation-metadata` omits `runState`.
+ */
+export function inspectTurnCompletionFromTranscript(
+  conversationId,
+  turnIndex = null,
+  { appDataDir = resolveAntigravityAppDataDir() } = {}
+) {
+  const paths = resolveTranscriptPaths(conversationId, appDataDir);
+  const compactSteps = readJsonlLines(paths.compact);
+  if (compactSteps.length === 0) {
+    return { settled: false, reason: 'no_transcript', lastStepIndex: -1 };
+  }
+
+  const turnIndices = [];
+  compactSteps.forEach((s, i) => {
+    if (isTurnStartStep(s)) turnIndices.push(i);
+  });
+  if (turnIndices.length === 0) {
+    return { settled: false, reason: 'no_user_input', lastStepIndex: -1 };
+  }
+
+  const requested = turnIndex === null || turnIndex === undefined ? null : Number(turnIndex);
+  if (requested !== null && Number.isFinite(requested) && requested >= 1 && turnIndices.length < requested) {
+    return { settled: false, reason: 'awaiting_turn_input', lastStepIndex: -1 };
+  }
+
+  const slice = sliceTurnSteps(compactSteps, turnIndex);
+  if (slice.length === 0) {
+    return { settled: false, reason: 'empty_slice', lastStepIndex: -1 };
+  }
+
+  const lastStep = slice[slice.length - 1];
+  const lastStepIndex = typeof lastStep?.step_index === 'number' ? lastStep.step_index : compactSteps.length - 1;
+  const hasToolCalls = Array.isArray(lastStep?.tool_calls) && lastStep.tool_calls.length > 0;
+
+  if (lastStep?.type !== 'PLANNER_RESPONSE' || lastStep?.status !== 'DONE' || hasToolCalls) {
+    return { settled: false, reason: 'in_progress', lastStepIndex };
+  }
+
+  const sub = inspectTurnSubagentState(conversationId, turnIndex, { appDataDir });
+  if (!sub.allSettled) {
+    return { settled: false, reason: 'awaiting_subagents', lastStepIndex, subagentState: sub };
+  }
+
+  return {
+    settled: true,
+    reason: 'planner_done_no_tools',
+    lastStepIndex,
+    spawnedIds: sub.spawnedIds,
   };
 }
 

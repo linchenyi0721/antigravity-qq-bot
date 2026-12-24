@@ -5,10 +5,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createZipBuffer, extractFileContent } from '../src/qq/file-parser.mjs';
+import { isChatAllowed, isUserDenied } from '../src/qq/onebot-http.mjs';
+import { SocialRouter } from '../src/qq/social-router.mjs';
+import { QqBotGateway } from '../src/gateway/index.mjs';
 import { resolveLocalFileUri } from '../src/qq/native-ntqq/onebot-converter.mjs';
 import { detectInstalledWinQQ, ensureWindowsWrapperShim } from '../src/qq/native-ntqq/build-shim.mjs';
 import { NativeNtqqDaemon } from '../src/qq/native-ntqq/daemon.mjs';
-import { resolveWindowsAgentApiTarget } from '../src/runtime/antigravity-adapter.mjs';
+import { AntigravityRuntimeAdapter, resolveWindowsAgentApiTarget } from '../src/runtime/antigravity-adapter.mjs';
+import { CognitiveMemoryEngine } from '../src/memory/engine.mjs';
+import { DEFAULT_CONFIG, deepMerge } from '../src/config.mjs';
 import { syncLagrangeConfig } from '../scripts/init-lagrange.mjs';
 import { installComputerUsePlugin, PROJECT_ROOT, SRC_CUA_DIR } from '../scripts/install-plugin.mjs';
 
@@ -264,3 +269,241 @@ test(
     }
   }
 );
+
+test('isChatAllowed automatically authorizes Owner DM (private:<ownerQQ>) while keeping groups and non-owners fail-closed', () => {
+  const cfg = deepMerge(DEFAULT_CONFIG, {
+    ownerQQ: '100000001',
+    allow: { groups: [], private: [] },
+    deny: { groups: [], private: [] },
+    allowAllWhenEmpty: false,
+  });
+  assert.equal(isChatAllowed(cfg, 'private:100000001'), true);
+  assert.equal(isChatAllowed(cfg, 'private:100000002'), false);
+  assert.equal(isChatAllowed(cfg, 'group:200000001'), false);
+
+  const explicitlyDenied = deepMerge(cfg, {
+    deny: { groups: [], private: ['100000001'] },
+  });
+  assert.equal(isChatAllowed(explicitlyDenied, 'private:100000001'), false);
+});
+
+test('Standalone waitForIdle detects turn completion from transcript.jsonl when agentapi metadata omits runState', async () => {
+  const tmpAppData = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-tx-idle-'));
+  const convId = '11111111-2222-4333-8444-555555555555';
+  const logsDir = path.join(tmpAppData, 'brain', convId, '.system_generated', 'logs');
+  fs.mkdirSync(logsDir, { recursive: true });
+  const compactPath = path.join(logsDir, 'transcript.jsonl');
+
+  const cfg = deepMerge(DEFAULT_CONFIG, {
+    ownerQQ: '100000001',
+    allow: { groups: [], private: [] },
+    _meta: { dbPath: ':memory:', dataDir: tmpAppData, personaPath: '' },
+  });
+  const mem = new CognitiveMemoryEngine(':memory:');
+
+  // Simulate Windows language_server.exe agentapi get-conversation-metadata returning metadata WITHOUT runState
+  const adapter = new AntigravityRuntimeAdapter({
+    config: cfg,
+    memoryEngine: mem,
+    lsAddress: '',
+    csrfToken: '',
+    pollMs: 25,
+    initialGraceMs: 5,
+    execImpl: async (_bin, args) => {
+      if (args[0] === 'get-conversation-metadata') {
+        return {
+          stdout: JSON.stringify({ response: { conversationMetadata: { metadata: { rootConversationId: convId } } } }),
+          stderr: '',
+        };
+      }
+      return { stdout: `${convId}\n`, stderr: '' };
+    },
+  });
+
+  try {
+    // Initially write in-progress turn (USER_INPUT + PLANNER_RESPONSE calling qq_send)
+    fs.writeFileSync(
+      compactPath,
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'hello' }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          tool_calls: [{ name: 'mcp_qq-agent_qq-hub_qq_send', args: { chat_key: 'private:100000001', messages: '在呢' } }],
+        }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+
+    setTimeout(() => {
+      fs.appendFileSync(
+        compactPath,
+        [
+          JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'DONE', content: '{"ok":true}' }),
+          JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', content: '' }),
+        ].join('\n') + '\n',
+        'utf8'
+      );
+    }, 60);
+
+    const res = await adapter.waitForIdle(convId, {
+      timeoutMs: 1500,
+      pollMs: 25,
+      turnIndex: 1,
+      appDataDir: tmpAppData,
+    });
+    assert.equal(res.completed, true);
+    assert.equal(res.state, 'RUN_STATE_IDLE_TRANSCRIPT');
+  } finally {
+    mem.close();
+    fs.rmSync(tmpAppData, { recursive: true, force: true });
+  }
+});
+
+test('AntigravityRuntimeAdapter falls back to non-as-user send-message to reuse the same conversation, and archives on hard failure', async () => {
+  const cfg = deepMerge(DEFAULT_CONFIG, {
+    ownerQQ: '100000001',
+    allow: { groups: [], private: ['100000001'] },
+    runtime: { archiveRetiredEpisodes: true },
+    _meta: { dbPath: ':memory:', dataDir: os.tmpdir(), personaPath: '' },
+  });
+  const mem = new CognitiveMemoryEngine(':memory:');
+  let newConvCount = 0;
+  let plainSendCount = 0;
+  let hardFailPlainSend = false;
+  const archivedIds = [];
+
+  const adapter = new AntigravityRuntimeAdapter({
+    config: cfg,
+    memoryEngine: mem,
+    lsAddress: '127.0.0.1:9',
+    csrfToken: 'mock-tok',
+    fetchImpl: async (url, init) => {
+      if (String(url).endsWith('/UpdateConversation')) {
+        const body = JSON.parse(init.body);
+        if (body?.annotations?.archived) archivedIds.push(body.conversationId);
+        return { ok: true, status: 200, json: async () => ({}) };
+      }
+      return { ok: true, status: 200, json: async () => ({ state: { runState: 'RUN_STATE_IDLE' } }) };
+    },
+    pollMs: 10,
+    initialGraceMs: 2,
+    execImpl: async (_bin, args) => {
+      if (args[0] === 'new-conversation') {
+        newConvCount += 1;
+        return { stdout: `00000000-0000-4000-8000-00000000000${newConvCount}\n`, stderr: '' };
+      }
+      if (args[0] === 'send-message') {
+        if (args.includes('--as-user')) {
+          throw new Error('--as-user can only be used by a sidecar');
+        }
+        if (hardFailPlainSend) {
+          throw new Error('conversation not found');
+        }
+        plainSendCount += 1;
+        return { stdout: '{"response":{"sendMessage":{}}}\n', stderr: '' };
+      }
+      return { stdout: '{"state":{"runState":"RUN_STATE_IDLE"}}', stderr: '' };
+    },
+  });
+
+  try {
+    mem.ingestMessage({ chatKey: 'private:100000001', msgId: '1', userId: '100000001', senderName: 'U', content: 'hi' });
+    const t1 = await adapter.runChatTurn({
+      chatKey: 'private:100000001',
+      recentMessages: mem.getRecentMessages('private:100000001', { limit: 10 }),
+      triggerSummary: 't1',
+    });
+    assert.equal(t1.reusedEpisode, false);
+    assert.equal(newConvCount, 1);
+
+    // Turn 2: --as-user fails, seamlessly falls back to plain send-message & REUSES same conversation!
+    mem.ingestMessage({ chatKey: 'private:100000001', msgId: '2', userId: '100000001', senderName: 'U', content: '继续聊' });
+    const t2 = await adapter.runChatTurn({
+      chatKey: 'private:100000001',
+      recentMessages: mem.getRecentMessages('private:100000001', { limit: 10 }),
+      triggerSummary: 't2',
+    });
+    assert.equal(t2.ok, true);
+    assert.equal(t2.reusedEpisode, true);
+    assert.equal(t2.conversationId, t1.conversationId);
+    assert.equal(newConvCount, 1);
+    assert.equal(plainSendCount, 1);
+
+    // Turn 3: If conversation itself was deleted, archives old conversation & rotates cleanly
+    hardFailPlainSend = true;
+    mem.ingestMessage({ chatKey: 'private:100000001', msgId: '3', userId: '100000001', senderName: 'U', content: '第三句' });
+    const t3 = await adapter.runChatTurn({
+      chatKey: 'private:100000001',
+      recentMessages: mem.getRecentMessages('private:100000001', { limit: 10 }),
+      triggerSummary: 't3',
+    });
+    assert.equal(t3.ok, true);
+    assert.equal(t3.reusedEpisode, false);
+    assert.equal(newConvCount, 2);
+    assert.equal(archivedIds.includes(t1.conversationId), true);
+  } finally {
+    mem.close();
+  }
+});
+
+test('Group member blacklist (deny.users) blocks @mentions, pokes, and DB ingestion from denied QQ IDs while allowing peers', async () => {
+  const cfg = deepMerge(DEFAULT_CONFIG, {
+    ownerQQ: '100000001',
+    allow: { groups: ['200000001'], private: ['100000001', '999999999'] },
+    deny: { groups: [], private: [], users: ['999999999'] },
+    _meta: { dbPath: ':memory:', dataDir: os.tmpdir(), personaPath: '' },
+  });
+
+  assert.equal(isUserDenied(cfg, '999999999'), true);
+  assert.equal(isUserDenied(cfg, '100000002'), false);
+  assert.equal(isChatAllowed(cfg, 'private:999999999'), false);
+  assert.equal(isChatAllowed(cfg, 'group:200000001'), true);
+
+  const mem = new CognitiveMemoryEngine(':memory:');
+  const wakes = [];
+  const router = new SocialRouter({
+    config: cfg,
+    memoryEngine: mem,
+    onWake: (ck, ctx) => wakes.push({ ck, ctx }),
+  });
+
+  // Blacklisted user @mention and poke in whitelisted group are completely ignored
+  const blockedAt = router.handleIncomingMessage({
+    chatKey: 'group:200000001',
+    msgId: 'm1',
+    userId: '999999999',
+    senderName: 'SpamUser',
+    isSelf: false,
+    atSelf: true,
+    content: '@ME 刷屏消息',
+    tsMs: Date.now(),
+  });
+  assert.equal(blockedAt.accepted, false);
+  assert.equal(blockedAt.reason, 'blacklisted_user');
+
+  const blockedPoke = router.handlePoke({
+    chatKey: 'group:200000001',
+    userId: '999999999',
+    targetId: '200000888',
+    targetIsSelf: true,
+    tsMs: Date.now(),
+  });
+  assert.equal(blockedPoke.accepted, false);
+
+  // Normal member in same group still triggers normally
+  const allowedAt = router.handleIncomingMessage({
+    chatKey: 'group:200000001',
+    msgId: 'm2',
+    userId: '100000002',
+    senderName: 'NormalPeer',
+    isSelf: false,
+    atSelf: true,
+    content: '@ME 今天排练几点？',
+    tsMs: Date.now(),
+  });
+  assert.equal(allowedAt.accepted, true);
+  router.stopAll();
+  mem.close();
+});

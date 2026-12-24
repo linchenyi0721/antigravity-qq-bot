@@ -418,7 +418,9 @@ export function renderManagementWebUi(defaultChatKey = 'group:123456789') {
             <label class="muted">允许群白名单（英文逗号分隔，留空拒绝所有群）</label>
             <input id="cfgAllowGroups" class="mt8" placeholder="例如: 123456789, 987654321" />
             <label class="muted mt12" style="display:block">允许私聊白名单（英文逗号分隔）</label>
-            <input id="cfgAllowPrivate" class="mt8" placeholder="留空则不接私聊" />
+            <input id="cfgAllowPrivate" class="mt8" placeholder="留空则仅允许管理员私聊" />
+            <label class="muted mt12" style="display:block">群友黑名单（不回复指定 QQ 号消息，即使群内 @ 也不理会，逗号分隔）</label>
+            <input id="cfgDenyUsers" class="mt8" placeholder="例如: 111111111, 222222222" />
             <div class="row mt12">
               <div style="flex:1">
                 <label class="muted">管理员 QQ (ownerQQ)</label>
@@ -675,8 +677,22 @@ async function refreshAll() {
   document.getElementById('lblModel').textContent = st.runtime?.model || 'gemini-helium-high';
   document.getElementById('lblTransport').textContent = 'mode: ' + (ob.transport || 'auto');
 
+  const knownList = st.knownChats || [];
   const dl = document.getElementById('knownChats');
-  dl.innerHTML = (st.knownChats || []).map((c) => '<option value="' + esc(c) + '"></option>').join('');
+  dl.innerHTML = knownList.map((c) => '<option value="' + esc(c) + '"></option>').join('');
+  const ckInput = document.getElementById('chatKey');
+  if (ckInput && ckInput.value === 'group:123456789' && knownList.length > 0 && !knownList.includes('group:123456789')) {
+    ckInput.value = st.activeChatKey || knownList[0];
+  }
+
+  if (Array.isArray(st.recentEvents) && st.recentEvents.length > 0) {
+    const feedEl = document.getElementById('liveFeed');
+    if (feedEl && feedEl.textContent.includes('等待实时事件')) {
+      feedEl.innerHTML = st.recentEvents.slice().reverse().map((ev) =>
+        '<div class="feed-item"><span class="muted">' + esc(fmtTime(ev.tsMs)) + '</span><span class="tag">' + esc(ev.type) + '</span><span>' + esc(ev.summary) + '</span></div>'
+      ).join('');
+    }
+  }
 
   const mem = st.memory || {};
   const t = mem.telemetry || {};
@@ -1076,6 +1092,7 @@ async function loadSettingsTab() {
   document.getElementById('cfgReverseWsPath').value = c.onebot?.reverseWs?.path || '/onebot/v11/ws';
   document.getElementById('cfgAllowGroups').value = (c.allow?.groups || []).join(', ');
   document.getElementById('cfgAllowPrivate').value = (c.allow?.private || []).join(', ');
+  document.getElementById('cfgDenyUsers').value = (c.deny?.users || []).join(', ');
   document.getElementById('cfgOwnerQQ').value = c.ownerQQ || '';
   document.getElementById('cfgBotNames').value = (c.botNames || []).join(', ');
   document.getElementById('cfgMaxWakesHr').value = c.social?.rateLimit?.maxWakesPerHour ?? 60;
@@ -1096,6 +1113,9 @@ async function saveSettings() {
     allow: {
       groups: splitIds(document.getElementById('cfgAllowGroups').value),
       private: splitIds(document.getElementById('cfgAllowPrivate').value)
+    },
+    deny: {
+      users: splitIds(document.getElementById('cfgDenyUsers').value)
     },
     onebot: {
       transport: document.getElementById('cfgTransport').value,

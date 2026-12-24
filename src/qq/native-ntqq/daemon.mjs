@@ -440,6 +440,12 @@ export class NativeNtqqDaemon {
   }
 
   ensureWorkerStarted({ autoRequestQr = false } = {}) {
+    try {
+      const cfgPath = this.config._meta?.configPath;
+      if (cfgPath && fs.existsSync(cfgPath)) {
+        this.config = loadConfig(cfgPath);
+      }
+    } catch {}
     this.qqInfo = this._detectBackend();
     this.snapshot.engine = this.qqInfo.engine || this.snapshot.engine;
     this.snapshot.available = this.qqInfo.available;

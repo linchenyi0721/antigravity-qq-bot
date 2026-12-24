@@ -25,17 +25,42 @@ if (Test-Path $IconPath) {
         $NeedIconWrite = $false
     }
 }
+$WasRunning = $false
 if (-not $OutExe) {
     $DefaultExe = Join-Path $DistDir "AntigravityQQAgent.exe"
     $OutExe = $DefaultExe
     if (Test-Path $DefaultExe) {
+        $Locked = $false
         try {
             $fsCheck = [System.IO.File]::Open($DefaultExe, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
             $fsCheck.Close()
         } catch {
-            $OutExe = Join-Path $DistDir "AntigravityQQAgent.next.exe"
-            Write-Output "[NOTE] AntigravityQQAgent.exe is currently running; writing updated build to $OutExe"
+            $Locked = $true
         }
+        if ($Locked) {
+            try {
+                $quitEvt = [System.Threading.EventWaitHandle]::OpenExisting("Local\AntigravityQQAgentStudioQuit")
+                [void]$quitEvt.Set()
+                $quitEvt.Close()
+                $WasRunning = $true
+                for ($w = 0; $w -lt 20; $w++) {
+                    Start-Sleep -Milliseconds 120
+                    try {
+                        $fsRetry = [System.IO.File]::Open($DefaultExe, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+                        $fsRetry.Close()
+                        $Locked = $false
+                        break
+                    } catch {}
+                }
+            } catch {}
+            if ($Locked) {
+                throw "AntigravityQQAgent.exe 正在运行中，请先右键右下角系统托盘图标退出后再重新编译。"
+            }
+        }
+    }
+    $StaleNext = Join-Path $DistDir "AntigravityQQAgent.next.exe"
+    if (Test-Path $StaleNext) {
+        Remove-Item -Path $StaleNext -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -129,3 +154,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Write-Output "2. Compiled native Windows Studio executable: $OutExe"
+if ($WasRunning) {
+    Start-Process -FilePath $OutExe
+    Write-Output "3. Relaunched updated AntigravityQQAgent.exe"
+}

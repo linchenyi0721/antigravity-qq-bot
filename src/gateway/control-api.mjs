@@ -67,16 +67,50 @@ export class ControlApiServer {
     return Boolean(this.token) && (headerTok === this.token || queryTok === this.token);
   }
 
+  _defaultChatKey() {
+    const cfg = this.gateway?.config || this.config || {};
+    const knownFromDb = this.gateway?.memory?.listKnownChats?.() || [];
+    if (knownFromDb.length > 0) return knownFromDb[0];
+    if (cfg.allow?.groups?.[0]) return `group:${cfg.allow.groups[0]}`;
+    const ownerId = String(cfg.ownerQQ || '').trim();
+    if (ownerId && !(cfg.deny?.private || []).includes(ownerId)) return `private:${ownerId}`;
+    if (cfg.allow?.private?.[0]) return `private:${cfg.allow.private[0]}`;
+    return 'group:123456789';
+  }
+
+  _isPlaceholderChatKey(ck) {
+    if (ck !== 'group:123456789') return false;
+    const cfg = this.gateway?.config || this.config || {};
+    if ((cfg.allow?.groups || []).includes('123456789')) return false;
+    const knownFromDb = this.gateway?.memory?.listKnownChats?.() || [];
+    return !knownFromDb.includes('group:123456789');
+  }
+
+  _resolveEffectiveChatKey(rawChatKey, { nullWhenUnset = false } = {}) {
+    const trimmed = String(rawChatKey || '').trim();
+    if (!trimmed) return nullWhenUnset ? null : this._defaultChatKey();
+    if (this._isPlaceholderChatKey(trimmed)) {
+      const def = this._defaultChatKey();
+      if (def !== 'group:123456789') return def;
+      return nullWhenUnset ? null : trimmed;
+    }
+    return trimmed;
+  }
+
   async start() {
     const host = this.config.control?.host || '127.0.0.1';
     const port = Number(this.config.control?.port ?? 3190);
-    const defaultGroup = this.config.allow?.groups?.[0] ? `group:${this.config.allow.groups[0]}` : 'group:123456789';
 
     this.server = http.createServer(async (req, res) => {
       const url = new URL(req.url || '/', `http://${host}:${port}`);
 
       if (req.method === 'GET' && url.pathname === '/healthz') {
-        return sendJson(res, 200, { ok: true, service: 'antigravity-qq-gateway' });
+        return sendJson(res, 200, {
+          ok: true,
+          service: 'antigravity-qq-gateway',
+          sidecar: Boolean(process.env.ANTIGRAVITY_LS_ADDRESS),
+          pid: process.pid,
+        });
       }
 
       if (!this._isAuthorized(req, url)) {
@@ -86,12 +120,15 @@ export class ControlApiServer {
       try {
         if (req.method === 'GET' && url.pathname === '/') {
           res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-          res.end(renderManagementWebUi(defaultGroup));
+          res.end(renderManagementWebUi(this._defaultChatKey()));
           return;
         }
 
-        // Live Server-Sent Events feed for WebUI
+        // Live Server-Sent Events feed for WebUI (or JSON snapshot with ?format=json)
         if (req.method === 'GET' && url.pathname === '/api/events') {
+          if (url.searchParams.get('format') === 'json') {
+            return sendJson(res, 200, { ok: true, events: this.recentEvents.slice(-50) });
+          }
           res.writeHead(200, {
             'content-type': 'text/event-stream; charset=utf-8',
             'cache-control': 'no-cache',
@@ -106,7 +143,8 @@ export class ControlApiServer {
         }
 
         if (req.method === 'GET' && url.pathname === '/api/status') {
-          const chatKey = url.searchParams.get('chatKey') || null;
+          const rawCk = url.searchParams.get('chatKey');
+          const chatKey = rawCk ? this._resolveEffectiveChatKey(rawCk) : null;
           return sendJson(res, 200, this.gateway.getStatusSnapshot(chatKey));
         }
 
@@ -179,11 +217,11 @@ export class ControlApiServer {
 
         // Turn traces (Thinking Process + Exact Prompt Context + Tool Calls)
         if (req.method === 'GET' && url.pathname === '/api/traces') {
-          const chatKey = url.searchParams.get('chatKey') || null;
+          const chatKey = this._resolveEffectiveChatKey(url.searchParams.get('chatKey'), { nullWhenUnset: true });
           const kind = url.searchParams.get('kind') || null;
           const limit = Number(url.searchParams.get('limit')) || 40;
           const traces = this.gateway.memory.listTurnTraces({ chatKey, kind, limit });
-          return sendJson(res, 200, { ok: true, traces });
+          return sendJson(res, 200, { ok: true, chatKey, traces });
         }
 
         if (req.method === 'GET' && url.pathname.startsWith('/api/traces/')) {
@@ -194,9 +232,9 @@ export class ControlApiServer {
             : sendJson(res, 404, { ok: false, error: 'Trace not found' });
         }
 
-        // Full Memory Inspector overview
+        // Full Memory Inspector overview (all 4 cognitive tiers)
         if (req.method === 'GET' && url.pathname === '/api/memory/overview') {
-          const chatKey = url.searchParams.get('chatKey') || defaultGroup;
+          const chatKey = this._resolveEffectiveChatKey(url.searchParams.get('chatKey'));
           const includeHistorical = url.searchParams.get('includeHistorical') !== '0';
           return sendJson(res, 200, {
             ok: true,
@@ -210,6 +248,7 @@ export class ControlApiServer {
             slang: this.gateway.memory.listSlang(chatKey, 80),
             affinities: this.gateway.memory.listAffinities(50),
             affinityEvents: this.gateway.memory.listAffinityEvents(null, 20),
+            recentMessages: this.gateway.memory.getRecentMessages(chatKey, { limit: 20 }),
           });
         }
 
@@ -276,7 +315,7 @@ export class ControlApiServer {
         // Dry-run Context Assembly Simulator (0 LLM tokens!)
         if (req.method === 'POST' && url.pathname === '/api/simulator/preview') {
           const body = JSON.parse((await readBody(req)) || '{}');
-          const chatKey = String(body.chatKey || defaultGroup);
+          const chatKey = this._resolveEffectiveChatKey(body.chatKey);
           const nowMs = Date.now();
           const mockMsg = {
             seq: 999999,
@@ -343,7 +382,7 @@ export class ControlApiServer {
 
         if (req.method === 'POST' && url.pathname === '/api/memory/recall') {
           const body = JSON.parse((await readBody(req)) || '{}');
-          const ck = String(body.chat_key || body.chatKey || defaultGroup);
+          const ck = this._resolveEffectiveChatKey(body.chat_key || body.chatKey);
           const dmUid = ck.startsWith('private:') ? ck.slice('private:'.length) : '';
           const extraScopes = dmUid && typeof this.gateway.memory.resolveSharedGroupsForUser === 'function'
             ? this.gateway.memory.resolveSharedGroupsForUser(dmUid, this.gateway.config.allow?.groups || [], { ownerQQ: this.gateway.config.ownerQQ })
@@ -363,13 +402,20 @@ export class ControlApiServer {
 
         if (req.method === 'POST' && url.pathname === '/api/memory/mutate') {
           const body = JSON.parse((await readBody(req)) || '{}');
+          if (body.chat_key) body.chat_key = this._resolveEffectiveChatKey(body.chat_key);
+          if (body.chatKey) body.chatKey = this._resolveEffectiveChatKey(body.chatKey);
+          // Accept `block` alias from Windows Desktop Studio alongside `block_name`
+          if (body.action === 'set_core_block' && body.block && !body.block_name) {
+            body.block_name = body.block;
+          }
           const out = await this.gateway.handleMemoryMutate(body);
           return sendJson(res, 200, out);
         }
 
         if (req.method === 'POST' && url.pathname === '/api/memory/consolidate') {
           const body = JSON.parse((await readBody(req)) || '{}');
-          const out = await this.gateway.triggerConsolidation(body.chatKey || null, { force: true });
+          const targetCk = this._resolveEffectiveChatKey(body.chatKey, { nullWhenUnset: true });
+          const out = await this.gateway.triggerConsolidation(targetCk, { force: true });
           return sendJson(res, 200, out);
         }
 
@@ -437,6 +483,16 @@ export class ControlApiServer {
             watchUserIds: body.watch_user_ids,
           });
           return sendJson(res, 200, out);
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/shutdown') {
+          sendJson(res, 200, { ok: true, shuttingDown: true, pid: process.pid });
+          setTimeout(() => {
+            this.gateway.stop()
+              .then(() => process.exit(0))
+              .catch(() => process.exit(0));
+          }, 80).unref?.();
+          return;
         }
 
         return sendJson(res, 404, { ok: false, error: 'Not found' });

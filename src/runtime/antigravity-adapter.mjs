@@ -11,7 +11,13 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { buildDeltaPrompt, buildEpisodeFrame } from '../memory/prompt-packer.mjs';
 import { estimateTokens } from '../memory/tokenizer.mjs';
-import { extractTurnTranscript, inspectTurnSubagentState, parsePromptSections } from './transcript-reader.mjs';
+import {
+  extractTurnTranscript,
+  inspectTurnCompletionFromTranscript,
+  inspectTurnSubagentState,
+  parsePromptSections,
+  resolveTranscriptPaths,
+} from './transcript-reader.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -113,6 +119,7 @@ export class AntigravityRuntimeAdapter {
     };
     // Tracks highest ingested seq already delivered into each active episode
     this.episodeLastSeq = new Map();
+    this._asUserSupported = null;
   }
 
   async _runAgentApi(args, { timeoutMs = 30_000 } = {}) {
@@ -175,11 +182,29 @@ export class AntigravityRuntimeAdapter {
   }
 
   async _sendMessage({ conversationId, prompt, model, title }) {
-    const args = ['send-message', '--as-user'];
-    if (model) args.push(`--model=${model}`);
-    if (title) args.push(`--title=${title}`);
-    args.push(String(conversationId), prompt);
-    await this._runAgentApi(args);
+    if (this._asUserSupported !== false) {
+      const args = ['send-message', '--as-user'];
+      if (model) args.push(`--model=${model}`);
+      if (title) args.push(`--title=${title}`);
+      args.push(String(conversationId), prompt);
+      try {
+        await this._runAgentApi(args);
+        this._asUserSupported = true;
+        return { asUser: true };
+      } catch (err) {
+        const msg = String(err?.stdout || err?.stderr || err?.message || err);
+        if (!/--as-user|only be used by a sidecar|Command failed/i.test(msg)) {
+          throw err;
+        }
+        this._asUserSupported = false;
+      }
+    }
+
+    const fallbackArgs = ['send-message'];
+    if (title) fallbackArgs.push(`--title=${title}`);
+    fallbackArgs.push(String(conversationId), prompt);
+    await this._runAgentApi(fallbackArgs);
+    return { asUser: false };
   }
 
   async _queryRunState(targetConvId) {
@@ -236,13 +261,65 @@ export class AntigravityRuntimeAdapter {
     const inspectOpts = appDataDir ? { appDataDir } : {};
     const idleSubagentStrikes = new Map();
     let subagentWaitPolls = 0;
+    let lastTranscriptStepIdx = -1;
+    let transcriptSettledStrikes = 0;
 
     while (Date.now() - start < timeoutMs) {
       const state = await this._queryRunState(conversationId);
       if (state === 'POLL_ERROR') {
         return { completed: false, state: 'POLL_ERROR', elapsedMs: Date.now() - start };
       }
+      if (state === 'UNKNOWN') {
+        const txDone = inspectTurnCompletionFromTranscript(conversationId, turnIndex, inspectOpts);
+        if (txDone.settled) {
+          if (txDone.lastStepIndex === lastTranscriptStepIdx) {
+            transcriptSettledStrikes += 1;
+          } else {
+            lastTranscriptStepIdx = txDone.lastStepIndex;
+            transcriptSettledStrikes = 1;
+          }
+          if (transcriptSettledStrikes >= 2) {
+            return {
+              completed: true,
+              state: 'RUN_STATE_IDLE_TRANSCRIPT',
+              elapsedMs: Date.now() - start,
+              subagentIds: txDone.spawnedIds || [],
+            };
+          }
+        } else {
+          transcriptSettledStrikes = 0;
+          lastTranscriptStepIdx = -1;
+          if (txDone.subagentState && !txDone.subagentState.allSettled) {
+            try {
+              onSubagentWait?.({
+                pendingSubagentIds: txDone.subagentState.pendingSubagentIds,
+                spawnedIds: txDone.subagentState.spawnedIds,
+                elapsedMs: Date.now() - start,
+              });
+            } catch {}
+          }
+        }
+      }
       if (state === 'RUN_STATE_IDLE') {
+        if (turnIndex !== null && Number(turnIndex) >= 2) {
+          const txPaths = resolveTranscriptPaths(conversationId, inspectOpts.appDataDir);
+          if (fs.existsSync(txPaths.compact)) {
+            const txCheck = inspectTurnCompletionFromTranscript(conversationId, turnIndex, inspectOpts);
+            if (!txCheck.settled) {
+              if (txCheck.subagentState && !txCheck.subagentState.allSettled) {
+                try {
+                  onSubagentWait?.({
+                    pendingSubagentIds: txCheck.subagentState.pendingSubagentIds,
+                    spawnedIds: txCheck.subagentState.spawnedIds,
+                    elapsedMs: Date.now() - start,
+                  });
+                } catch {}
+              }
+              await new Promise((r) => setTimeout(r, pollMs));
+              continue;
+            }
+          }
+        }
         const sub = inspectTurnSubagentState(conversationId, turnIndex, inspectOpts);
         if (sub.allSettled) {
           return { completed: true, state, elapsedMs: Date.now() - start, subagentIds: sub.spawnedIds };
@@ -351,6 +428,13 @@ export class AntigravityRuntimeAdapter {
       const expired = nowMs - activeEp.lastActiveMs > idleMs;
       const turnCapHit = activeEp.turnCount >= maxTurns;
       const coreChanged = activeEp.frozenCoreHash !== coreHash;
+      if (!expired && !turnCapHit && !coreChanged && !this.episodeLastSeq.has(activeEp.id)) {
+        // Recover watermark across Gateway restarts so an active episode conversation continues seamlessly
+        const priorMsgs = recentMessages.filter((m) => m.isSelf || (Number(m.tsMs) > 0 && Number(m.tsMs) <= activeEp.lastActiveMs + 1500));
+        if (priorMsgs.length > 0) {
+          this.episodeLastSeq.set(activeEp.id, priorMsgs[priorMsgs.length - 1].seq);
+        }
+      }
       const hasDeliveredSeq = this.episodeLastSeq.has(activeEp.id);
       if (!expired && !turnCapHit && !coreChanged && hasDeliveredSeq) {
         reuseEpisode = activeEp;
@@ -381,84 +465,100 @@ export class AntigravityRuntimeAdapter {
       });
 
       const turnIdx = reuseEpisode.turnCount + 1;
-      await this._sendMessage({
-        conversationId: reuseEpisode.conversationId,
-        prompt: delta.text,
-        model,
-      });
-      const waitRes = await this.waitForIdle(reuseEpisode.conversationId, {
-        timeoutMs: Number(this.config.runtime.turnTimeoutMs) || 180_000,
-        turnIndex: turnIdx,
-        onSubagentWait,
-        appDataDir,
-      });
+      let sentDeltaOk = false;
+      try {
+        await this._sendMessage({
+          conversationId: reuseEpisode.conversationId,
+          prompt: delta.text,
+          model,
+        });
+        sentDeltaOk = true;
+      } catch (err) {
+        const retiredConvId = reuseEpisode.conversationId;
+        this.logger(
+          `[WARN] Episode reuse send-message failed for ${retiredConvId} (${String(err?.message ?? err).slice(0, 180)}); archiving & rotating to fresh episode.`
+        );
+        this.memory.retireEpisode(reuseEpisode.id, { status: 'archived', nowMs });
+        this.episodeLastSeq.delete(reuseEpisode.id);
+        reuseEpisode = null;
+        await this.archiveConversation(retiredConvId);
+      }
 
-      this.memory.bumpEpisodeTurn(reuseEpisode.id, { deltaTokensEst: delta.tokensEst, nowMs: Date.now() });
-      this.episodeLastSeq.set(reuseEpisode.id, latestSeq);
+      if (sentDeltaOk && reuseEpisode) {
+        const waitRes = await this.waitForIdle(reuseEpisode.conversationId, {
+          timeoutMs: Number(this.config.runtime.turnTimeoutMs) || 180_000,
+          turnIndex: turnIdx,
+          onSubagentWait,
+          appDataDir,
+        });
 
-      const cachedPrefix = reuseEpisode.promptTokensEst + this.toolSchemaTokensEst;
-      const latencyMs = Date.now() - startMs;
-      const transcript = extractTurnTranscript(
-        reuseEpisode.conversationId,
-        turnIdx,
-        appDataDir ? { appDataDir } : {}
-      );
-      const effectivePromptTok = transcript.found && transcript.totals
-        ? transcript.totals.inputTokens
-        : delta.tokensEst;
-      const effectiveCacheTok = transcript.found && transcript.totals
-        ? transcript.totals.cacheReadTokens
-        : cachedPrefix;
+        this.memory.bumpEpisodeTurn(reuseEpisode.id, { deltaTokensEst: delta.tokensEst, nowMs: Date.now() });
+        this.episodeLastSeq.set(reuseEpisode.id, latestSeq);
 
-      const traceId = this.memory.saveTurnTrace({
-        chatKey,
-        episodeId: reuseEpisode.id,
-        conversationId: reuseEpisode.conversationId,
-        kind: 'reply',
-        turnIndex: turnIdx,
-        reusedEpisode: true,
-        model: transcript.model || model,
-        triggerSummary,
-        promptSent: delta.text,
-        promptSections: parsePromptSections(delta.text),
-        thinking: transcript.thinkingSteps,
-        toolCalls: transcript.toolCalls,
-        sentMessages: transcript.sentMessages,
-        actualInputTokens: transcript.found ? transcript.totals?.inputTokens : null,
-        actualCacheReadTokens: transcript.found ? transcript.totals?.cacheReadTokens : null,
-        actualOutputTokens: transcript.found ? transcript.totals?.outputTokens : null,
-        estPromptTokens: delta.tokensEst,
-        estCachedTokens: cachedPrefix,
-        latencyMs,
-        tsMs: Date.now(),
-      });
+        const cachedPrefix = reuseEpisode.promptTokensEst + this.toolSchemaTokensEst;
+        const latencyMs = Date.now() - startMs;
+        const transcript = extractTurnTranscript(
+          reuseEpisode.conversationId,
+          turnIdx,
+          appDataDir ? { appDataDir } : {}
+        );
+        const effectivePromptTok = transcript.found && transcript.totals
+          ? transcript.totals.inputTokens
+          : delta.tokensEst;
+        const effectiveCacheTok = transcript.found && transcript.totals
+          ? transcript.totals.cacheReadTokens
+          : cachedPrefix;
 
-      this.memory.recordTelemetry({
-        chatKey,
-        kind: 'reply',
-        episodeId: reuseEpisode.id,
-        turnIndex: turnIdx,
-        model: transcript.model || model,
-        promptTokensEst: effectivePromptTok,
-        deltaTokensEst: delta.tokensEst,
-        cachedPrefixTokensEst: effectiveCacheTok,
-        toolSchemaTokensEst: this.toolSchemaTokensEst,
-        latencyMs,
-        tsMs: Date.now(),
-      });
+        const traceId = this.memory.saveTurnTrace({
+          chatKey,
+          episodeId: reuseEpisode.id,
+          conversationId: reuseEpisode.conversationId,
+          kind: 'reply',
+          turnIndex: turnIdx,
+          reusedEpisode: true,
+          model: transcript.model || model,
+          triggerSummary,
+          promptSent: delta.text,
+          promptSections: parsePromptSections(delta.text),
+          thinking: transcript.thinkingSteps,
+          toolCalls: transcript.toolCalls,
+          sentMessages: transcript.sentMessages,
+          actualInputTokens: transcript.found ? transcript.totals?.inputTokens : null,
+          actualCacheReadTokens: transcript.found ? transcript.totals?.cacheReadTokens : null,
+          actualOutputTokens: transcript.found ? transcript.totals?.outputTokens : null,
+          estPromptTokens: delta.tokensEst,
+          estCachedTokens: cachedPrefix,
+          latencyMs,
+          tsMs: Date.now(),
+        });
 
-      return {
-        ok: true,
-        traceId,
-        reusedEpisode: true,
-        episodeId: reuseEpisode.id,
-        conversationId: reuseEpisode.conversationId,
-        turnIndex: turnIdx,
-        deltaTokensEst: delta.tokensEst,
-        cachedPrefixTokensEst: effectiveCacheTok,
-        transcriptFound: transcript.found,
-        waitRes,
-      };
+        this.memory.recordTelemetry({
+          chatKey,
+          kind: 'reply',
+          episodeId: reuseEpisode.id,
+          turnIndex: turnIdx,
+          model: transcript.model || model,
+          promptTokensEst: effectivePromptTok,
+          deltaTokensEst: delta.tokensEst,
+          cachedPrefixTokensEst: effectiveCacheTok,
+          toolSchemaTokensEst: this.toolSchemaTokensEst,
+          latencyMs,
+          tsMs: Date.now(),
+        });
+
+        return {
+          ok: true,
+          traceId,
+          reusedEpisode: true,
+          episodeId: reuseEpisode.id,
+          conversationId: reuseEpisode.conversationId,
+          turnIndex: turnIdx,
+          deltaTokensEst: delta.tokensEst,
+          cachedPrefixTokensEst: effectiveCacheTok,
+          transcriptFound: transcript.found,
+          waitRes,
+        };
+      }
     }
 
     // Branch B: Fresh episode with frozen Tier-1 core memory & selective speaker cards
@@ -513,6 +613,15 @@ export class AntigravityRuntimeAdapter {
       4
     );
 
+    const ownerId = String(this.config.ownerQQ || '').trim();
+    const denyPrivate = this.config.deny?.private || [];
+    const allowedDmUsers = [
+      ...new Set([
+        ...(this.config.allow?.private || []),
+        ...(ownerId && !denyPrivate.includes(ownerId) ? [ownerId] : []),
+      ]),
+    ];
+
     const frame = buildEpisodeFrame({
       chatKey,
       botSelfId,
@@ -524,7 +633,7 @@ export class AntigravityRuntimeAdapter {
       workingNotes,
       speakerCards,
       affinities,
-      allowedDmUsers: this.config.allow?.private || [],
+      allowedDmUsers,
       autoRecalls,
       slangMatches,
       recentMessages,
@@ -616,6 +725,8 @@ export class AntigravityRuntimeAdapter {
       turnIndex: 1,
       frameTokensEst: frame.tokensEst,
       usedProfile: created.usedProfile,
+      sentCount: transcript.sentMessages?.length || 0,
+      toolCallCount: transcript.toolCalls?.length || 0,
       transcriptFound: transcript.found,
       waitRes,
     };

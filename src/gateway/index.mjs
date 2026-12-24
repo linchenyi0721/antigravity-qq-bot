@@ -18,7 +18,7 @@ import { derivePersonaSocialProfile } from '../qq/persona-profile.mjs';
 import { CognitiveMemoryEngine } from '../memory/engine.mjs';
 import { buildConsolidationPrompt, runHeuristicConsolidation } from '../memory/consolidator.mjs';
 import { discoverSnowLumaConnection } from '../qq/snowluma-discovery.mjs';
-import { isChatAllowed, SafeOneBotHttpClient } from '../qq/onebot-http.mjs';
+import { isChatAllowed, isUserDenied, SafeOneBotHttpClient } from '../qq/onebot-http.mjs';
 import { buildCleanSubprocessEnv, extractFileContent } from '../qq/file-parser.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -172,6 +172,7 @@ export class QqBotGateway {
     this._started = false;
     this._cuaStatusCache = null;
     this._cuaStatusCacheAtMs = 0;
+    this._whitelistNoticeAtMs = new Map();
 
     this.reloadPersonaProfile();
     this._bindTransportEvents(this.onebotWs, 'forward-ws');
@@ -201,7 +202,13 @@ export class QqBotGateway {
     });
 
     emitter.on('message', (evt) => {
-      if (!isChatAllowed(this.config, evt.chatKey)) return;
+      if (!isChatAllowed(this.config, evt.chatKey)) {
+        if (!evt.isSelf) this._notifyWhitelistBlocked(evt.chatKey);
+        return;
+      }
+      if (!evt.isSelf && isUserDenied(this.config, evt.userId)) {
+        return;
+      }
       if (emitter.selfId && !this.selfInfo.userId) {
         this.selfInfo.userId = String(emitter.selfId);
       }
@@ -255,9 +262,29 @@ export class QqBotGateway {
     });
 
     emitter.on('poke', (evt) => {
-      if (!isChatAllowed(this.config, evt.chatKey)) return;
+      if (!isChatAllowed(this.config, evt.chatKey)) {
+        if (!evt.isSelf) this._notifyWhitelistBlocked(evt.chatKey);
+        return;
+      }
+      if (!evt.isSelf && isUserDenied(this.config, evt.userId)) {
+        return;
+      }
       this.router.handlePoke(evt);
     });
+  }
+
+  _notifyWhitelistBlocked(chatKey) {
+    const ck = String(chatKey || '').trim();
+    if (!ck) return;
+    const now = Date.now();
+    const prev = this._whitelistNoticeAtMs.get(ck) || 0;
+    if (now - prev < 30_000) return;
+    this._whitelistNoticeAtMs.set(ck, now);
+    const hint = ck.startsWith('group:')
+      ? `[${ck}] 收到消息但该群不在允许群白名单中，已忽略（可在「模型与系统配置」添加群号）`
+      : `[${ck}] 收到私聊但该账号不在私聊白名单中，已忽略（可在「模型与系统配置」添加 QQ 号或设为管理员 QQ）`;
+    this.logger(hint);
+    this.controlServer?.publishEvent('whitelist_blocked', hint, { chatKey: ck });
   }
 
   reloadPersonaProfile({ retireActiveEpisodes = false } = {}) {
@@ -282,6 +309,7 @@ export class QqBotGateway {
     if (patch?.ownerQQ !== undefined) delete process.env.QQ_BOT_OWNER_QQ;
     if (patch?.allow?.groups !== undefined) delete process.env.QQ_BOT_ALLOW_GROUPS;
     if (patch?.allow?.private !== undefined) delete process.env.QQ_BOT_ALLOW_PRIVATE;
+    if (patch?.deny?.users !== undefined) delete process.env.QQ_BOT_DENY_USERS;
     if (patch?.onebot?.transport !== undefined) delete process.env.QQ_BOT_ONEBOT_TRANSPORT;
     if (patch?.runtime?.model !== undefined) delete process.env.QQ_BOT_MODEL;
     if (patch?.runtime?.consolidatorModel !== undefined) delete process.env.QQ_BOT_CONSOLIDATOR_MODEL;
@@ -556,6 +584,11 @@ export class QqBotGateway {
       const summary = `[${chatKey}] 回合完成 (reused=${res.reusedEpisode} turn=#${res.turnIndex || 1} deltaTok=${res.deltaTokensEst ?? res.frameTokensEst ?? 0} cacheTok=${res.cachedPrefixTokensEst ?? 0})`;
       this.logger(summary);
       this.controlServer.publishEvent('turn_done', summary, { traceId: res.traceId });
+      if (this.config.runtime?.mode === 'antigravity' && res.usedProfile === false && (res.sentCount ?? 0) === 0) {
+        const pluginWarn = `[${chatKey}] Antigravity 尚未启用 QQ Agent 插件（会话未挂载 qq_send 工具，消息无法发回 QQ）— 请在 Antigravity -> Plugins -> Installed 中开启 QQ Agent (Memory-First)！`;
+        this.logger(`[WARN] ${pluginWarn}`);
+        this.controlServer.publishEvent('plugin_not_enabled', pluginWarn, { chatKey, conversationId: res.conversationId });
+      }
     } catch (err) {
       this.logger(`Turn failed (${chatKey}): ${err?.message ?? err}`);
       this.controlServer.publishEvent('turn_error', `[${chatKey}] 回合出错: ${err?.message ?? err}`);
@@ -979,10 +1012,13 @@ export class QqBotGateway {
   }
 
   getStatusSnapshot(chatKey = null) {
+    const ownerId = String(this.config.ownerQQ || '').trim();
+    const denyPrivate = this.config.deny?.private || [];
     const known = new Set([
       ...this.memory.listKnownChats(),
       ...(this.config.allow?.groups || []).map((g) => `group:${g}`),
       ...(this.config.allow?.private || []).map((p) => `private:${p}`),
+      ...(ownerId && !denyPrivate.includes(ownerId) ? [`private:${ownerId}`] : []),
     ]);
     return {
       ok: true,
@@ -1012,6 +1048,8 @@ export class QqBotGateway {
         keepAwakeActive: Boolean(this.keepAwakeProc && !this.keepAwakeProc.killed && this.keepAwakeProc.exitCode === null),
       },
       knownChats: [...known],
+      activeChatKey: chatKey || [...known][0] || null,
+      recentEvents: (this.controlServer?.recentEvents || []).slice(-35),
       router: this.router.snapshot(),
       memory: this.memory.getStats(chatKey),
       control: this.controlEndpoint,
@@ -1063,6 +1101,19 @@ export class QqBotGateway {
     }
     this._started = true;
     this._syncKeepDisplayAwake();
+    // Cleanly archive any previously retired episodes that missed archiving on an earlier error/restart
+    if (this.config.runtime?.archiveRetiredEpisodes !== false && typeof this.runtime?.archiveConversation === 'function') {
+      try {
+        const retiredRows = this.memory.db
+          .prepare(`SELECT conversation_id FROM episodes WHERE status = 'archived' ORDER BY retired_ms DESC LIMIT 12`)
+          .all();
+        for (const r of retiredRows) {
+          if (r?.conversation_id) {
+            void this.runtime.archiveConversation(r.conversation_id).catch(() => {});
+          }
+        }
+      } catch {}
+    }
     if (useReverse) {
       this.reverseWsEndpoint = await this.reverseWs.start();
       this.logger(
