@@ -9,6 +9,7 @@ import {
   loadOrCreateControlToken,
   loadPersonaRaw,
   loadPersonaText,
+  PROJECT_ROOT,
   readJsonSafe,
   resolveOneBotTransport,
   saveUserConfigPatch,
@@ -31,8 +32,36 @@ const SAFE_OPEN_EXTS = new Set([
 
 const BLOCKED_OPEN_APPS = new Set([
   'terminal', 'iterm', 'iterm2', 'script editor', 'automator',
-  'keychain access', 'passwords', '1password', 'bitwarden', 'keepassxc',
+  'keychain access', 'passwords', '1password', 'bitwarden', 'keepassxc', 'keepass',
+  'cmd', 'cmd.exe', 'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe',
+  'wt', 'wt.exe', 'windows terminal', 'wscript', 'wscript.exe', 'cscript', 'cscript.exe',
+  'mshta', 'mshta.exe', 'rundll32', 'rundll32.exe', 'regedit', 'regedit.exe',
+  'regsvr32', 'regsvr32.exe', 'msiexec', 'msiexec.exe', 'bash', 'bash.exe',
+  'wsl', 'wsl.exe', 'credential manager',
 ]);
+
+const WIN_KEEP_AWAKE_PS = [
+  'param([int]$ParentPid)',
+  '$sig = \'[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint f);\'',
+  '$t = Add-Type -MemberDefinition $sig -Name "WinKeepAwake" -Namespace "AgyQQ" -PassThru',
+  '[void]$t::SetThreadExecutionState(0x80000003)',
+  'try { while (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue) { Start-Sleep -Seconds 5; [void]$t::SetThreadExecutionState(0x80000003) } } finally { [void]$t::SetThreadExecutionState(0x80000000) }',
+].join('; ');
+
+const WIN_OPEN_FILE_PS = [
+  '$ErrorActionPreference = "Stop"',
+  '$file = $env:QQ_OPEN_FILE',
+  '$app = $env:QQ_OPEN_APP',
+  'if (-not $app) { Start-Process -FilePath $file; exit 0 }',
+  '$map = @{ "microsoft excel"="excel.exe"; "excel"="excel.exe"; "microsoft word"="winword.exe"; "word"="winword.exe"; "microsoft powerpoint"="powerpnt.exe"; "powerpoint"="powerpnt.exe"; "notepad"="notepad.exe"; "paint"="mspaint.exe"; "microsoft edge"="msedge.exe" }',
+  '$exe = $map[$app.ToLowerInvariant()]',
+  'if (-not $exe) { $exe = if ($app.EndsWith(".exe", [StringComparison]::OrdinalIgnoreCase)) { $app } else { "$app.exe" } }',
+  '$regPath = "HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\$exe"',
+  'if (Test-Path $regPath) { $resolved = (Get-ItemProperty $regPath)."(default)"; if ($resolved -and (Test-Path $resolved)) { Start-Process -FilePath $resolved -ArgumentList @($file); exit 0 } }',
+  '$cmd = Get-Command $exe -ErrorAction SilentlyContinue',
+  'if ($cmd) { Start-Process -FilePath $cmd.Source -ArgumentList @($file); exit 0 }',
+  'Start-Process -FilePath $file',
+].join('; ');
 import { fetchReadableUrl } from '../qq/url-reader.mjs';
 import { OneBotWebSocketClient } from '../qq/onebot-ws.mjs';
 import { OneBotReverseWsServer } from '../qq/onebot-reverse-ws.mjs';
@@ -268,10 +297,24 @@ export class QqBotGateway {
     return updated;
   }
 
+  _resolveDefaultCuaHelperPath() {
+    if (this.cuaHelperBin) return this.cuaHelperBin;
+    if (process.env.QQ_BOT_CUA_HELPER_BIN) return process.env.QQ_BOT_CUA_HELPER_BIN;
+    if (process.platform === 'win32') {
+      const installedWin = path.join(os.homedir(), '.gemini', 'config', 'plugins', 'computer-use', 'bin', 'WinCuaHelper.exe');
+      if (fs.existsSync(installedWin)) return installedWin;
+      const localWin = path.join(PROJECT_ROOT, 'plugins', 'computer-use', 'bin', 'WinCuaHelper.exe');
+      if (fs.existsSync(localWin)) return localWin;
+      return installedWin;
+    }
+    return path.join(os.homedir(), '.gemini', 'config', 'plugins', 'computer-use', 'bin', 'MacCuaHelper');
+  }
+
   _syncKeepDisplayAwake() {
+    const supported = process.platform === 'darwin' || process.platform === 'win32';
     const want = Boolean(
       this._started &&
-      process.platform === 'darwin' &&
+      supported &&
       this.config.runtime?.keepDisplayAwake === true
     );
     if (want) {
@@ -279,16 +322,33 @@ export class QqBotGateway {
         return;
       }
       try {
-        const child = spawn('/usr/bin/caffeinate', ['-d', '-i', '-w', String(process.pid)], {
-          stdio: 'ignore',
-        });
+        let child;
+        if (process.platform === 'darwin') {
+          child = spawn('/usr/bin/caffeinate', ['-d', '-i', '-w', String(process.pid)], {
+            stdio: 'ignore',
+          });
+        } else {
+          const helperPath = this._resolveDefaultCuaHelperPath();
+          if (helperPath && fs.existsSync(helperPath)) {
+            child = spawn(helperPath, ['--keep-awake', String(process.pid)], {
+              stdio: 'ignore',
+              windowsHide: true,
+            });
+          } else {
+            child = spawn(
+              'powershell.exe',
+              ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', WIN_KEEP_AWAKE_PS, '-ParentPid', String(process.pid)],
+              { stdio: 'ignore', windowsHide: true }
+            );
+          }
+        }
         child.unref?.();
         child.on('exit', () => {
           if (this.keepAwakeProc === child) this.keepAwakeProc = null;
         });
         this.keepAwakeProc = child;
       } catch (err) {
-        this.logger(`Failed to start caffeinate keepDisplayAwake: ${err?.message ?? err}`);
+        this.logger(`Failed to start keepDisplayAwake helper: ${err?.message ?? err}`);
       }
     } else if (this.keepAwakeProc) {
       try { this.keepAwakeProc.kill('SIGTERM'); } catch {}
@@ -303,6 +363,7 @@ export class QqBotGateway {
     );
     const base = {
       ok: true,
+      platform: process.platform,
       allowComputerUse: this.config.runtime?.allowComputerUse === true,
       computerUseAllowOwnerGroupAt: this.config.runtime?.computerUseAllowOwnerGroupAt !== false,
       keepDisplayAwake: this.config.runtime?.keepDisplayAwake === true,
@@ -310,10 +371,7 @@ export class QqBotGateway {
       keepAwakePid: keepAwakeActive ? this.keepAwakeProc.pid : null,
     };
 
-    const helperPath =
-      this.cuaHelperBin ||
-      process.env.QQ_BOT_CUA_HELPER_BIN ||
-      path.join(os.homedir(), '.gemini', 'config', 'plugins', 'computer-use', 'bin', 'MacCuaHelper');
+    const helperPath = this._resolveDefaultCuaHelperPath();
     const helperInstalled = Boolean(helperPath && fs.existsSync(helperPath));
     if (!helperInstalled) {
       return { ...base, helperInstalled: false, helperStatus: null };
@@ -326,8 +384,9 @@ export class QqBotGateway {
     let helperStatus = null;
     try {
       const { stdout } = await execFileAsync(helperPath, ['--status-once'], {
-        timeout: 3000,
+        timeout: 4000,
         maxBuffer: 512 * 1024,
+        windowsHide: true,
         env: buildCleanSubprocessEnv(),
       });
       const lastLine = String(stdout || '').trim().split(/\r?\n/).filter(Boolean).pop() || '';
@@ -697,8 +756,8 @@ export class QqBotGateway {
   }
 
   async handleMcpOpenFile(args) {
-    if (process.platform !== 'darwin') {
-      return { ok: false, error: 'Opening QQ files on desktop is only supported on macOS.' };
+    if (process.platform !== 'darwin' && process.platform !== 'win32') {
+      return { ok: false, error: 'Opening QQ files on desktop is only supported on macOS and Windows.' };
     }
     const chatKey = String(args?.chat_key ?? args?.chatKey ?? '').trim();
     const msgId = String(args?.msg_id ?? args?.msgId ?? '').trim();
@@ -734,7 +793,16 @@ export class QqBotGateway {
     }
 
     if (app) {
-      if (app.includes('/') || app.includes('\\') || app.includes('..') || BLOCKED_OPEN_APPS.has(app.toLowerCase())) {
+      const lowerApp = app.toLowerCase();
+      const baseNoExe = lowerApp.replace(/\.exe$/, '');
+      if (
+        app.includes('/') ||
+        app.includes('\\') ||
+        app.includes('..') ||
+        /[:;|`$&<>"']/.test(app) ||
+        BLOCKED_OPEN_APPS.has(lowerApp) ||
+        BLOCKED_OPEN_APPS.has(baseNoExe)
+      ) {
         return {
           ok: false,
           blockedBySecurity: true,
@@ -757,8 +825,8 @@ export class QqBotGateway {
       return { ok: false, blockedBySecurity: true, error: 'Refused: unable to verify safe file path boundary.' };
     }
 
-    const boundaryPrefix = realDataDir.endsWith(path.sep) ? realDataDir : `${realDataDir}${path.sep}`;
-    if (!realFile.startsWith(boundaryPrefix)) {
+    const relToData = path.relative(realDataDir, realFile);
+    if (!relToData || relToData.startsWith('..') || path.isAbsolute(relToData)) {
       return {
         ok: false,
         blockedBySecurity: true,
@@ -777,13 +845,23 @@ export class QqBotGateway {
       };
     }
 
-    const openArgs = app ? ['-a', app, realFile] : [realFile];
     const cleanEnv = buildCleanSubprocessEnv();
     try {
-      if (typeof this.openFileExecutor === 'function') {
-        await this.openFileExecutor('/usr/bin/open', openArgs, { timeout: 10_000, env: cleanEnv });
+      if (process.platform === 'win32') {
+        const winEnv = { ...cleanEnv, QQ_OPEN_FILE: realFile, QQ_OPEN_APP: app };
+        const psArgs = ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', WIN_OPEN_FILE_PS];
+        if (typeof this.openFileExecutor === 'function') {
+          await this.openFileExecutor('powershell.exe', psArgs, { timeout: 10_000, windowsHide: true, env: winEnv });
+        } else {
+          await execFileAsync('powershell.exe', psArgs, { timeout: 10_000, windowsHide: true, env: winEnv });
+        }
       } else {
-        await execFileAsync('/usr/bin/open', openArgs, { timeout: 10_000, env: cleanEnv });
+        const openArgs = app ? ['-a', app, realFile] : [realFile];
+        if (typeof this.openFileExecutor === 'function') {
+          await this.openFileExecutor('/usr/bin/open', openArgs, { timeout: 10_000, env: cleanEnv });
+        } else {
+          await execFileAsync('/usr/bin/open', openArgs, { timeout: 10_000, env: cleanEnv });
+        }
       }
     } catch (err) {
       return { ok: false, error: `Failed to open file: ${err?.message ?? err}` };

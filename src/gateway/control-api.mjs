@@ -131,13 +131,16 @@ export class ControlApiServer {
           try {
             proxyRes = await callDaemon();
           } catch {
-            if (process.platform === 'darwin') {
+            if (process.platform === 'darwin' || process.platform === 'win32') {
               const daemonScript = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'qq', 'native-ntqq', 'daemon.mjs');
               if (fs.existsSync(daemonScript)) {
-                const nodeBin = fs.existsSync('/opt/homebrew/bin/node') ? '/opt/homebrew/bin/node' : process.execPath;
+                const nodeBin = process.platform === 'darwin' && fs.existsSync('/opt/homebrew/bin/node')
+                  ? '/opt/homebrew/bin/node'
+                  : process.execPath;
                 const child = spawn(nodeBin, [daemonScript], {
                   detached: true,
                   stdio: 'ignore',
+                  windowsHide: true,
                   env: { ...process.env, QQ_BOT_CONFIG: this.gateway.config._meta.configPath },
                 });
                 child.unref();

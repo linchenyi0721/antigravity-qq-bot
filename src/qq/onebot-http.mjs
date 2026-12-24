@@ -1,3 +1,5 @@
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { auditOutboundText, mdToPlain, splitForQQ } from './text-utils.mjs';
 
 export function parseChatKey(chatKey) {
@@ -241,7 +243,8 @@ export class SafeOneBotHttpClient {
       if (cleanBubbles.length > 0 && this.paceMs > 0) {
         await new Promise((r) => setTimeout(r, Math.min(600, this.paceMs)));
       }
-      const imgSegments = [{ type: 'image', data: { file: `file://${cleanImagePath}`, path: cleanImagePath } }];
+      const fileUri = pathToFileURL(path.resolve(cleanImagePath)).href;
+      const imgSegments = [{ type: 'image', data: { file: fileUri, path: cleanImagePath } }];
       const imgPayload = parsed.kind === 'group'
         ? { group_id: Number(parsed.id), message: imgSegments }
         : { user_id: Number(parsed.id), message: imgSegments };

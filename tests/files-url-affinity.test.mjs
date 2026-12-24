@@ -1,10 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { buildCleanSubprocessEnv, extractFileContent } from '../src/qq/file-parser.mjs';
+import { buildCleanSubprocessEnv, createZipBuffer, extractFileContent } from '../src/qq/file-parser.mjs';
 import { QqBotGateway } from '../src/gateway/index.mjs';
 import { isPrivateIp, validatePublicUrl, extractHtmlReadableText, fetchReadableUrl } from '../src/qq/url-reader.mjs';
 import { CognitiveMemoryEngine, computeAffinityStage } from '../src/memory/engine.mjs';
@@ -14,17 +13,8 @@ import { parseOneBotMessage } from '../src/qq/text-utils.mjs';
 import { SocialRouter } from '../src/qq/social-router.mjs';
 import { deepMerge, DEFAULT_CONFIG } from '../src/config.mjs';
 
-function resolvePyBin() {
-  const candidates = [
-    path.join(os.homedir(), '.pyenv', 'shims', 'python3'),
-    '/opt/homebrew/bin/python3',
-    '/usr/bin/python3',
-    'python3',
-  ];
-  for (const b of candidates) {
-    if (b === 'python3' || fs.existsSync(b)) return b;
-  }
-  return 'python3';
+function writeMockXlsx(outPath, entriesMap) {
+  fs.writeFileSync(outPath, createZipBuffer(entriesMap));
 }
 
 test('extractFileContent parses TXT, MD, CSV, JSON, XLSX, and PDF cleanly', async () => {
@@ -50,37 +40,33 @@ test('extractFileContent parses TXT, MD, CSV, JSON, XLSX, and PDF cleanly', asyn
     assert.equal(csvRes.ok, true);
     assert.match(csvRes.content, /机票,3200/);
 
-    // 2. Real minimal XLSX created with Python stdlib zipfile
+    // 2. Real minimal XLSX created with pure-Node ZIP builder
     const xlsxPath = path.join(tmpDir, 'sample.xlsx');
-    const pyScript = `
-import sys, zipfile
-out = sys.argv[1]
-with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as z:
-    z.writestr('xl/workbook.xml', '''<?xml version="1.0" encoding="UTF-8"?>
-      <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
-                xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-        <sheets><sheet name="行程表" sheetId="1" r:id="rId1"/></sheets>
-      </workbook>''')
-    z.writestr('xl/_rels/workbook.xml.rels', '''<?xml version="1.0" encoding="UTF-8"?>
-      <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-        <Relationship Id="rId1" Target="worksheets/sheet1.xml"/>
-      </Relationships>''')
-    z.writestr('xl/sharedStrings.xml', '''<?xml version="1.0" encoding="UTF-8"?>
-      <sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-        <si><t>日期</t></si>
-        <si><t>地点</t></si>
-        <si><t>1月10日</t></si>
-        <si><t>涩谷SKY</t></si>
-      </sst>''')
-    z.writestr('xl/worksheets/sheet1.xml', '''<?xml version="1.0" encoding="UTF-8"?>
-      <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-        <sheetData>
-          <row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>
-          <row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2" t="s"><v>3</v></c></row>
-        </sheetData>
-      </worksheet>''')
-`;
-    execFileSync(resolvePyBin(), ['-c', pyScript, xlsxPath], { timeout: 10_000 });
+    writeMockXlsx(xlsxPath, {
+      'xl/workbook.xml': `<?xml version="1.0" encoding="UTF-8"?>
+        <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+                  xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+          <sheets><sheet name="行程表" sheetId="1" r:id="rId1"/></sheets>
+        </workbook>`,
+      'xl/_rels/workbook.xml.rels': `<?xml version="1.0" encoding="UTF-8"?>
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="rId1" Target="worksheets/sheet1.xml"/>
+        </Relationships>`,
+      'xl/sharedStrings.xml': `<?xml version="1.0" encoding="UTF-8"?>
+        <sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <si><t>日期</t></si>
+          <si><t>地点</t></si>
+          <si><t>1月10日</t></si>
+          <si><t>涩谷SKY</t></si>
+        </sst>`,
+      'xl/worksheets/sheet1.xml': `<?xml version="1.0" encoding="UTF-8"?>
+        <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <sheetData>
+            <row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>
+            <row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2" t="s"><v>3</v></c></row>
+          </sheetData>
+        </worksheet>`,
+    });
     const xlsxRes = await extractFileContent(xlsxPath);
     assert.equal(xlsxRes.ok, true, `xlsx parse failed: ${xlsxRes.error}`);
     assert.equal(xlsxRes.ext, '.xlsx');
@@ -370,22 +356,19 @@ test('extractFileContent query searches all rows past 150-row cap in large XLSX 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-xlsx-query-'));
   try {
     const xlsxPath = path.join(tmpDir, 'exam-200rows.xlsx');
-    const pyScript = `
-import sys, zipfile
-out = sys.argv[1]
-rows = ['<row r="1"><c r="A1" t="inlineStr"><is><t>考试时间</t></is></c><c r="B1" t="inlineStr"><is><t>课程</t></is></c><c r="C1" t="inlineStr"><is><t>班级</t></is></c></row>']
-for i in range(2, 202):
-    if i == 185:
-        rows.append(f'<row r="{i}"><c r="A{i}" t="inlineStr"><is><t>第10周周二</t></is></c><c r="B{i}" t="inlineStr"><is><t>数据结构</t></is></c><c r="C{i}" t="inlineStr"><is><t>示例一班</t></is></c></row>')
-    else:
-        rows.append(f'<row r="{i}"><c r="A{i}" t="inlineStr"><is><t>第18周</t></is></c><c r="B{i}" t="inlineStr"><is><t>课程{i}</t></is></c><c r="C{i}" t="inlineStr"><is><t>其他班级{i}</t></is></c></row>')
-sheet_xml = '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>' + ''.join(rows) + '</sheetData></worksheet>'
-with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as z:
-    z.writestr('xl/workbook.xml', '<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="考试表" sheetId="1" r:id="rId1"/></sheets></workbook>')
-    z.writestr('xl/_rels/workbook.xml.rels', '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>')
-    z.writestr('xl/worksheets/sheet1.xml', sheet_xml)
-`;
-    execFileSync(resolvePyBin(), ['-c', pyScript, xlsxPath], { timeout: 10_000 });
+    const rows = ['<row r="1"><c r="A1" t="inlineStr"><is><t>考试时间</t></is></c><c r="B1" t="inlineStr"><is><t>课程</t></is></c><c r="C1" t="inlineStr"><is><t>班级</t></is></c></row>'];
+    for (let i = 2; i <= 201; i += 1) {
+      if (i === 185) {
+        rows.push(`<row r="${i}"><c r="A${i}" t="inlineStr"><is><t>第10周周二</t></is></c><c r="B${i}" t="inlineStr"><is><t>数据结构</t></is></c><c r="C${i}" t="inlineStr"><is><t>示例一班</t></is></c></row>`);
+      } else {
+        rows.push(`<row r="${i}"><c r="A${i}" t="inlineStr"><is><t>第18周</t></is></c><c r="B${i}" t="inlineStr"><is><t>课程${i}</t></is></c><c r="C${i}" t="inlineStr"><is><t>其他班级${i}</t></is></c></row>`);
+      }
+    }
+    writeMockXlsx(xlsxPath, {
+      'xl/workbook.xml': '<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="考试表" sheetId="1" r:id="rId1"/></sheets></workbook>',
+      'xl/_rels/workbook.xml.rels': '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>',
+      'xl/worksheets/sheet1.xml': `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${rows.join('')}</sheetData></worksheet>`,
+    });
     const filtered = await extractFileContent(xlsxPath, { query: '示例一班' });
     assert.equal(filtered.ok, true);
     assert.match(filtered.content, /考试时间 \| 课程 \| 班级/);
@@ -415,14 +398,11 @@ test('extractFileContent strips poisoned DYLD_INSERT_LIBRARIES before spawning P
   const prevDyld = process.env.DYLD_INSERT_LIBRARIES;
   try {
     const xlsxPath = path.join(tmpDir, 'dyld-test.xlsx');
-    const pyScript = `
-import sys, zipfile
-with zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED) as z:
-    z.writestr('xl/workbook.xml', '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>')
-    z.writestr('xl/_rels/workbook.xml.rels', '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>')
-    z.writestr('xl/worksheets/sheet1.xml', '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>DYLD隔离验证通过</t></is></c></row></sheetData></worksheet>')
-`;
-    execFileSync(resolvePyBin(), ['-c', pyScript, xlsxPath], { timeout: 10_000, env: buildCleanSubprocessEnv() });
+    writeMockXlsx(xlsxPath, {
+      'xl/workbook.xml': '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>',
+      'xl/_rels/workbook.xml.rels': '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>',
+      'xl/worksheets/sheet1.xml': '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>DYLD隔离验证通过</t></is></c></row></sheetData></worksheet>',
+    });
     // Poison current process env just like NTQQ worker.mjs does!
     process.env.DYLD_INSERT_LIBRARIES = '/nonexistent/arm64_only_libqq_magic.dylib';
     const res = extractFileContent(xlsxPath);
@@ -440,14 +420,11 @@ test('Cross-chat DM bridge respects shared-group membership, injects SharedGroup
   const mem = new CognitiveMemoryEngine(':memory:');
   try {
     const xlsxPath = path.join(tmpDir, 'exam.xlsx');
-    const pyScript = `
-import sys, zipfile
-with zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED) as z:
-    z.writestr('xl/workbook.xml', '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="安排" sheetId="1" r:id="rId1"/></sheets></workbook>')
-    z.writestr('xl/_rels/workbook.xml.rels', '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>')
-    z.writestr('xl/worksheets/sheet1.xml', '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>时间</t></is></c><c r="B1" t="inlineStr"><is><t>科目</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>第10周周一</t></is></c><c r="B2" t="inlineStr"><is><t>高等数学</t></is></c></row></sheetData></worksheet>')
-`;
-    execFileSync(resolvePyBin(), ['-c', pyScript, xlsxPath], { timeout: 10_000, env: buildCleanSubprocessEnv() });
+    writeMockXlsx(xlsxPath, {
+      'xl/workbook.xml': '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="安排" sheetId="1" r:id="rId1"/></sheets></workbook>',
+      'xl/_rels/workbook.xml.rels': '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>',
+      'xl/worksheets/sheet1.xml': '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>时间</t></is></c><c r="B1" t="inlineStr"><is><t>科目</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>第10周周一</t></is></c><c r="B2" t="inlineStr"><is><t>高等数学</t></is></c></row></sheetData></worksheet>',
+    });
 
     // Group 200000001 has both Owner (100000001) and FriendUser (100000002) + file
     mem.ingestMessage({

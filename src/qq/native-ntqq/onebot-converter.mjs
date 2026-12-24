@@ -5,6 +5,39 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export function resolveLocalFileUri(rawPath) {
+  const trimmed = String(rawPath || '').trim();
+  if (!trimmed) return '';
+  if (!/^file:\/\//i.test(trimmed)) return trimmed;
+
+  // Handle non-standard Windows `file://C:\foo` or `file://C:/foo` (2 slashes + drive letter)
+  const winTwoSlash = /^file:\/\/([A-Za-z]:[\\/][\s\S]*)$/i.exec(trimmed);
+  if (winTwoSlash) {
+    try {
+      return decodeURIComponent(winTwoSlash[1]);
+    } catch {
+      return winTwoSlash[1];
+    }
+  }
+
+  try {
+    return fileURLToPath(trimmed);
+  } catch {
+    let fallback = trimmed.replace(/^file:\/+/i, '');
+    if (process.platform !== 'win32' && !fallback.startsWith('/')) {
+      fallback = `/${fallback}`;
+    } else if (process.platform === 'win32' && /^\/[A-Za-z]:/.test(fallback)) {
+      fallback = fallback.slice(1);
+    }
+    try {
+      return decodeURIComponent(fallback);
+    } catch {
+      return fallback;
+    }
+  }
+}
 
 export function readImageInfo(buf, filePath = '') {
   let width = 0;
@@ -95,10 +128,7 @@ export function buildNtPicElementFromPath(
     summary = '',
   } = {}
 ) {
-  let cleanPath = String(rawPath || '').trim();
-  if (cleanPath.startsWith('file://')) {
-    try { cleanPath = new URL(cleanPath).pathname; } catch { cleanPath = cleanPath.slice('file://'.length); }
-  }
+  const cleanPath = resolveLocalFileUri(rawPath);
   if (!cleanPath || !fs.existsSync(cleanPath)) return null;
   const stat = fs.statSync(cleanPath);
   if (!stat.isFile() || stat.size <= 0 || stat.size > 15 * 1024 * 1024) return null;

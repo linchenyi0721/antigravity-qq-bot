@@ -19,12 +19,16 @@ const INCLUDE_PATHS = [
   'AGENTS.md',
   'README.md',
   'MACBOOK_DEPLOY.md',
+  'WINDOWS_DEPLOY.md',
   'config.example.json',
   'persona.md',
   '.gitignore',
   '.gitattributes',
   'src',
   'plugin',
+  'plugins',
+  'windows',
+  'macos',
   'scripts',
   'tests',
 ];
@@ -34,10 +38,11 @@ function copyFiltered(src, dst) {
   if (stat.isDirectory()) {
     fs.mkdirSync(dst, { recursive: true });
     for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
-      if (['node_modules', '.git', 'dist', 'data', 'lagrange'].includes(entry.name)) continue;
+      if (['node_modules', '.git', 'dist', 'data', 'lagrange', 'bin', 'shots'].includes(entry.name)) continue;
       copyFiltered(path.join(src, entry.name), path.join(dst, entry.name));
     }
   } else {
+    if (src.endsWith('.dylib') || src.endsWith('.exe')) return;
     fs.mkdirSync(path.dirname(dst), { recursive: true });
     fs.copyFileSync(src, dst);
   }

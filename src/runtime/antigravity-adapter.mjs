@@ -5,12 +5,47 @@
 
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { promisify } from 'node:util';
 import { buildDeltaPrompt, buildEpisodeFrame } from '../memory/prompt-packer.mjs';
 import { estimateTokens } from '../memory/tokenizer.mjs';
 import { extractTurnTranscript, inspectTurnSubagentState, parsePromptSections } from './transcript-reader.mjs';
 
 const execFileAsync = promisify(execFile);
+
+export function resolveWindowsAgentApiTarget(agentapiBin = 'agentapi.bat') {
+  const candidates = [];
+  if (agentapiBin && path.isAbsolute(agentapiBin)) {
+    candidates.push(agentapiBin);
+  }
+  candidates.push(path.join(os.homedir(), '.gemini', 'antigravity', 'bin', 'agentapi.bat'));
+  if (process.env.LOCALAPPDATA) {
+    candidates.push(path.join(process.env.LOCALAPPDATA, 'Programs', 'antigravity', 'resources', 'bin', 'language_server.exe'));
+    candidates.push(path.join(process.env.LOCALAPPDATA, 'Programs', 'Antigravity', 'resources', 'bin', 'language_server.exe'));
+  }
+
+  for (const cand of candidates) {
+    if (!cand || !fs.existsSync(cand)) continue;
+    if (/\.exe$/i.test(cand)) {
+      return { bin: cand, prefixArgs: ['agentapi'], shell: false };
+    }
+    if (/\.bat$|\.cmd$/i.test(cand)) {
+      try {
+        const raw = fs.readFileSync(cand, 'utf8');
+        const m = /"([^"]+\.exe)"\s+agentapi\s+%\*/i.exec(raw) || /(\S+\.exe)\s+agentapi\s+%\*/i.exec(raw);
+        if (m && fs.existsSync(m[1])) {
+          return { bin: m[1], prefixArgs: ['agentapi'], shell: false };
+        }
+      } catch {}
+      return { bin: cand, prefixArgs: [], shell: true };
+    }
+  }
+
+  const isBat = /\.bat$|\.cmd$/i.test(String(agentapiBin || ''));
+  return { bin: agentapiBin || 'agentapi.bat', prefixArgs: [], shell: isBat };
+}
 
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 
@@ -59,6 +94,7 @@ export class AntigravityRuntimeAdapter {
     this.config = config;
     this.memory = memoryEngine;
     this.toolSchemaTokensEst = toolSchemaTokensEst;
+    this._hasCustomExec = Boolean(execImpl);
     this.execImpl = execImpl || ((cmd, args, opts) => execFileAsync(cmd, args, opts));
     this.fetchImpl = fetchImpl;
     this.agentapiBin = agentapiBin;
@@ -80,6 +116,16 @@ export class AntigravityRuntimeAdapter {
   }
 
   async _runAgentApi(args, { timeoutMs = 30_000 } = {}) {
+    if (!this._hasCustomExec && process.platform === 'win32') {
+      const target = resolveWindowsAgentApiTarget(this.agentapiBin);
+      const { stdout, stderr } = await this.execImpl(target.bin, [...target.prefixArgs, ...args], {
+        timeout: timeoutMs,
+        maxBuffer: 2 * 1024 * 1024,
+        windowsHide: true,
+        shell: target.shell,
+      });
+      return { stdout: String(stdout ?? ''), stderr: String(stderr ?? '') };
+    }
     const opts = {
       timeout: timeoutMs,
       maxBuffer: 2 * 1024 * 1024,

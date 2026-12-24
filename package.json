@@ -1,7 +1,7 @@
 {
   "name": "antigravity-qq-bot",
-  "version": "1.0.0",
-  "description": "Antigravity-native QQ Bot with 4-tier Hermes/Letta/Graphiti cognitive memory engine and ultra-low token overhead",
+  "version": "1.1.0",
+  "description": "Antigravity-native QQ Bot with 4-tier Hermes/Letta/Graphiti cognitive memory engine, native Windows & macOS Desktop Studio, Computer Use, and ultra-low token overhead",
   "type": "module",
   "engines": {
     "node": ">=22.5.0"
@@ -10,11 +10,13 @@
     "start": "node src/gateway/cli.mjs start",
     "ntqq": "node src/qq/native-ntqq/daemon.mjs",
     "build:app": "bash scripts/build-macos-app.sh",
+    "build:app:win": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-windows-app.ps1",
+    "setup:win": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup-windows.ps1",
     "mcp": "node src/mcp/server.mjs",
-    "test": "node --test tests/*.test.mjs plugins/computer-use/server/*.test.mjs",
+    "test": "node scripts/run-tests.mjs",
     "benchmark": "node scripts/benchmark-tokens.mjs",
     "install-plugin": "node scripts/install-plugin.mjs",
-    "init-lagrange": "node scripts/init-lagrange-macos.mjs",
+    "init-lagrange": "node scripts/init-lagrange.mjs",
     "bundle": "node scripts/build-bundle.mjs"
   },
   "license": "MIT"

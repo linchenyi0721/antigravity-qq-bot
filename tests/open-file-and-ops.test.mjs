@@ -22,7 +22,7 @@ test('handleMcpOpenFile enforces authorization, dataDir realpath boundary, safe 
   const outsidePdf = path.join(outsideDir, 'outside.pdf');
   fs.writeFileSync(outsidePdf, '%PDF-1.4 fake');
 
-  const dangerousFiles = ['.command', '.sh', '.app', '.pkg', '.scpt'].map((ext) => {
+  const dangerousFiles = ['.command', '.sh', '.app', '.pkg', '.scpt', '.exe', '.bat', '.cmd', '.ps1', '.vbs', '.msi', '.lnk', '.reg'].map((ext) => {
     const p = path.join(dataDir, `evil${ext}`);
     fs.writeFileSync(p, '#!/bin/sh\necho nope\n');
     return { ext, p };
@@ -101,9 +101,15 @@ test('handleMcpOpenFile enforces authorization, dataDir realpath boundary, safe 
     assert.equal('localPath' in okRes, false);
     assert.equal(JSON.stringify(okRes).includes(tmpRoot), false);
     assert.equal(openCalls.length, 1);
-    assert.equal(openCalls[0].bin, '/usr/bin/open');
-    assert.equal(openCalls[0].args[0], '-a');
-    assert.equal(openCalls[0].args[1], 'Microsoft Excel');
+    if (process.platform === 'win32') {
+      assert.equal(openCalls[0].bin, 'powershell.exe');
+      assert.equal(openCalls[0].opts.env.QQ_OPEN_APP, 'Microsoft Excel');
+      assert.equal(path.basename(openCalls[0].opts.env.QQ_OPEN_FILE), '期末考试安排.xlsx');
+    } else {
+      assert.equal(openCalls[0].bin, '/usr/bin/open');
+      assert.equal(openCalls[0].args[0], '-a');
+      assert.equal(openCalls[0].args[1], 'Microsoft Excel');
+    }
 
     // 3. Path escaping dataDir -> blockedBySecurity
     const escaped = await gw.handleMcpOpenFile({ chat_key: 'private:100000001', msg_id: 'msg-outside-1' });
@@ -118,7 +124,7 @@ test('handleMcpOpenFile enforces authorization, dataDir realpath boundary, safe 
     }
 
     // 5. Blocked sensitive app name or path injection in app -> blockedBySecurity
-    for (const badApp of ['Terminal', 'Keychain Access', '/Applications/Terminal.app']) {
+    for (const badApp of ['Terminal', 'Keychain Access', '/Applications/Terminal.app', 'cmd.exe', 'powershell', 'pwsh.exe', 'regedit', 'C:\\Windows\\System32\\cmd.exe']) {
       const res = await gw.handleMcpOpenFile({
         chat_key: 'private:100000001',
         msg_id: 'msg-xlsx-1',

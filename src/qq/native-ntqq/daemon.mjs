@@ -1,7 +1,9 @@
 #!/usr/bin/env node
-// Supervisor HTTP + SSE daemon for the Native macOS Headless NTQQ Engine.
-// Spawns worker.mjs directly via /opt/homebrew/bin/node (NEVER via /bin/sh or
-// /usr/bin/env so macOS SIP never strips DYLD_INSERT_LIBRARIES).
+// Cross-platform Supervisor HTTP + SSE daemon for Headless QQ / OneBot login:
+// - macOS (`darwin`): Spawns worker.mjs directly with libqq_magic.dylib + QQ.app wrapper.node.
+// - Windows (`win32`): Supervises native headless `Lagrange.OneBot.exe` (zero GUI, zero Docker,
+//   automatic appsettings.json Reverse-WS token sync + real-time qr-0.png QR streaming),
+//   while also syncing live SnowLuma / NapCat connection state from Gateway.
 
 import crypto from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
@@ -9,8 +11,13 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { loadConfig, loadOrCreateControlToken } from '../../config.mjs';
-import { detectInstalledMacQQ, ensureMagicShimDylib } from './build-shim.mjs';
+import { atomicWriteJson, loadConfig, loadOrCreateControlToken, PROJECT_ROOT, readJsonSafe } from '../../config.mjs';
+import {
+  detectInstalledMacQQ,
+  detectInstalledWinQQ,
+  detectWindowsLagrange,
+  ensureMagicShimDylib,
+} from './build-shim.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORKER_PATH = path.join(__dirname, 'worker.mjs');
@@ -60,22 +67,37 @@ function sendJson(req, res, status, data) {
 }
 
 export class NativeNtqqDaemon {
-  constructor({ config = null, host = null, port = null, token = null } = {}) {
+  constructor({
+    config = null,
+    host = null,
+    port = null,
+    token = null,
+    platform = process.platform,
+    projectRoot = null,
+    lagrangeBin = null,
+  } = {}) {
     this.config = config || loadConfig();
+    this.platform = platform;
+    this.projectRoot = projectRoot || this.config._meta?.projectRoot || PROJECT_ROOT;
+    this.lagrangeBinOverride = lagrangeBin;
     this.token = token || loadOrCreateControlToken(this.config);
     const nativeCfg = this.config.onebot?.nativeNtqq || {};
     this.host = host || nativeCfg.controlHost || '127.0.0.1';
     this.port = port !== null ? Number(port) : (Number(nativeCfg.controlPort) || 3191);
     this.dataDir = path.join(this.config._meta.dataDir, 'ntqq');
-    this.qqInfo = detectInstalledMacQQ();
+    this.qqInfo = this._detectBackend();
     this.worker = null;
     this.server = null;
     this.sseClients = new Set();
     this.qrWaiters = [];
     this.ipcWaiters = new Map();
     this.boundPort = null;
+    this.winQrPollTimer = null;
+    this.lastWinQrMtimeMs = 0;
 
     this.snapshot = {
+      platform: this.platform,
+      engine: this.qqInfo.engine || (this.platform === 'win32' ? 'lagrange-win' : 'mac-ntqq'),
       available: this.qqInfo.available,
       qqVersion: this.qqInfo.version || '',
       appid: this.qqInfo.appid || '',
@@ -83,7 +105,9 @@ export class NativeNtqqDaemon {
       pid: null,
       rssMb: 0,
       state: this.qqInfo.available ? 'stopped' : 'unavailable',
-      stateText: this.qqInfo.available ? '未启动（点击获取二维码或启动内核）' : (this.qqInfo.error || '未检测到 QQ.app'),
+      stateText: this.qqInfo.available
+        ? '未启动（点击获取二维码或启动内核）'
+        : (this.qqInfo.error || (this.platform === 'win32' ? '未检测到 Lagrange.OneBot.exe' : '未检测到 QQ.app')),
       selfUin: '',
       selfUid: '',
       selfNick: '',
@@ -98,6 +122,30 @@ export class NativeNtqqDaemon {
     };
   }
 
+  _detectBackend() {
+    if (this.platform === 'win32') {
+      if (this.lagrangeBinOverride) {
+        const exists = fs.existsSync(this.lagrangeBinOverride);
+        const workDir = path.dirname(path.resolve(this.lagrangeBinOverride));
+        return {
+          available: exists,
+          engine: 'lagrange-win',
+          binPath: path.resolve(this.lagrangeBinOverride),
+          workDir,
+          appSettingsPath: path.join(workDir, 'appsettings.json'),
+          qrPath: path.join(workDir, 'qr-0.png'),
+          version: 'Lagrange.OneBot (Windows)',
+          appid: 'Lagrange.Core',
+          winQqNt: detectInstalledWinQQ(),
+          ...(exists ? {} : { error: `未找到 ${this.lagrangeBinOverride}` }),
+        };
+      }
+      const lag = detectWindowsLagrange(this.projectRoot);
+      return { ...lag, winQqNt: detectInstalledWinQQ() };
+    }
+    return { ...detectInstalledMacQQ(), engine: 'mac-ntqq' };
+  }
+
   _buildReverseWsUrl() {
     const rev = this.config.onebot?.reverseWs || {};
     const h = rev.host || '127.0.0.1';
@@ -108,6 +156,15 @@ export class NativeNtqqDaemon {
 
   _hasSavedAccount() {
     try {
+      if (this.platform === 'win32') {
+        const workDir = this.qqInfo?.workDir || path.join(this.projectRoot, 'lagrange');
+        const ksPath = path.join(workDir, 'keystore.json');
+        if (fs.existsSync(ksPath)) {
+          const ks = readJsonSafe(ksPath, null);
+          if (ks && Number(ks.Uin) > 10000) return true;
+        }
+        return false;
+      }
       if (fs.existsSync(path.join(this.dataDir, 'last-login.json'))) return true;
       const accDir = path.join(this.dataDir, 'Accounts');
       if (fs.existsSync(accDir)) {
@@ -115,6 +172,48 @@ export class NativeNtqqDaemon {
       }
     } catch {}
     return false;
+  }
+
+  _syncWindowsLagrangeAppSettings(workDir) {
+    try {
+      fs.mkdirSync(workDir, { recursive: true });
+      const rev = this.config.onebot?.reverseWs || {};
+      const wsHost = rev.host || '127.0.0.1';
+      const wsPort = Number(rev.port) || 3001;
+      const wsPath = rev.path || '/onebot/v11/ws';
+      const token = String(rev.accessToken || '');
+      const appSettingsPath = path.join(workDir, 'appsettings.json');
+      const existing = readJsonSafe(appSettingsPath, null) || {};
+      const next = {
+        Logging: existing.Logging || { LogLevel: { Default: 'Information', Microsoft: 'Warning' } },
+        SignServerUrl: existing.SignServerUrl || process.env.LAGRANGE_SIGN_URL || 'https://sign.lagrangecore.org/api/sign/30366',
+        SignProxyUrl: existing.SignProxyUrl || '',
+        MusicSignServerUrl: existing.MusicSignServerUrl || '',
+        Account: {
+          Uin: existing?.Account?.Uin || 0,
+          Protocol: existing?.Account?.Protocol || 'Linux',
+          AutoReconnect: true,
+          GetOptimumServer: true,
+        },
+        Message: { IgnoreSelf: true, StringPost: false },
+        QrCode: { ConsoleCompatibilityMode: false },
+        Implementations: [
+          {
+            Type: 'ReverseWebSocket',
+            Host: wsHost,
+            Port: wsPort,
+            Suffix: wsPath,
+            ReconnectInterval: 5000,
+            HeartBeatInterval: 5000,
+            HeartBeatEnable: true,
+            AccessToken: token,
+          },
+        ],
+      };
+      atomicWriteJson(appSettingsPath, next);
+    } catch (err) {
+      this._pushLog('warn', `Failed to sync appsettings.json: ${err?.message || err}`);
+    }
   }
 
   _pushLog(level, message, tsMs = Date.now()) {
@@ -142,7 +241,6 @@ export class NativeNtqqDaemon {
   }
 
   getStatus() {
-    // Reload reverseWsUrl in case config.json was updated on disk
     try {
       const cfgPath = this.config._meta?.configPath;
       if (cfgPath && fs.existsSync(cfgPath)) {
@@ -158,14 +256,175 @@ export class NativeNtqqDaemon {
     };
   }
 
+  _startWindowsLagrangeWorker({ autoRequestQr = false } = {}) {
+    const workDir = this.qqInfo.workDir;
+    const qrPath = this.qqInfo.qrPath || path.join(workDir, 'qr-0.png');
+    this._syncWindowsLagrangeAppSettings(workDir);
+
+    if (autoRequestQr) {
+      try {
+        if (fs.existsSync(qrPath)) fs.unlinkSync(qrPath);
+      } catch {}
+      this.lastWinQrMtimeMs = 0;
+      this.snapshot.qr = null;
+    }
+
+    // Read cached keystore UIN if present
+    try {
+      const ks = readJsonSafe(path.join(workDir, 'keystore.json'), null);
+      if (ks && Number(ks.Uin) > 10000) {
+        const uin = String(ks.Uin);
+        this.snapshot.quickLoginAccounts = [{ uin, nickName: `QQ ${uin}`, isQuickLogin: true }];
+      }
+    } catch {}
+
+    this.snapshot.state = 'starting';
+    this.snapshot.stateText = '正在启动 Windows 原生 Lagrange.OneBot 无头内核...';
+    this.snapshot.lastError = '';
+    this._pushLog('info', `Spawning Windows Lagrange.OneBot: ${this.qqInfo.binPath}`);
+
+    const isJsScript = /\.(mjs|cjs|js)$/i.test(this.qqInfo.binPath);
+    const spawnCmd = isJsScript ? process.execPath : this.qqInfo.binPath;
+    const spawnArgs = isJsScript ? [this.qqInfo.binPath] : [];
+
+    const child = spawn(spawnCmd, spawnArgs, {
+      cwd: workDir,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    this.worker = child;
+    this.snapshot.running = true;
+    this.snapshot.pid = child.pid;
+    this._broadcast('status', this.getStatus());
+
+    const handleOutputLine = (line, level = 'info') => {
+      const trimmed = String(line || '').trim();
+      if (!trimmed) return;
+      this._pushLog(level, trimmed.slice(0, 400));
+
+      const uinMatch = /(?:Bot Uin|Account Uin|Uin)[:\s]+([1-9]\d{4,11})/i.exec(trimmed);
+      if (uinMatch) {
+        this.snapshot.selfUin = uinMatch[1];
+        this.snapshot.avatarUrl = `https://q1.qlogo.cn/g?b=qq&nk=${uinMatch[1]}&s=640`;
+      }
+
+      if (/QrCode Scanned|Waiting for Confirm/i.test(trimmed)) {
+        this.snapshot.state = 'qr_scanned';
+        this.snapshot.stateText = '已扫码，请在手机 QQ 上点击确认登录';
+        this._broadcast('status', this.getStatus());
+      } else if (/QrCode Expired/i.test(trimmed)) {
+        this.snapshot.state = 'qr_expired';
+        this.snapshot.stateText = '二维码已过期，请点击刷新';
+        this.snapshot.qr = null;
+        this._broadcast('status', this.getStatus());
+      } else if (/Bot Online|Login Success|Keystore saved/i.test(trimmed)) {
+        if (!this.snapshot.selfUin) {
+          const ks = readJsonSafe(path.join(workDir, 'keystore.json'), null);
+          if (ks && Number(ks.Uin) > 10000) {
+            this.snapshot.selfUin = String(ks.Uin);
+            this.snapshot.avatarUrl = `https://q1.qlogo.cn/g?b=qq&nk=${ks.Uin}&s=640`;
+          }
+        }
+        this.snapshot.qr = null;
+        this.snapshot.state = 'online';
+        this.snapshot.stateText = 'Windows 无头 QQ 内核已在线';
+        const snap = this.getStatus();
+        this._broadcast('status', snap);
+        this._resolveQrWaiters(snap);
+      }
+      if (/ReverseWebSocket.*Connected|Connected to ws:\/\//i.test(trimmed)) {
+        this.snapshot.reverseWsConnected = true;
+        if (this.snapshot.selfUin && this.snapshot.state !== 'online') {
+          this.snapshot.state = 'online';
+          this.snapshot.stateText = 'Windows 无头 QQ 内核已在线';
+        }
+        this._broadcast('status', this.getStatus());
+      }
+    };
+
+    let outBuf = '';
+    child.stdout.on('data', (chunk) => {
+      outBuf += chunk.toString('utf8');
+      let nl;
+      while ((nl = outBuf.indexOf('\n')) >= 0) {
+        const line = outBuf.slice(0, nl);
+        outBuf = outBuf.slice(nl + 1);
+        handleOutputLine(line, 'info');
+      }
+    });
+
+    let errBuf = '';
+    child.stderr.on('data', (chunk) => {
+      errBuf += chunk.toString('utf8');
+      let nl;
+      while ((nl = errBuf.indexOf('\n')) >= 0) {
+        const line = errBuf.slice(0, nl);
+        errBuf = errBuf.slice(nl + 1);
+        handleOutputLine(line, 'warn');
+      }
+    });
+
+    if (this.winQrPollTimer) clearInterval(this.winQrPollTimer);
+    this.winQrPollTimer = setInterval(() => {
+      if (this.snapshot.state === 'online') return;
+      try {
+        if (!fs.existsSync(qrPath)) return;
+        const st = fs.statSync(qrPath);
+        if (st.size > 64 && st.mtimeMs > this.lastWinQrMtimeMs) {
+          const buf = fs.readFileSync(qrPath);
+          // Verify PNG header
+          if (buf.length > 64 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+            this.lastWinQrMtimeMs = st.mtimeMs;
+            this.snapshot.qr = {
+              pngDataUrl: `data:image/png;base64,${buf.toString('base64')}`,
+              qrcodeUrl: '',
+              expireAtMs: Date.now() + 120_000,
+              pollTimeInterval: 2,
+            };
+            this.snapshot.state = 'qr_ready';
+            this.snapshot.stateText = '请使用手机 QQ 扫描二维码 (Lagrange.OneBot)';
+            this.snapshot.lastError = '';
+            const snap = this.getStatus();
+            this._broadcast('status', snap);
+            this._resolveQrWaiters(snap);
+          }
+        }
+      } catch {}
+    }, 300);
+    this.winQrPollTimer.unref?.();
+
+    child.on('exit', (code, signal) => {
+      if (this.winQrPollTimer) {
+        clearInterval(this.winQrPollTimer);
+        this.winQrPollTimer = null;
+      }
+      if (this.worker === child) {
+        this.worker = null;
+        this.snapshot.running = false;
+        this.snapshot.pid = null;
+        this.snapshot.reverseWsConnected = false;
+        if (this.snapshot.state !== 'logged_out') {
+          this.snapshot.state = 'stopped';
+          this.snapshot.stateText = code === 0 ? '内核已停止' : `内核已退出 (code=${code ?? 'null'} signal=${signal ?? 'none'})`;
+        }
+        this._pushLog('info', `Windows worker exited (code=${code ?? 'null'}, signal=${signal ?? 'none'})`);
+        this._broadcast('status', this.getStatus());
+        this._resolveQrWaiters(this.getStatus());
+      }
+    });
+
+    return { ok: true, alreadyRunning: false, pid: child.pid };
+  }
+
   ensureWorkerStarted({ autoRequestQr = false } = {}) {
-    this.qqInfo = detectInstalledMacQQ();
+    this.qqInfo = this._detectBackend();
+    this.snapshot.engine = this.qqInfo.engine || this.snapshot.engine;
     this.snapshot.available = this.qqInfo.available;
     this.snapshot.qqVersion = this.qqInfo.version || '';
     this.snapshot.appid = this.qqInfo.appid || '';
     if (!this.qqInfo.available) {
       this.snapshot.state = 'unavailable';
-      this.snapshot.stateText = this.qqInfo.error || '未检测到 QQ.app';
+      this.snapshot.stateText = this.qqInfo.error || (this.platform === 'win32' ? '未检测到 Lagrange.OneBot.exe' : '未检测到 QQ.app');
       this.snapshot.lastError = this.snapshot.stateText;
       return { ok: false, error: this.snapshot.stateText };
     }
@@ -174,7 +433,11 @@ export class NativeNtqqDaemon {
       return { ok: true, alreadyRunning: true, pid: this.worker.pid };
     }
 
-    // Reap any stale orphan worker.mjs processes from previous crashes/restarts so two workers never fight over 3021
+    if (this.platform === 'win32') {
+      return this._startWindowsLagrangeWorker({ autoRequestQr });
+    }
+
+    // macOS: Reap stale orphan worker.mjs processes from previous crashes/restarts
     try {
       const out = execFileSync('/usr/bin/pgrep', ['-f', WORKER_PATH], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
       for (const line of out.split(/\r?\n/)) {
@@ -291,11 +554,23 @@ export class NativeNtqqDaemon {
     return { ok: true, alreadyRunning: false, pid: child.pid };
   }
 
-  async stopWorker() {
-    if (!this.worker) return { ok: true, stopped: true };
+  async stopWorker({ clearWinKeystore = false } = {}) {
+    if (this.winQrPollTimer) {
+      clearInterval(this.winQrPollTimer);
+      this.winQrPollTimer = null;
+    }
+    if (!this.worker) {
+      if (clearWinKeystore && this.platform === 'win32' && this.qqInfo?.workDir) {
+        try { fs.unlinkSync(path.join(this.qqInfo.workDir, 'keystore.json')); } catch {}
+        try { fs.unlinkSync(path.join(this.qqInfo.workDir, 'qr-0.png')); } catch {}
+      }
+      return { ok: true, stopped: true };
+    }
     const child = this.worker;
     this.worker = null;
-    try { child.send({ cmd: 'logout' }); } catch {}
+    if (this.platform !== 'win32') {
+      try { child.send?.({ cmd: 'logout' }); } catch {}
+    }
     await new Promise((resolve) => {
       const timer = setTimeout(() => {
         try { child.kill('SIGKILL'); } catch {}
@@ -305,8 +580,12 @@ export class NativeNtqqDaemon {
         clearTimeout(timer);
         resolve();
       });
-      try { child.kill('SIGTERM'); } catch {}
+      try { child.kill(); } catch {}
     });
+    if (clearWinKeystore && this.platform === 'win32' && this.qqInfo?.workDir) {
+      try { fs.unlinkSync(path.join(this.qqInfo.workDir, 'keystore.json')); } catch {}
+      try { fs.unlinkSync(path.join(this.qqInfo.workDir, 'qr-0.png')); } catch {}
+    }
     this.snapshot.running = false;
     this.snapshot.pid = null;
     this.snapshot.reverseWsConnected = false;
@@ -318,10 +597,16 @@ export class NativeNtqqDaemon {
   }
 
   async requestQrCode({ waitMs = 6000 } = {}) {
+    if (this.platform === 'win32' && this.worker && this.worker.exitCode === null) {
+      // Restart Lagrange worker cleanly if no valid QR is currently active so it emits a fresh qr-0.png
+      if (!this.snapshot.qr?.pngDataUrl) {
+        await this.stopWorker({ clearWinKeystore: false });
+      }
+    }
     const startRes = this.ensureWorkerStarted({ autoRequestQr: true });
     if (!startRes.ok) return { ok: false, error: startRes.error, ...this.getStatus() };
 
-    if (this.worker && this.worker.connected) {
+    if (this.platform !== 'win32' && this.worker && this.worker.connected) {
       this.snapshot.qr = null;
       this.worker.send({ cmd: 'get_qr' });
     }
@@ -356,7 +641,7 @@ export class NativeNtqqDaemon {
 
       const url = new URL(req.url || '/', `http://${this.host}:${this.port || 3191}`);
       if (req.method === 'GET' && url.pathname === '/healthz') {
-        return sendJson(req, res, 200, { ok: true, service: 'native-ntqq-daemon' });
+        return sendJson(req, res, 200, { ok: true, service: 'native-ntqq-daemon', platform: this.platform });
       }
 
       if (!this._isAuthorized(req, url)) {
@@ -399,12 +684,16 @@ export class NativeNtqqDaemon {
           }
           const r = this.ensureWorkerStarted({ autoRequestQr: false });
           if (!r.ok) return sendJson(req, res, 400, { ...this.getStatus(), ...r });
-          this.worker?.send({ cmd: 'quick_login', uin });
+          if (this.platform !== 'win32') {
+            this.worker?.send?.({ cmd: 'quick_login', uin });
+          }
           return sendJson(req, res, 200, this.getStatus());
         }
 
         if (req.method === 'POST' && url.pathname === '/api/ntqq/refresh-groups') {
-          this.worker?.send({ cmd: 'refresh_groups' });
+          if (this.platform !== 'win32') {
+            this.worker?.send?.({ cmd: 'refresh_groups' });
+          }
           return sendJson(req, res, 200, this.getStatus());
         }
 
@@ -414,8 +703,8 @@ export class NativeNtqqDaemon {
           if (!/^\d+$/.test(groupId)) {
             return sendJson(req, res, 400, { ok: false, error: 'Invalid groupId' });
           }
-          if (!this.worker || !this.worker.connected) {
-            return sendJson(req, res, 503, { ok: false, error: 'NTQQ worker is not running' });
+          if (this.platform === 'win32' || !this.worker || !this.worker.connected) {
+            return sendJson(req, res, 503, { ok: false, error: 'NTQQ worker IPC is not running' });
           }
           const reqId = `hist_${crypto.randomBytes(6).toString('hex')}`;
           const result = await new Promise((resolve) => {
@@ -457,7 +746,7 @@ export class NativeNtqqDaemon {
 
         if (req.method === 'POST' && (url.pathname === '/api/ntqq/stop' || url.pathname === '/api/ntqq/logout')) {
           const isLogout = url.pathname.endsWith('/logout');
-          await this.stopWorker();
+          await this.stopWorker({ clearWinKeystore: isLogout });
           if (isLogout) {
             this.snapshot.selfUin = '';
             this.snapshot.selfUid = '';
@@ -517,7 +806,7 @@ if (isMain) {
   process.on('SIGINT', () => { void shutdown(); });
   process.on('SIGTERM', () => { void shutdown(); });
   daemon.start().then((ep) => {
-    console.error(`[native-ntqq ${new Date().toISOString()}] Daemon listening on http://${ep.host}:${ep.port}`);
+    console.error(`[native-ntqq ${new Date().toISOString()}] Daemon (${process.platform}) listening on http://${ep.host}:${ep.port}`);
   }).catch((err) => {
     console.error(err?.stack || err);
     process.exit(1);

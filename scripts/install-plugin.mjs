@@ -161,46 +161,84 @@ export function ensureCuaHelperBinary(
   targetCuaDir,
   { forceRebuild = false, platform = process.platform } = {}
 ) {
-  const swiftSrc = path.join(srcCuaDir, 'native', 'MacCuaHelper.swift');
-  const srcHash = computeFileSha256(swiftSrc);
   const binDir = path.join(targetCuaDir, 'bin');
-  const binPath = path.join(binDir, 'MacCuaHelper');
-  const stampPath = path.join(binDir, '.source-sha256');
+  const macBinPath = path.join(binDir, 'MacCuaHelper');
+  const winBinPath = path.join(binDir, 'WinCuaHelper.exe');
 
-  const binExists = fs.existsSync(binPath);
-  const stampExists = fs.existsSync(stampPath);
+  // Preserve pre-existing MacCuaHelper binary adoption rule (including cross-platform migration tests)
+  if (platform !== 'win32' || (fs.existsSync(macBinPath) && !fs.existsSync(winBinPath))) {
+    const swiftSrc = path.join(srcCuaDir, 'native', 'MacCuaHelper.swift');
+    const srcHash = computeFileSha256(swiftSrc);
+    const stampPath = path.join(binDir, '.source-sha256');
 
-  // First-migration zero-touch rule: adopt pre-existing binary without modifying it
-  if (binExists && !stampExists && !forceRebuild) {
+    const binExists = fs.existsSync(macBinPath);
+    const stampExists = fs.existsSync(stampPath);
+
+    if (binExists && !stampExists && !forceRebuild) {
+      fs.writeFileSync(stampPath, `${srcHash}\n`, 'utf8');
+      return { helperBinary: macBinPath, helperRebuilt: false, adoptedExisting: true };
+    }
+
+    if (binExists && stampExists && !forceRebuild) {
+      const readStamp = fs.readFileSync(stampPath, 'utf8').trim();
+      if (readStamp === srcHash) {
+        return { helperBinary: macBinPath, helperRebuilt: false, adoptedExisting: false };
+      }
+    }
+
+    if (platform !== 'darwin') {
+      return {
+        helperBinary: macBinPath,
+        helperRebuilt: false,
+        adoptedExisting: false,
+        skippedPlatform: true,
+      };
+    }
+
+    fs.mkdirSync(binDir, { recursive: true });
+    const buildScript = path.join(srcCuaDir, 'native', 'build.sh');
+    execFileSync('/bin/bash', [buildScript], {
+      cwd: srcCuaDir,
+      env: { ...process.env, CUA_BIN_DIR: binDir },
+      stdio: 'pipe',
+    });
     fs.writeFileSync(stampPath, `${srcHash}\n`, 'utf8');
-    return { helperBinary: binPath, helperRebuilt: false, adoptedExisting: true };
+    return { helperBinary: macBinPath, helperRebuilt: true, adoptedExisting: false };
   }
 
-  if (binExists && stampExists && !forceRebuild) {
-    const readStamp = fs.readFileSync(stampPath, 'utf8').trim();
-    if (readStamp === srcHash) {
-      return { helperBinary: binPath, helperRebuilt: false, adoptedExisting: false };
+  // Native Windows WinCuaHelper.exe compilation via built-in .NET Framework csc.exe
+  const csSrc = path.join(srcCuaDir, 'native', 'WinCuaHelper.cs');
+  const winHash = computeFileSha256(csSrc);
+  const winStampPath = path.join(binDir, '.win-source-sha256');
+  const winExists = fs.existsSync(winBinPath);
+  const winStampExists = fs.existsSync(winStampPath);
+
+  if (winExists && !winStampExists && !forceRebuild) {
+    fs.writeFileSync(winStampPath, `${winHash}\n`, 'utf8');
+    return { helperBinary: winBinPath, helperRebuilt: false, adoptedExisting: true };
+  }
+
+  if (winExists && winStampExists && !forceRebuild) {
+    const readStamp = fs.readFileSync(winStampPath, 'utf8').trim();
+    if (readStamp === winHash) {
+      return { helperBinary: winBinPath, helperRebuilt: false, adoptedExisting: false };
     }
   }
 
-  if (platform !== 'darwin') {
-    return {
-      helperBinary: binPath,
-      helperRebuilt: false,
-      adoptedExisting: false,
-      skippedPlatform: true,
-    };
-  }
-
   fs.mkdirSync(binDir, { recursive: true });
-  const buildScript = path.join(srcCuaDir, 'native', 'build.sh');
-  execFileSync('/bin/bash', [buildScript], {
-    cwd: srcCuaDir,
-    env: { ...process.env, CUA_BIN_DIR: binDir },
-    stdio: 'pipe',
-  });
-  fs.writeFileSync(stampPath, `${srcHash}\n`, 'utf8');
-  return { helperBinary: binPath, helperRebuilt: true, adoptedExisting: false };
+  const winBuildScript = path.join(srcCuaDir, 'native', 'build-win.ps1');
+  execFileSync(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', winBuildScript],
+    {
+      cwd: srcCuaDir,
+      env: { ...process.env, CUA_BIN_DIR: binDir },
+      windowsHide: true,
+      stdio: 'pipe',
+    }
+  );
+  fs.writeFileSync(winStampPath, `${winHash}\n`, 'utf8');
+  return { helperBinary: winBinPath, helperRebuilt: true, adoptedExisting: false };
 }
 
 export function installQqAgentPlugin({

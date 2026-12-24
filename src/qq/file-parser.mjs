@@ -1,11 +1,13 @@
 // Zero-dependency common document parser for QQ attachments:
-// Supports TXT, MD, CSV, JSON, HTML/code, XLSX/XLSM (Python stdlib zipfile+XML),
-// PDF (pypdf with macOS native PDFKit fallback), and DOCX/DOC/RTF (textutil/zipfile).
+// Supports TXT, MD, CSV, JSON, HTML/code, XLSX/XLSM (pure-Node ZIP+XML with Python fallback),
+// PDF (pypdf -> macOS PDFKit -> pure-Node FlateDecode PDF stream extractor),
+// and DOCX/ODT/DOC/RTF (macOS textutil / pure-Node ZIP+XML).
 
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { truncateText } from './text-utils.mjs';
 
 const MAX_FILE_BYTES = 25 * 1024 * 1024;
@@ -13,8 +15,8 @@ const MAX_FILE_BYTES = 25 * 1024 * 1024;
 const PLAIN_TEXT_EXTS = new Set([
   '.txt', '.md', '.markdown', '.csv', '.tsv', '.json', '.yaml', '.yml',
   '.xml', '.log', '.ini', '.conf', '.cfg', '.env', '.sql', '.sh', '.bash',
-  '.zsh', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.py', '.swift',
-  '.go', '.rs', '.java', '.c', '.cpp', '.h', '.css', '.scss', '.html', '.htm',
+  '.zsh', '.ps1', '.bat', '.cmd', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx',
+  '.py', '.swift', '.cs', '.go', '.rs', '.java', '.c', '.cpp', '.h', '.css', '.scss', '.html', '.htm',
 ]);
 
 export function buildCleanSubprocessEnv(baseEnv = process.env) {
@@ -27,39 +29,577 @@ export function buildCleanSubprocessEnv(baseEnv = process.env) {
   return clean;
 }
 
-let cachedPythonBin = null;
+let cachedPythonCmd = undefined;
 
-function resolvePythonBin() {
-  if (cachedPythonBin) return cachedPythonBin;
-  const candidates = [
-    '/opt/homebrew/bin/python3',
-    '/Library/Frameworks/Python.framework/Versions/Current/bin/python3',
-    '/Library/Frameworks/Python.framework/Versions/3.12/bin/python3',
-    '/opt/anaconda3/bin/python3',
-    '/usr/local/bin/python3',
-    '/usr/bin/python3',
-    path.join(os.homedir(), '.pyenv', 'shims', 'python3'),
-    'python3',
-  ];
+export function resolvePythonCommand() {
+  if (cachedPythonCmd !== undefined) return cachedPythonCmd;
+  const candidates = process.platform === 'win32'
+    ? [
+        { bin: 'C:\\Windows\\py.exe', prefixArgs: ['-3'] },
+        { bin: 'py.exe', prefixArgs: ['-3'] },
+        { bin: 'python.exe', prefixArgs: [] },
+        { bin: 'python3.exe', prefixArgs: [] },
+      ]
+    : [
+        { bin: '/opt/homebrew/bin/python3', prefixArgs: [] },
+        { bin: '/Library/Frameworks/Python.framework/Versions/Current/bin/python3', prefixArgs: [] },
+        { bin: '/Library/Frameworks/Python.framework/Versions/3.12/bin/python3', prefixArgs: [] },
+        { bin: '/opt/anaconda3/bin/python3', prefixArgs: [] },
+        { bin: '/usr/local/bin/python3', prefixArgs: [] },
+        { bin: '/usr/bin/python3', prefixArgs: [] },
+        { bin: path.join(os.homedir(), '.pyenv', 'shims', 'python3'), prefixArgs: [] },
+        { bin: 'python3', prefixArgs: [] },
+      ];
+
   const env = buildCleanSubprocessEnv();
-  for (const bin of candidates) {
-    if (bin !== 'python3' && !fs.existsSync(bin)) continue;
+  for (const cand of candidates) {
+    if (path.isAbsolute(cand.bin) && !fs.existsSync(cand.bin)) continue;
     try {
-      execFileSync(bin, ['-c', 'import sys; assert sys.version_info >= (3, 7)'], {
-        timeout: 3000,
-        stdio: 'ignore',
-        env,
-      });
-      cachedPythonBin = bin;
-      return bin;
+      const out = execFileSync(
+        cand.bin,
+        [...cand.prefixArgs, '-c', 'import sys; assert sys.version_info >= (3, 7); print(sys.executable)'],
+        {
+          timeout: 3000,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          windowsHide: true,
+          env,
+        }
+      );
+      if (out && out.trim() && !/WindowsApps/i.test(out)) {
+        cachedPythonCmd = cand;
+        return cand;
+      }
+      if (out && out.trim()) {
+        cachedPythonCmd = cand;
+        return cand;
+      }
     } catch {}
   }
-  return 'python3';
+  cachedPythonCmd = null;
+  return null;
+}
+
+// Pure-Node IEEE 802.3 CRC32 + minimal ZIP reader/writer (zero external deps!)
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let c = i;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(buf) {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    crc = CRC32_TABLE[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+export function createZipBuffer(entries) {
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+  const items = Array.isArray(entries)
+    ? entries
+    : Object.entries(entries || {}).map(([name, data]) => ({ name, data }));
+
+  for (const item of items) {
+    const nameBuf = Buffer.from(String(item.name).replace(/\\/g, '/'), 'utf8');
+    const rawBuf = Buffer.isBuffer(item.data) ? item.data : Buffer.from(String(item.data ?? ''), 'utf8');
+    const compBuf = zlib.deflateRawSync(rawBuf);
+    const sum = crc32(rawBuf);
+
+    const localHdr = Buffer.alloc(30);
+    localHdr.writeUInt32LE(0x04034b50, 0);
+    localHdr.writeUInt16LE(20, 4);
+    localHdr.writeUInt16LE(0x0800, 6); // UTF-8 flag
+    localHdr.writeUInt16LE(8, 8); // Deflate
+    localHdr.writeUInt16LE(0, 10);
+    localHdr.writeUInt16LE(0, 12);
+    localHdr.writeUInt32LE(sum, 14);
+    localHdr.writeUInt32LE(compBuf.length, 18);
+    localHdr.writeUInt32LE(rawBuf.length, 22);
+    localHdr.writeUInt16LE(nameBuf.length, 26);
+    localHdr.writeUInt16LE(0, 28);
+
+    localParts.push(localHdr, nameBuf, compBuf);
+
+    const centralHdr = Buffer.alloc(46);
+    centralHdr.writeUInt32LE(0x02014b50, 0);
+    centralHdr.writeUInt16LE(20, 4);
+    centralHdr.writeUInt16LE(20, 6);
+    centralHdr.writeUInt16LE(0x0800, 8);
+    centralHdr.writeUInt16LE(8, 10);
+    centralHdr.writeUInt16LE(0, 12);
+    centralHdr.writeUInt16LE(0, 14);
+    centralHdr.writeUInt32LE(sum, 16);
+    centralHdr.writeUInt32LE(compBuf.length, 20);
+    centralHdr.writeUInt32LE(rawBuf.length, 24);
+    centralHdr.writeUInt16LE(nameBuf.length, 28);
+    centralHdr.writeUInt16LE(0, 30);
+    centralHdr.writeUInt16LE(0, 32);
+    centralHdr.writeUInt16LE(0, 34);
+    centralHdr.writeUInt16LE(0, 36);
+    centralHdr.writeUInt32LE(0, 38);
+    centralHdr.writeUInt32LE(offset, 42);
+
+    centralParts.push(centralHdr, nameBuf);
+    offset += localHdr.length + nameBuf.length + compBuf.length;
+  }
+
+  const centralBuf = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(items.length, 8);
+  eocd.writeUInt16LE(items.length, 10);
+  eocd.writeUInt32LE(centralBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localParts, centralBuf, eocd]);
+}
+
+export function readZipEntries(buf) {
+  const minEocd = 22;
+  if (!Buffer.isBuffer(buf) || buf.length < minEocd) {
+    throw new Error('Invalid ZIP archive (too small)');
+  }
+  let eocdOffset = -1;
+  const searchFloor = Math.max(0, buf.length - 65557);
+  for (let i = buf.length - minEocd; i >= searchFloor; i -= 1) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset < 0) {
+    throw new Error('Invalid ZIP archive (EOCD signature not found)');
+  }
+
+  const totalEntries = buf.readUInt16LE(eocdOffset + 10);
+  const centralSize = buf.readUInt32LE(eocdOffset + 12);
+  const centralOffset = buf.readUInt32LE(eocdOffset + 16);
+  if (centralOffset + centralSize > buf.length) {
+    throw new Error('Corrupt ZIP central directory');
+  }
+
+  const entries = new Map();
+  let ptr = centralOffset;
+  for (let idx = 0; idx < totalEntries && ptr + 46 <= centralOffset + centralSize; idx += 1) {
+    if (buf.readUInt32LE(ptr) !== 0x02014b50) break;
+    const method = buf.readUInt16LE(ptr + 10);
+    const compSize = buf.readUInt32LE(ptr + 20);
+    const uncompSize = buf.readUInt32LE(ptr + 24);
+    const nameLen = buf.readUInt16LE(ptr + 28);
+    const extraLen = buf.readUInt16LE(ptr + 30);
+    const commentLen = buf.readUInt16LE(ptr + 32);
+    const localOffset = buf.readUInt32LE(ptr + 42);
+    const entryName = buf.subarray(ptr + 46, ptr + 46 + nameLen).toString('utf8').replace(/\\/g, '/');
+    ptr += 46 + nameLen + extraLen + commentLen;
+
+    if (entryName.endsWith('/') || uncompSize > 48 * 1024 * 1024) continue;
+    if (localOffset + 30 > buf.length || buf.readUInt32LE(localOffset) !== 0x04034b50) continue;
+    const localNameLen = buf.readUInt16LE(localOffset + 26);
+    const localExtraLen = buf.readUInt16LE(localOffset + 28);
+    const dataStart = localOffset + 30 + localNameLen + localExtraLen;
+    const dataEnd = dataStart + compSize;
+    if (dataEnd > buf.length) continue;
+
+    const rawSlice = buf.subarray(dataStart, dataEnd);
+    if (method === 0) {
+      entries.set(entryName, rawSlice);
+    } else if (method === 8) {
+      entries.set(entryName, zlib.inflateRawSync(rawSlice, { maxOutputLength: 48 * 1024 * 1024 }));
+    }
+  }
+  return entries;
+}
+
+function decodeXmlEntities(str) {
+  return String(str || '')
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+}
+
+function parseXmlAttrs(attrText) {
+  const attrs = {};
+  const re = /([A-Za-z_][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+  let m;
+  while ((m = re.exec(attrText)) !== null) {
+    attrs[m[1]] = decodeXmlEntities(m[2] ?? m[3] ?? '');
+  }
+  return attrs;
+}
+
+function extractXmlTValues(xmlFragment) {
+  const parts = [];
+  const tRe = /<(?:[\w.-]+:)?t(?:\s[^>]*)?>([\s\S]*?)<\/(?:[\w.-]+:)?t>/g;
+  let m;
+  while ((m = tRe.exec(xmlFragment)) !== null) {
+    parts.push(decodeXmlEntities(m[1]));
+  }
+  return parts.join('');
+}
+
+function colRefToIndex(cellRef) {
+  const m = /^([A-Z]+)/i.exec(cellRef || '');
+  if (!m) return 0;
+  let idx = 0;
+  const letters = m[1].toUpperCase();
+  for (let i = 0; i < letters.length; i += 1) {
+    idx = idx * 26 + (letters.charCodeAt(i) - 64);
+  }
+  return Math.max(0, idx - 1);
+}
+
+function parseXlsxPureNode(filePath, maxChars, query = '') {
+  const maxRows = 150;
+  const budgetChars = maxChars + 2000;
+  const terms = String(query || '')
+    .split(/[\s,，、;；/|]+/)
+    .map((t) => t.trim().toLowerCase())
+    .filter(Boolean);
+
+  const zipBuf = fs.readFileSync(filePath);
+  const entries = readZipEntries(zipBuf);
+
+  const shared = [];
+  if (entries.has('xl/sharedStrings.xml')) {
+    const ssXml = entries.get('xl/sharedStrings.xml').toString('utf8');
+    const siRe = /<(?:[\w.-]+:)?si(?:\s[^>]*)?>([\s\S]*?)<\/(?:[\w.-]+:)?si>/g;
+    let m;
+    while ((m = siRe.exec(ssXml)) !== null) {
+      shared.push(extractXmlTValues(m[1]));
+    }
+  }
+
+  const rels = new Map();
+  if (entries.has('xl/_rels/workbook.xml.rels')) {
+    const relXml = entries.get('xl/_rels/workbook.xml.rels').toString('utf8');
+    const relRe = /<(?:[\w.-]+:)?Relationship\s+([^>]*?)\/?>/g;
+    let m;
+    while ((m = relRe.exec(relXml)) !== null) {
+      const a = parseXmlAttrs(m[1]);
+      const rid = a.Id || '';
+      let target = String(a.Target || '').replace(/^\/+/, '');
+      if (target && !target.startsWith('xl/')) target = `xl/${target}`;
+      if (rid && target) rels.set(rid, target);
+    }
+  }
+
+  const sheetsMeta = [];
+  if (entries.has('xl/workbook.xml')) {
+    const wbXml = entries.get('xl/workbook.xml').toString('utf8');
+    const sheetRe = /<(?:[\w.-]+:)?sheet\s+([^>]*?)\/?>/g;
+    let m;
+    while ((m = sheetRe.exec(wbXml)) !== null) {
+      const a = parseXmlAttrs(m[1]);
+      const sname = a.name || 'Sheet';
+      const ridKey = Object.keys(a).find((k) => k === 'r:id' || k.endsWith(':id'));
+      const target = ridKey ? rels.get(a[ridKey]) : '';
+      if (target && entries.has(target)) {
+        sheetsMeta.push([sname, target]);
+      }
+    }
+  }
+  if (sheetsMeta.length === 0) {
+    for (const name of [...entries.keys()].sort()) {
+      if (name.startsWith('xl/worksheets/sheet') && name.endsWith('.xml')) {
+        sheetsMeta.push([name.split('/').pop(), name]);
+      }
+    }
+  }
+
+  const outSheets = [];
+  let totalChars = 0;
+  let totalRowsAll = 0;
+  let matchedRowsAll = 0;
+  let anyTruncated = false;
+
+  for (const [sname, spath] of sheetsMeta) {
+    if (totalChars >= budgetChars) {
+      anyTruncated = true;
+      break;
+    }
+    const sheetXml = entries.get(spath).toString('utf8');
+    const rowsOut = [];
+    let rowCount = 0;
+    let matchedCount = 0;
+    let headerLine = '';
+
+    const rowRe = /<(?:[\w.-]+:)?row(?:\s[^>]*)?>([\s\S]*?)<\/(?:[\w.-]+:)?row>/g;
+    let rm;
+    while ((rm = rowRe.exec(sheetXml)) !== null) {
+      const rowBody = rm[1];
+      const rowVals = new Map();
+      let maxC = -1;
+      const cellRe = /<(?:[\w.-]+:)?c(\s[^>]*?)?(?:\/>|>([\s\S]*?)<\/(?:[\w.-]+:)?c>)/g;
+      let cm;
+      while ((cm = cellRe.exec(rowBody)) !== null) {
+        const attrs = parseXmlAttrs(cm[1] || '');
+        const inner = cm[2] || '';
+        const ref = attrs.r || '';
+        const ci = ref ? colRefToIndex(ref) : (maxC + 1);
+        const ctype = attrs.t || '';
+        let val = '';
+        if (ctype === 'inlineStr') {
+          val = extractXmlTValues(inner);
+        } else {
+          const vm = /<(?:[\w.-]+:)?v(?:\s[^>]*)?>([\s\S]*?)<\/(?:[\w.-]+:)?v>/.exec(inner);
+          const raw = vm ? decodeXmlEntities(vm[1]) : '';
+          if (ctype === 's') {
+            const idx = Number(raw);
+            val = Number.isInteger(idx) && idx >= 0 && idx < shared.length ? shared[idx] : raw;
+          } else if (ctype === 'b') {
+            val = raw === '1' ? 'TRUE' : 'FALSE';
+          } else {
+            val = raw;
+          }
+        }
+        val = String(val).replace(/\r/g, ' ').replace(/\n/g, ' ').trim();
+        if (val !== '') {
+          rowVals.set(ci, val);
+          if (ci > maxC) maxC = ci;
+        }
+      }
+
+      if (maxC >= 0) {
+        rowCount += 1;
+        totalRowsAll += 1;
+        const cols = [];
+        const colCap = Math.min(maxC + 1, 30);
+        for (let i = 0; i < colCap; i += 1) {
+          cols.push(rowVals.get(i) || '');
+        }
+        const line = cols.join(' | ');
+        if (rowCount === 1) headerLine = line;
+
+        if (terms.length > 0) {
+          const low = line.toLowerCase();
+          if (terms.some((t) => low.includes(t))) {
+            matchedCount += 1;
+            matchedRowsAll += 1;
+            if (totalChars < budgetChars) {
+              if (rowsOut.length === 0 && headerLine && rowCount > 1) {
+                rowsOut.push(headerLine);
+                totalChars += headerLine.length + 1;
+              }
+              rowsOut.push(`[R${rowCount}] ${line}`);
+              totalChars += line.length + 10;
+            } else {
+              anyTruncated = true;
+            }
+          }
+        } else if (rowCount <= maxRows && totalChars < budgetChars) {
+          rowsOut.push(line);
+          totalChars += line.length + 1;
+        } else {
+          anyTruncated = true;
+        }
+      }
+    }
+
+    if (terms.length > 0) {
+      const header = `=== Sheet: ${sname} (共 ${rowCount} 行, 关键词匹配 ${matchedCount} 行) ===`;
+      const body = rowsOut.length > 0 ? rowsOut.join('\n') : '(该工作表无匹配行)';
+      outSheets.push(`${header}\n${body}`);
+    } else {
+      const header = `=== Sheet: ${sname} (共 ${rowCount} 行, 显示前 ${rowsOut.length} 行) ===`;
+      outSheets.push(`${header}\n${rowsOut.join('\n')}`);
+    }
+  }
+
+  return {
+    text: outSheets.join('\n\n'),
+    meta: {
+      sheets: sheetsMeta.length,
+      totalRows: totalRowsAll,
+      ...(query ? { matchedRows: matchedRowsAll } : {}),
+      engine: 'node-zipxml',
+    },
+    truncatedByParser: anyTruncated,
+  };
+}
+
+function parseDocxOrOdtPureNode(filePath, ext) {
+  const entries = readZipEntries(fs.readFileSync(filePath));
+  if (ext === '.docx' && entries.has('word/document.xml')) {
+    const xml = entries.get('word/document.xml').toString('utf8');
+    const paras = [];
+    const pRe = /<(?:[\w.-]+:)?p(?:\s[^>]*)?>([\s\S]*?)<\/(?:[\w.-]+:)?p>/g;
+    let m;
+    while ((m = pRe.exec(xml)) !== null) {
+      const line = extractXmlTValues(m[1]).trim();
+      if (line) paras.push(line);
+    }
+    return { text: paras.join('\n'), meta: { engine: 'node-zipxml' } };
+  }
+  if (ext === '.odt' && entries.has('content.xml')) {
+    const xml = entries.get('content.xml').toString('utf8');
+    const paras = [];
+    const pRe = /<text:(?:p|h)(?:\s[^>]*)?>([\s\S]*?)<\/text:(?:p|h)>/g;
+    let m;
+    while ((m = pRe.exec(xml)) !== null) {
+      const stripped = decodeXmlEntities(m[1].replace(/<[^>]+>/g, '')).trim();
+      if (stripped) paras.push(stripped);
+    }
+    return { text: paras.join('\n'), meta: { engine: 'node-zipxml' } };
+  }
+  throw new Error(`Missing XML document body inside ${ext}`);
+}
+
+function decodePdfLiteralString(raw) {
+  let out = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (ch !== '\\') {
+      out += ch;
+      continue;
+    }
+    i += 1;
+    if (i >= raw.length) break;
+    const nxt = raw[i];
+    if (nxt === 'n') out += '\n';
+    else if (nxt === 'r') out += '\r';
+    else if (nxt === 't') out += '\t';
+    else if (nxt === 'b') out += '\b';
+    else if (nxt === 'f') out += '\f';
+    else if (nxt >= '0' && nxt <= '7') {
+      let oct = nxt;
+      if (i + 1 < raw.length && raw[i + 1] >= '0' && raw[i + 1] <= '7') oct += raw[++i];
+      if (i + 1 < raw.length && raw[i + 1] >= '0' && raw[i + 1] <= '7') oct += raw[++i];
+      out += String.fromCharCode(parseInt(oct, 8));
+    } else if (nxt === '\r' || nxt === '\n') {
+      if (nxt === '\r' && raw[i + 1] === '\n') i += 1;
+    } else {
+      out += nxt;
+    }
+  }
+  return out;
+}
+
+function decodePdfHexString(hexRaw) {
+  const clean = hexRaw.replace(/\s+/g, '');
+  const padded = clean.length % 2 === 1 ? `${clean}0` : clean;
+  const buf = Buffer.from(padded, 'hex');
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+    let u16 = '';
+    for (let i = 2; i + 1 < buf.length; i += 2) {
+      u16 += String.fromCharCode(buf.readUInt16BE(i));
+    }
+    return u16;
+  }
+  return buf.toString('latin1');
+}
+
+function extractTextFromPdfContentStream(contentLatin1) {
+  const lines = [];
+  const btRe = /\bBT\b([\s\S]*?)\bET\b/g;
+  let bm;
+  while ((bm = btRe.exec(contentLatin1)) !== null) {
+    const block = bm[1];
+    let current = '';
+    const tokRe = /(\((?:\\.|[^\\()])*\)|<[0-9A-Fa-f\s]+>|\[(?:\\.|[^\]])*\]|\b(?:Tj|TJ|Td|TD|T\*|'|")\b)/g;
+    let lastOperand = '';
+    let tm;
+    while ((tm = tokRe.exec(block)) !== null) {
+      const tok = tm[1];
+      if (tok.startsWith('(') || tok.startsWith('<') || tok.startsWith('[')) {
+        lastOperand = tok;
+      } else if (tok === 'Tj' || tok === "'" || tok === '"') {
+        if (tok === "'" || tok === '"') {
+          if (current.trim()) lines.push(current.trim());
+          current = '';
+        }
+        if (lastOperand.startsWith('(')) {
+          current += decodePdfLiteralString(lastOperand.slice(1, -1));
+        } else if (lastOperand.startsWith('<')) {
+          current += decodePdfHexString(lastOperand.slice(1, -1));
+        }
+        lastOperand = '';
+      } else if (tok === 'TJ' && lastOperand.startsWith('[')) {
+        const subRe = /(\((?:\\.|[^\\()])*\)|<[0-9A-Fa-f\s]+>|-?\d+(?:\.\d+)?)/g;
+        let sm;
+        while ((sm = subRe.exec(lastOperand)) !== null) {
+          const st = sm[1];
+          if (st.startsWith('(')) current += decodePdfLiteralString(st.slice(1, -1));
+          else if (st.startsWith('<')) current += decodePdfHexString(st.slice(1, -1));
+          else if (Number(st) < -180) current += ' ';
+        }
+        lastOperand = '';
+      } else if (tok === 'Td' || tok === 'TD' || tok === 'T*') {
+        if (current.trim()) {
+          lines.push(current.trim());
+          current = '';
+        }
+      }
+    }
+    if (current.trim()) lines.push(current.trim());
+  }
+  return lines.join('\n').trim();
+}
+
+function parsePdfPureNode(filePath, maxChars) {
+  const buf = fs.readFileSync(filePath);
+  const latin = buf.toString('latin1');
+  const streamRe = /<<([\s\S]*?)>>\s*stream\r?\n/g;
+  const chunks = [];
+  let total = 0;
+  let streamIdx = 0;
+  let m;
+  while ((m = streamRe.exec(latin)) !== null) {
+    const dict = m[1];
+    if (/\/Subtype\s*\/Image\b/.test(dict)) continue;
+    const start = m.index + m[0].length;
+    const end = latin.indexOf('endstream', start);
+    if (end < 0) break;
+    let sliceEnd = end;
+    if (buf[sliceEnd - 1] === 0x0a) sliceEnd -= 1;
+    if (buf[sliceEnd - 1] === 0x0d) sliceEnd -= 1;
+    const rawStream = buf.subarray(start, sliceEnd);
+
+    let decodedLatin = '';
+    if (/\/FlateDecode\b/.test(dict)) {
+      try {
+        decodedLatin = zlib.inflateSync(rawStream, { maxOutputLength: 16 * 1024 * 1024 }).toString('latin1');
+      } catch {
+        try {
+          decodedLatin = zlib.inflateRawSync(rawStream, { maxOutputLength: 16 * 1024 * 1024 }).toString('latin1');
+        } catch {}
+      }
+    } else if (!/\/Filter\b/.test(dict)) {
+      decodedLatin = rawStream.toString('latin1');
+    }
+
+    if (decodedLatin && /\bBT\b/.test(decodedLatin)) {
+      const txt = extractTextFromPdfContentStream(decodedLatin);
+      if (txt) {
+        streamIdx += 1;
+        const block = `--- Stream ${streamIdx} ---\n${txt}`;
+        chunks.push(block);
+        total += block.length;
+        if (total >= maxChars + 2000) break;
+      }
+    }
+  }
+  return { text: chunks.join('\n\n'), meta: { streams: streamIdx, engine: 'node-pdfstream' } };
 }
 
 function decodeTextBuffer(buf) {
   let utf8 = buf.toString('utf8');
-  // Strip UTF-8 BOM
   if (utf8.charCodeAt(0) === 0xfeff) utf8 = utf8.slice(1);
   // If replacement characters appear, try GB18030 (common for Windows Chinese TXT/CSV)
   const replCount = (utf8.match(/\uFFFD/g) || []).length;
@@ -91,161 +631,6 @@ function stripHtmlBasic(html) {
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 }
-
-const XLSX_PY_SCRIPT = `
-import sys, zipfile, xml.etree.ElementTree as ET, re, json
-
-path = sys.argv[1]
-max_rows = int(sys.argv[2]) if len(sys.argv) > 2 else 150
-max_chars = int(sys.argv[3]) if len(sys.argv) > 3 else 12000
-query = sys.argv[4].strip() if len(sys.argv) > 4 else ''
-terms = [t.lower() for t in re.split(r'[\\s,，、;；/|]+', query) if t.strip()] if query else []
-
-def col_idx(cell_ref):
-    m = re.match(r'^([A-Z]+)', cell_ref or '')
-    if not m: return 0
-    idx = 0
-    for ch in m.group(1):
-        idx = idx * 26 + (ord(ch) - 64)
-    return max(0, idx - 1)
-
-def local(tag):
-    return tag.split('}', 1)[-1] if '}' in tag else tag
-
-out_sheets = []
-total_chars = 0
-total_rows_all = 0
-matched_rows_all = 0
-any_truncated = False
-with zipfile.ZipFile(path, 'r') as z:
-    names = set(z.namelist())
-    shared = []
-    if 'xl/sharedStrings.xml' in names:
-        root = ET.fromstring(z.read('xl/sharedStrings.xml'))
-        for si in root:
-            if local(si.tag) != 'si': continue
-            parts = []
-            for elem in si.iter():
-                if local(elem.tag) == 't' and elem.text:
-                    parts.append(elem.text)
-            shared.append(''.join(parts))
-
-    rels = {}
-    if 'xl/_rels/workbook.xml.rels' in names:
-        rroot = ET.fromstring(z.read('xl/_rels/workbook.xml.rels'))
-        for rel in rroot:
-            rid = rel.attrib.get('Id', '')
-            target = rel.attrib.get('Target', '').lstrip('/')
-            if target and not target.startswith('xl/'):
-                target = 'xl/' + target
-            rels[rid] = target
-
-    sheets_meta = []
-    if 'xl/workbook.xml' in names:
-        wroot = ET.fromstring(z.read('xl/workbook.xml'))
-        for elem in wroot.iter():
-            if local(elem.tag) == 'sheet':
-                sname = elem.attrib.get('name', 'Sheet')
-                rid = ''
-                for k, v in elem.attrib.items():
-                    if k.endswith('}id') or k == 'r:id':
-                        rid = v
-                        break
-                target = rels.get(rid, '')
-                if target in names:
-                    sheets_meta.append((sname, target))
-    if not sheets_meta:
-        for n in sorted(names):
-            if n.startswith('xl/worksheets/sheet') and n.endswith('.xml'):
-                sheets_meta.append((n.split('/')[-1], n))
-
-    for sname, spath in sheets_meta:
-        if total_chars >= max_chars:
-            any_truncated = True
-            break
-        sroot = ET.fromstring(z.read(spath))
-        rows_out = []
-        row_count = 0
-        matched_count = 0
-        header_line = ''
-        for elem in sroot.iter():
-            if local(elem.tag) != 'row':
-                continue
-            row_vals = {}
-            max_c = -1
-            for c in elem:
-                if local(c.tag) != 'c':
-                    continue
-                ref = c.attrib.get('r', '')
-                ci = col_idx(ref) if ref else (max_c + 1)
-                ctype = c.attrib.get('t', '')
-                val = ''
-                if ctype == 'inlineStr':
-                    parts = [t.text for t in c.iter() if local(t.tag) == 't' and t.text]
-                    val = ''.join(parts)
-                else:
-                    v_el = None
-                    for ch in c:
-                        if local(ch.tag) == 'v':
-                            v_el = ch
-                            break
-                    raw = v_el.text if (v_el is not None and v_el.text is not None) else ''
-                    if ctype == 's':
-                        try:
-                            val = shared[int(raw)]
-                        except Exception:
-                            val = raw
-                    elif ctype == 'b':
-                        val = 'TRUE' if raw == '1' else 'FALSE'
-                    else:
-                        val = raw
-                val = str(val).replace('\\r', ' ').replace('\\n', ' ').strip()
-                if val != '':
-                    row_vals[ci] = val
-                    if ci > max_c:
-                        max_c = ci
-            if max_c >= 0:
-                row_count += 1
-                total_rows_all += 1
-                line = ' | '.join(row_vals.get(i, '') for i in range(min(max_c + 1, 30)))
-                if row_count == 1:
-                    header_line = line
-                if terms:
-                    low = line.lower()
-                    if any(t in low for t in terms):
-                        matched_count += 1
-                        matched_rows_all += 1
-                        if total_chars < max_chars:
-                            if not rows_out and header_line and row_count > 1:
-                                rows_out.append(header_line)
-                                total_chars += len(header_line) + 1
-                            rows_out.append(f"[R{row_count}] {line}")
-                            total_chars += len(line) + 10
-                        else:
-                            any_truncated = True
-                else:
-                    if row_count <= max_rows and total_chars < max_chars:
-                        rows_out.append(line)
-                        total_chars += len(line) + 1
-                    else:
-                        any_truncated = True
-        if terms:
-            header = f"=== Sheet: {sname} (共 {row_count} 行, 关键词匹配 {matched_count} 行) ==="
-            body = "\\n".join(rows_out) if rows_out else "(该工作表无匹配行)"
-            out_sheets.append(header + "\\n" + body)
-        else:
-            header = f"=== Sheet: {sname} (共 {row_count} 行, 显示前 {len(rows_out)} 行) ==="
-            out_sheets.append(header + "\\n" + "\\n".join(rows_out))
-
-print(json.dumps({
-    "ok": True,
-    "sheets": len(sheets_meta),
-    "totalRows": total_rows_all,
-    "matchedRows": matched_rows_all,
-    "truncated": any_truncated,
-    "text": "\\n\\n".join(out_sheets)
-}, ensure_ascii=False))
-`;
 
 const PDF_PY_SCRIPT = `
 import sys, json
@@ -287,43 +672,8 @@ for i in 0..<doc.pageCount {
 print(out)
 `;
 
-const DOCX_PY_SCRIPT = `
-import sys, zipfile, xml.etree.ElementTree as ET
-path = sys.argv[1]
-with zipfile.ZipFile(path, 'r') as z:
-    xml_data = z.read('word/document.xml')
-root = ET.fromstring(xml_data)
-paras = []
-for p in root.iter():
-    if p.tag.endswith('}p') or p.tag == 'p':
-        texts = [t.text for t in p.iter() if (t.tag.endswith('}t') or t.tag == 't') and t.text]
-        line = ''.join(texts).strip()
-        if line:
-            paras.append(line)
-print('\\n'.join(paras))
-`;
-
 function parseXlsx(filePath, maxChars, query = '') {
-  const py = resolvePythonBin();
-  const args = ['-c', XLSX_PY_SCRIPT, filePath, '150', String(maxChars + 2000)];
-  if (query) args.push(String(query));
-  const stdout = execFileSync(py, args, {
-    timeout: 15_000,
-    maxBuffer: 8 * 1024 * 1024,
-    encoding: 'utf8',
-    env: buildCleanSubprocessEnv(),
-  });
-  const parsed = JSON.parse(stdout.trim());
-  if (!parsed.ok) throw new Error(parsed.error || 'XLSX parse failed');
-  return {
-    text: parsed.text || '',
-    meta: {
-      sheets: parsed.sheets || 0,
-      totalRows: parsed.totalRows || 0,
-      ...(query ? { matchedRows: parsed.matchedRows || 0 } : {}),
-    },
-    truncatedByParser: Boolean(parsed.truncated),
-  };
+  return parseXlsxPureNode(filePath, maxChars, query);
 }
 
 function filterTextByQuery(text, query, { isDelimited = false, maxChars = 12_000 } = {}) {
@@ -363,32 +713,41 @@ function filterTextByQuery(text, query, { isDelimited = false, maxChars = 12_000
 }
 
 function parsePdf(filePath, maxChars) {
-  const py = resolvePythonBin();
+  const pyCmd = resolvePythonCommand();
   const cleanEnv = buildCleanSubprocessEnv();
-  try {
-    const stdout = execFileSync(py, ['-c', PDF_PY_SCRIPT, filePath, String(maxChars + 2000)], {
-      timeout: 20_000,
-      maxBuffer: 4 * 1024 * 1024,
-      encoding: 'utf8',
-      env: cleanEnv,
-    });
-    const parsed = JSON.parse(stdout.trim());
-    if (parsed.ok) {
-      return { text: parsed.text || '', meta: { pages: parsed.pages || 0, engine: 'pypdf' } };
-    }
-  } catch {}
-
-  if (process.platform === 'darwin' && fs.existsSync('/usr/bin/swift')) {
-    const text = execFileSync('/usr/bin/swift', ['-e', PDF_SWIFT_SCRIPT, filePath], {
-      timeout: 25_000,
-      maxBuffer: 4 * 1024 * 1024,
-      encoding: 'utf8',
-      env: cleanEnv,
-    });
-    return { text: text.trim(), meta: { engine: 'pdfkit' } };
+  if (pyCmd) {
+    try {
+      const stdout = execFileSync(
+        pyCmd.bin,
+        [...pyCmd.prefixArgs, '-c', PDF_PY_SCRIPT, filePath, String(maxChars + 2000)],
+        {
+          timeout: 20_000,
+          maxBuffer: 4 * 1024 * 1024,
+          encoding: 'utf8',
+          windowsHide: true,
+          env: cleanEnv,
+        }
+      );
+      const parsed = JSON.parse(stdout.trim());
+      if (parsed.ok) {
+        return { text: parsed.text || '', meta: { pages: parsed.pages || 0, engine: 'pypdf' } };
+      }
+    } catch {}
   }
 
-  throw new Error('No PDF text extractor available (pypdf / PDFKit)');
+  if (process.platform === 'darwin' && fs.existsSync('/usr/bin/swift')) {
+    try {
+      const text = execFileSync('/usr/bin/swift', ['-e', PDF_SWIFT_SCRIPT, filePath], {
+        timeout: 25_000,
+        maxBuffer: 4 * 1024 * 1024,
+        encoding: 'utf8',
+        env: cleanEnv,
+      });
+      return { text: text.trim(), meta: { engine: 'pdfkit' } };
+    } catch {}
+  }
+
+  return parsePdfPureNode(filePath, maxChars);
 }
 
 function parseWordDoc(filePath, ext) {
@@ -404,15 +763,18 @@ function parseWordDoc(filePath, ext) {
       if (text && text.trim()) return { text: text.trim(), meta: { engine: 'textutil' } };
     } catch {}
   }
-  if (ext === '.docx') {
-    const py = resolvePythonBin();
-    const text = execFileSync(py, ['-c', DOCX_PY_SCRIPT, filePath], {
-      timeout: 15_000,
-      maxBuffer: 4 * 1024 * 1024,
-      encoding: 'utf8',
-      env: cleanEnv,
-    });
-    return { text: text.trim(), meta: { engine: 'python-zipxml' } };
+  if (ext === '.docx' || ext === '.odt') {
+    return parseDocxOrOdtPureNode(filePath, ext);
+  }
+  if (ext === '.rtf') {
+    const raw = fs.readFileSync(filePath, 'latin1');
+    const txt = raw
+      .replace(/\\par\b/g, '\n')
+      .replace(/\\'[0-9a-fA-F]{2}/g, ' ')
+      .replace(/\\[a-zA-Z]+-?\d*\s?/g, '')
+      .replace(/[{}]/g, '')
+      .trim();
+    return { text: txt, meta: { engine: 'node-rtf' } };
   }
   throw new Error(`Unsupported document format: ${ext}`);
 }
@@ -461,7 +823,7 @@ export function extractFileContent(filePath, { fileName = '', maxChars = 12_000,
     } else {
       return {
         ok: false,
-        error: `暂不支持直接解析 ${ext} 文件（已支持 XLSX/PDF/TXT/MD/CSV/JSON/DOCX/DOC/RTF/HTML 等）`,
+        error: `暂不支持直接解析 ${ext} 文件（已支持 XLSX/PDF/TXT/MD/CSV/JSON/DOCX/ODT/RTF/HTML 等）`,
       };
     }
 

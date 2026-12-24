@@ -12,7 +12,11 @@ import { LeanMcpServer } from './jsonrpc-stdio.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const PLUGIN_ROOT = path.resolve(__dirname, '..');
-export const DEFAULT_HELPER_BIN = path.join(PLUGIN_ROOT, 'bin', 'MacCuaHelper');
+export const DEFAULT_HELPER_BIN = path.join(
+  PLUGIN_ROOT,
+  'bin',
+  process.platform === 'win32' ? 'WinCuaHelper.exe' : 'MacCuaHelper'
+);
 export const DEFAULT_SHOTS_DIR = path.join(PLUGIN_ROOT, 'shots');
 
 export function formatCompactAxTree(res) {
@@ -67,10 +71,12 @@ export class MacCuaBridge {
   _ensureProcess() {
     if (this.proc && !this.proc.killed && this.proc.exitCode === null) return this.proc;
     if (!fs.existsSync(this.helperBin)) {
-      throw new Error(`MacCuaHelper binary not found at ${this.helperBin}. Run native/build.sh first.`);
+      const hint = process.platform === 'win32' ? 'native/build-win.ps1' : 'native/build.sh';
+      throw new Error(`CUA helper binary not found at ${this.helperBin}. Run ${hint} or scripts/install-plugin.mjs first.`);
     }
     const child = spawn(this.helperBin, [], {
       stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
     });
     this.proc = child;
     this.buf = '';
@@ -177,8 +183,8 @@ export function createCuaMcpServer({
 
   const server = new LeanMcpServer({
     name: 'cua',
-    version: '1.0.0',
-    instructions: 'Native macOS Accessibility-first Computer Use server. Prefer cua_ax_tree + cua_act over blind coordinate clicks. Physical Esc stops automation immediately.',
+    version: '1.1.0',
+    instructions: 'Native Accessibility/UIAutomation-first Computer Use server (Windows & macOS). Prefer cua_ax_tree + cua_act over blind coordinate clicks. Physical Esc stops automation immediately.',
   });
 
   server.registerTool({

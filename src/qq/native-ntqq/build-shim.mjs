@@ -1,10 +1,12 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_SHIM_SOURCE = path.join(__dirname, 'qq_magic_shim.c');
+export const PROJECT_ROOT = path.resolve(__dirname, '..', '..', '..');
 
 export function ensureMagicShimDylib(outDir = __dirname, { sourcePath = DEFAULT_SHIM_SOURCE } = {}) {
   fs.mkdirSync(outDir, { recursive: true });
@@ -43,6 +45,7 @@ export function detectInstalledMacQQ(qqAppPath = '/Applications/QQ.app') {
   if (!fs.existsSync(wrapperPath)) {
     return {
       available: false,
+      platform: 'darwin',
       qqAppPath,
       appDir,
       wrapperPath,
@@ -69,7 +72,6 @@ export function detectInstalledMacQQ(qqAppPath = '/Applications/QQ.app') {
       const quaMatch = /V1_MAC_NQ_[A-Za-z0-9._-]+/.exec(latin);
       if (quaMatch) qua = quaMatch[0];
 
-      // Match null-delimited (or printable string) 9-digit Tencent SubAppIds starting with 537
       const subIds = latin.match(/(?:^|[\x00-\x1f])(537\d{6})(?=[\x00-\x1f]|$)/g) || [];
       if (subIds.length > 0) {
         const numeric = [...new Set(subIds.map((s) => s.replace(/[^\d]/g, '')))]
@@ -85,6 +87,7 @@ export function detectInstalledMacQQ(qqAppPath = '/Applications/QQ.app') {
 
   return {
     available: true,
+    platform: 'darwin',
     qqAppPath,
     appDir,
     wrapperPath,
@@ -94,5 +97,94 @@ export function detectInstalledMacQQ(qqAppPath = '/Applications/QQ.app') {
     buildVersion,
     qua,
     appid,
+  };
+}
+
+export function detectWindowsLagrange(projectRoot = PROJECT_ROOT) {
+  const lagrangeDir = path.join(projectRoot, 'lagrange');
+  const candidates = [
+    process.env.QQ_BOT_LAGRANGE_BIN || '',
+    path.join(lagrangeDir, 'Lagrange.OneBot.exe'),
+    path.join(lagrangeDir, 'Lagrange.OneBot', 'Lagrange.OneBot.exe'),
+    path.join(os.homedir(), 'Lagrange.OneBot', 'Lagrange.OneBot.exe'),
+  ].filter(Boolean);
+
+  for (const binPath of candidates) {
+    if (fs.existsSync(binPath) && fs.statSync(binPath).isFile()) {
+      const workDir = path.dirname(binPath);
+      return {
+        available: true,
+        engine: 'lagrange-win',
+        binPath,
+        workDir,
+        appSettingsPath: path.join(workDir, 'appsettings.json'),
+        qrPath: path.join(workDir, 'qr-0.png'),
+        version: 'Lagrange.OneBot (Windows Native)',
+        appid: 'Lagrange.Core',
+      };
+    }
+  }
+
+  return {
+    available: false,
+    engine: 'lagrange-win',
+    binPath: path.join(lagrangeDir, 'Lagrange.OneBot.exe'),
+    workDir: lagrangeDir,
+    appSettingsPath: path.join(lagrangeDir, 'appsettings.json'),
+    qrPath: path.join(lagrangeDir, 'qr-0.png'),
+    error: `未检测到 ${path.join(lagrangeDir, 'Lagrange.OneBot.exe')}（可运行 scripts/setup-windows.ps1 -DownloadLagrange 一键下载，或使用 SnowLuma / NapCat 连接反向 WS）。`,
+  };
+}
+
+export function detectInstalledWinQQ(explicitRoot = '') {
+  const roots = [
+    explicitRoot,
+    process.env.QQ_BOT_WIN_QQNT_DIR || '',
+    'C:\\Program Files\\Tencent\\QQNT',
+    'C:\\Program Files (x86)\\Tencent\\QQNT',
+    path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Tencent', 'QQNT'),
+    path.join(process.env.LOCALAPPDATA || '', 'Tencent', 'QQNT'),
+  ].filter(Boolean);
+
+  for (const root of roots) {
+    if (!fs.existsSync(root)) continue;
+    const appBase = path.join(root, 'resources', 'app');
+    const versionsDir = path.join(appBase, 'versions');
+    let versionDir = appBase;
+    let version = '9.9.15';
+
+    if (fs.existsSync(versionsDir)) {
+      try {
+        const vers = fs.readdirSync(versionsDir, { withFileTypes: true })
+          .filter((d) => d.isDirectory() && /^\d+\./.test(d.name))
+          .map((d) => d.name)
+          .sort()
+          .reverse();
+        if (vers.length > 0) {
+          version = vers[0];
+          versionDir = path.join(versionsDir, vers[0]);
+        }
+      } catch {}
+    }
+
+    const wrapperPath = path.join(versionDir, 'wrapper.node');
+    if (fs.existsSync(wrapperPath)) {
+      return {
+        available: true,
+        platform: 'win32',
+        qqAppPath: root,
+        appDir: versionDir,
+        wrapperPath,
+        version,
+        qua: `V1_WIN_NQ_${version.replace(/-/g, '_')}_GW_B`,
+        appid: '537234773',
+      };
+    }
+  }
+
+  return {
+    available: false,
+    platform: 'win32',
+    error: '未找到 Windows QQNT 安装目录。',
   };
 }
