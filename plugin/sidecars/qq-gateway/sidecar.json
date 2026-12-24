@@ -1,6 +1,6 @@
 {
   "display_name": "QQ Social Gateway",
-  "description": "Cross-platform OneBot v11 Gateway (Reverse WS for built-in Native Headless NTQQ engine + Forward WS/HTTP for SnowLuma), 4-tier SQLite memory engine, Gemini Helium bounded episode scheduler, and WebUI Console.",
+  "description": "Cross-platform QQ Social Gateway (built-in self-developed Reverse WS + Native Headless Windows/macOS NTQQ wrapper.node engine), 4-tier SQLite memory engine, Gemini Helium bounded episode scheduler, and WebUI Console.",
   "command": "node",
   "args": ["run-gateway.mjs"],
   "restart_policy": "always",
@@ -14,7 +14,7 @@
   "arguments": [
     {
       "key": "ONEBOT_TRANSPORT",
-      "description": "OneBot v11 transport: reverse-ws (recommended on macOS with built-in Native NTQQ engine), forward-ws (SnowLuma/NapCat), or auto.",
+      "description": "Transport mode: reverse-ws (recommended for built-in Native Windows/macOS NTQQ engine), auto, or forward-ws.",
       "string_arg": {
         "default_value": "auto",
         "placeholder": "reverse-ws | forward-ws | auto"

@@ -13,10 +13,9 @@
 2. **原生 Windows UI Automation 桌面操控插件 (`WinCuaHelper.exe`)**
    - 与 macOS 版 `MacCuaHelper` 协议 100% 对齐：基于 Windows 原生 `UIAutomationClient` 控件树 (`cua_ax_tree` / `cua_act`)、DPI 感知窗口/屏幕截图 (`cua_screenshot`)、Win32 `SendInput` 键鼠与中英文剪贴板无损输入 (`cua_mouse` / `cua_keyboard`)。
    - 内置密码管理器窗口硬屏蔽（1Password / Bitwarden / KeePass / KeePassXC / Windows 凭据与 UAC）、**物理 `Esc` 键全局紧急制动钩子 (`WH_KEYBOARD_LL`)**，以及基于 `SetThreadExecutionState` 的**防息屏保活**。
-3. **原生无头直连官方 Windows QQNT 内核（免云端签名服 · 零 Docker）**
-   - **方案 A（默认推荐 · 免云端签名服无头直连）**：自动从注册表识别本机已安装的官方 **Windows 版 QQ (`QQNT`)**，通过纯 Node.js PE64 导入表映射技术（不修改原 QQ 目录任何文件）直接在 `node.exe` 中无头加载 `wrapper.node` (`win-ntqq`)！**100% 腾讯本地签名、免任何第三方云端签名服、不弹窗、内存极低**，直接在桌面主控台与 WebUI 内刷出腾讯官方登录二维码、支持缓存快速登录与群历史拉取。
-   - **方案 B（NapCat / LLOneBot / SnowLuma）**：完美兼容反向 WebSocket (`ws://127.0.0.1:3001/onebot/v11/ws`) 与 SnowLuma 正向 WS+HTTP 自动令牌发现。
-   - **方案 C（Lagrange.OneBot 备用）**：当机器未安装官方桌面 QQ 时可回退托管 `lagrange\Lagrange.OneBot.exe`。
+3. **自研无头直连官方 Windows QQNT 内核 + 自研反向 WS（免第三方框架 · 免云端签名服 · 零 Docker）**
+   - 自动从注册表识别本机已安装的官方 **Windows 版 QQ (`QQNT`)**，通过纯 Node.js PE64 导入表映射垫片（不修改原 QQ 目录任何文件）直接在 `node.exe` 中无头加载 `wrapper.node` (`win-ntqq`)，并通过手写零依赖 RFC 6455 反向 WebSocket (`src/qq/onebot-reverse-ws.mjs`) 直连通信！
+   - **100% 腾讯本地原生签名、不依赖任何第三方协议端或云端签名服、不弹窗、内存极低**，直接在桌面主控台与 WebUI 内刷出腾讯官方登录二维码、支持缓存快速登录与群历史拉取。
 4. **纯 Node 零依赖文档解析与安全防护**
    - 内置纯 Node `node:zlib` ZIP/XML 与 PDF 内容流提取器，**即使 Windows 未安装 Python / pypdf** 也能原生解析群文件 `.xlsx`、`.docx`、`.odt`、`.pdf`、`.csv`、`.txt`（自动识别 GB18030 / UTF-8 中文编码）。
    - 直连 Antigravity `language_server.exe agentapi`（`shell: false`，彻底杜绝 Windows `cmd.exe` `.bat` 换行截断与命令注入）。
@@ -28,9 +27,8 @@
 ### Step 1：运行 Windows 一键初始化与编译脚本
 在 PowerShell 中进入项目目录执行：
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup-windows.ps1 -DownloadLagrange
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup-windows.ps1
 ```
-（如你使用已有的 NapCat 或 SnowLuma，可省略 `-DownloadLagrange` 参数。）
 
 该脚本会自动完成：
 1. 校验 Node.js (`>= 22.5`) 与内置 `node:sqlite` FTS5 全文检索引擎。

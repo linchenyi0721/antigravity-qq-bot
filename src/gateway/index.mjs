@@ -1031,12 +1031,6 @@ export class QqBotGateway {
         forwardHttpUrl: this.onebotHttp.httpUrl,
         self: this.selfInfo,
       },
-      snowluma: {
-        httpUrl: this.onebotHttp.httpUrl,
-        wsUrl: this.onebotWs.wsUrl,
-        wsConnected: Boolean(this.onebotWs?.connected || this.reverseWs?.connected),
-        self: this.selfInfo,
-      },
       runtime: {
         mode: this.config.runtime.mode,
         model: this.config.runtime.model,

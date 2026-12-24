@@ -123,7 +123,6 @@ namespace AntigravityQQStudio
         private TextBox _cfgConsModelBox;
         private ComboBox _cfgTransportCombo;
         private TextBox _cfgRevPortBox;
-        private TextBox _cfgSnowlumaBox;
         private CheckBox _cfgPersonaDrivenChk;
         private CheckBox _cfgProactiveChk;
         private TextBox _cfgActiveProbBox;
@@ -846,16 +845,15 @@ namespace AntigravityQQStudio
                 LineHeight = 20
             };
             WrapPanel setupActions = new WrapPanel { Margin = new Thickness(0, 10, 0, 0) };
-            Button syncLagBtn = MakeButton("一键同步 Lagrange 反向 WS 令牌", false);
-            syncLagBtn.Margin = new Thickness(0, 0, 8, 0);
-            syncLagBtn.Click += delegate
+            Button refreshNtBtn = MakeButton("刷新协议连接状态", false);
+            refreshNtBtn.Margin = new Thickness(0, 0, 8, 0);
+            refreshNtBtn.Click += async delegate
             {
-                bool ok = _client.SpawnDetachedNode("scripts/init-lagrange.mjs", "");
-                ShowToast(ok ? "已同步 config.json 与 lagrange/appsettings.json" : "未找到 scripts/init-lagrange.mjs");
+                await RefreshLiveStatusAsync(true);
             };
-            setupActions.Children.Add(syncLagBtn);
+            setupActions.Children.Add(refreshNtBtn);
 
-            Button startGwBtn = MakeButton("启动本地 Gateway (:3190)", false);
+            Button startGwBtn = MakeButton("检查 / 启动本地 Gateway", false);
             startGwBtn.Click += async delegate
             {
                 _client.SpawnDetachedNode("src/gateway/cli.mjs", "start");
@@ -867,7 +865,7 @@ namespace AntigravityQQStudio
             StackPanel acctBody = new StackPanel();
             acctBody.Children.Add(_qqAccountSummary);
             acctBody.Children.Add(setupActions);
-            rightStack.Children.Add(MakeCard("Windows OneBot 协议层状态 (Lagrange.OneBot / NapCat / SnowLuma)", acctBody));
+            rightStack.Children.Add(MakeCard("Windows 原生自研无头 NTQQ 协议内核 (win-ntqq · 自研反向 WS)", acctBody));
 
             _ntqqLogsBox = MakeMultilineBox(280, true);
             rightStack.Children.Add(MakeCard("无头 QQ 内核实时日志", _ntqqLogsBox));
@@ -1107,10 +1105,9 @@ namespace AntigravityQQStudio
             _cfgTransportCombo.SelectedIndex = 0;
             Grid.SetRow(_cfgTransportCombo, 7); Grid.SetColumn(_cfgTransportCombo, 1); form.Children.Add(_cfgTransportCombo);
 
-            _cfgRevPortBox = AddFormRow(form, 8, "反向 WS 监听端口：");
-            _cfgSnowlumaBox = AddFormRow(form, 9, "SnowLuma 目录 (可选)：");
+            _cfgRevPortBox = AddFormRow(form, 8, "自研反向 WS 监听端口：");
 
-            sp.Children.Add(MakeCard("基础白名单、群友黑名单、模型与 OneBot 传输配置", form));
+            sp.Children.Add(MakeCard("基础白名单、群友黑名单、模型与自研反向 WS 配置", form));
 
             StackPanel socialStack = new StackPanel();
             _cfgPersonaDrivenChk = MakeCheck("按人格设定自动调节群聊活跃度（取消勾选后，下方手动填写的两个概率立即生效）");
@@ -1353,7 +1350,7 @@ namespace AntigravityQQStudio
             }
             catch
             {
-                if (_qrHintText != null) _qrHintText.Text = "本地 127.0.0.1:3191 守护进程未启动（也可直接使用 SnowLuma / NapCat 连接 Gateway）";
+                if (_qrHintText != null) _qrHintText.Text = "本地 127.0.0.1:3191 自研无头 NTQQ 守护进程未启动";
             }
 
             // 3. CUA status
@@ -1389,7 +1386,7 @@ namespace AntigravityQQStudio
             string stateText = BackendClient.GetStr(nt, "stateText", "");
             string uin = BackendClient.GetStr(nt, "selfUin", "");
             string nick = BackendClient.GetStr(nt, "selfNick", "");
-            string engine = BackendClient.GetStr(nt, "engine", "lagrange-win");
+            string engine = BackendClient.GetStr(nt, "engine", "win-ntqq");
             bool wsConn = BackendClient.GetBool(nt, "reverseWsConnected", false);
 
             bool online = (state == "online");
@@ -1434,16 +1431,16 @@ namespace AntigravityQQStudio
                 _qrPlaceholder.Visibility = Visibility.Visible;
                 _qrPlaceholder.Text = online
                     ? ("🟢 QQ " + uin + " 已在线\n无需重复扫码")
-                    : "点击下方「获取 / 刷新二维码」\n或使用 SnowLuma / NapCat 连接";
+                    : "点击下方「获取 / 刷新二维码」\n启动自研无头 NTQQ 内核";
             }
 
             if (_qqAccountSummary != null)
             {
                 _qqAccountSummary.Text = string.Format(
-                    "工作目录: {0}\n协议内核: {1} ({2})\n反向 WS 地址: {3} ({4})\n当前账号: {5}",
+                    "工作目录: {0}\n协议内核: {1} ({2})\n自研反向 WS: {3} ({4})\n当前账号: {5}",
                     _client.ProjectRoot,
                     engine,
-                    BackendClient.GetBool(nt, "available", false) ? "已就绪" : "待安装二进制",
+                    BackendClient.GetBool(nt, "available", false) ? "已就绪 · 直连官方 QQNT wrapper.node" : "未检测到本机官方 QQNT",
                     BackendClient.GetStr(nt, "reverseWsUrl", ""),
                     wsConn ? "已连接" : "等待连接",
                     string.IsNullOrEmpty(uin) ? "未登录" : (uin + " " + nick));
@@ -1938,7 +1935,6 @@ namespace AntigravityQQStudio
                 _cfgTransportCombo.SelectedItem = tr;
                 Dictionary<string, object> rev = BackendClient.GetObj(ob, "reverseWs");
                 _cfgRevPortBox.Text = BackendClient.GetInt(rev, "port", 3001).ToString(CultureInfo.InvariantCulture);
-                _cfgSnowlumaBox.Text = BackendClient.GetStr(ob, "snowlumaHomeDir", "");
 
                 Dictionary<string, object> social = BackendClient.GetObj(cfg, "social");
                 Dictionary<string, object> rl = BackendClient.GetObj(social, "rateLimit");
@@ -1989,7 +1985,6 @@ namespace AntigravityQQStudio
                 Dictionary<string, object> ob = new Dictionary<string, object>();
                 ob["transport"] = (_cfgTransportCombo.SelectedItem != null) ? _cfgTransportCombo.SelectedItem.ToString() : "auto";
                 ob["reverseWs"] = rev;
-                ob["snowlumaHomeDir"] = _cfgSnowlumaBox.Text.Trim();
 
                 Dictionary<string, object> rt = new Dictionary<string, object>();
                 rt["model"] = _cfgModelBox.Text.Trim();

@@ -182,12 +182,12 @@ export function renderManagementWebUi(defaultChatKey = 'group:123456789') {
         </div>
       </section>
 
-      <!-- TAB 1B: NATIVE MACOS HEADLESS NTQQ LOGIN -->
+      <!-- TAB 1B: NATIVE HEADLESS NTQQ LOGIN -->
       <section class="tab" id="tab-qqlogin">
         <div class="grid2">
           <div class="card" style="text-align:center">
             <h3>
-              <span>🐧 原生 macOS 无头 QQ 扫码登录</span>
+              <span>🐧 原生自研无头 NTQQ 扫码登录</span>
               <span class="tag teal" id="ntqqStateTag">检测中...</span>
             </h3>
             <div class="muted" id="ntqqStateText">零 Docker · 免云端签名服 · 免审核直连腾讯 MSF</div>
@@ -373,11 +373,11 @@ export function renderManagementWebUi(defaultChatKey = 'group:123456789') {
             <div>
               <div class="row">
                 <div style="flex:1">
-                  <label class="muted">OneBot 传输模式</label>
+                  <label class="muted">自研反向 WS 传输模式</label>
                   <select id="cfgTransport" class="mt8">
-                    <option value="reverse-ws">reverse-ws（推荐 · 内置原生无头 NTQQ 引擎）</option>
-                    <option value="auto">auto（macOS 自动反向 WS，Win 自动 SnowLuma）</option>
-                    <option value="forward-ws">forward-ws（Windows SnowLuma 正向 WS+HTTP）</option>
+                    <option value="reverse-ws">reverse-ws（推荐 · 内置自研无头 NTQQ 引擎）</option>
+                    <option value="auto">auto（默认 · 自动启用自研反向 WS 直连）</option>
+                    <option value="forward-ws">forward-ws（外部正向 WS+HTTP 兼容模式）</option>
                     <option value="both">both（同时启用）</option>
                   </select>
                 </div>
@@ -493,7 +493,7 @@ export function renderManagementWebUi(defaultChatKey = 'group:123456789') {
             <div class="row mt8">
               <label style="display:flex;align-items:center;gap:6px;font-size:12.5px"><input id="cfgKeepDisplayAwake" type="checkbox" style="width:auto" /> 防息屏保活（物理屏幕 0 亮度常黑时不进入系统休眠/自动锁屏）</label>
             </div>
-            <div class="muted mt8">开启桌面操控后仅对管理员私聊（及可选群内管理员 @机器人）生效，且需在 macOS「隐私与安全性」为 Antigravity / MacCuaHelper 开启辅助功能与录屏权限。</div>
+            <div class="muted mt8">开启桌面操控后仅对管理员私聊（及可选群内管理员 @机器人）生效（Windows 原生基于 WinCuaHelper.exe UIAutomation 免额外配置；macOS 需开启辅助功能与录屏权限）。</div>
           </div>
         </div>
         <div class="row">
