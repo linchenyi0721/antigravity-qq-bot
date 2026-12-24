@@ -151,6 +151,7 @@ let wrapper = null;
 let engine = null;
 let netSvc = null;
 let loginSvc = null;
+let startupSession = null;
 let session = null;
 let msgSvc = null;
 let groupSvc = null;
@@ -1512,9 +1513,12 @@ async function activateSession(loginInfo = {}) {
   clearQuickLoginTimer();
   activatingSession = true;
   try {
-    let uin = safeStr(loginInfo.uin || loginInfo.mainAccount || lastQuickLoginAttemptUin || selfUin);
-    let uid = safeStr(loginInfo.uid || selfUid);
-    let nick = safeStr(loginInfo.nickName || loginInfo.nickname || selfNick);
+    const infoObj = (typeof loginInfo === 'string' || typeof loginInfo === 'number')
+      ? { uin: String(loginInfo) }
+      : (loginInfo || {});
+    let uin = safeStr(infoObj.uin || infoObj.mainAccount || lastQuickLoginAttemptUin || selfUin);
+    let uid = safeStr(infoObj.uid || selfUid);
+    let nick = safeStr(infoObj.nickName || infoObj.nickname || selfNick);
 
     if (!uid || !uin) {
       const list = await refreshLoginList();
@@ -1543,7 +1547,16 @@ async function activateSession(loginInfo = {}) {
 
     setState('session_init', `正在启动 QQ ${selfUin} 的消息会话内核...`);
 
-    const dependAdapter = pin({
+    const wrapSafeAdapter = (base) => pin(new Proxy(base, {
+      has: () => true,
+      get(target, prop) {
+        if (prop in target) return target[prop];
+        if (typeof prop !== 'string' || prop === 'then') return undefined;
+        return () => {};
+      },
+    }));
+
+    const dependAdapter = wrapSafeAdapter({
       onSendOidbReq: () => {},
       onSendSSOReq: () => {},
       onReadFeedCntInfo: () => {},
@@ -1554,12 +1567,12 @@ async function activateSession(loginInfo = {}) {
         emitLog('warn', `MSF SSO error ${code}: ${msg}`);
       },
     });
-    const dispatchAdapter = pin({
+    const dispatchAdapter = wrapSafeAdapter({
       dispatchRequest: () => {},
       dispatchCall: () => {},
       dispatchCallWithJson: () => {},
     });
-    const sessionListener = pin({
+    const sessionListener = wrapSafeAdapter({
       onSessionInitComplete: (errCode) => {
         emitLog('info', `onSessionInitComplete errCode=${errCode}`);
         if (Number(errCode) !== 0) {
@@ -1810,7 +1823,24 @@ async function activateSession(loginInfo = {}) {
 
     const isWin = process.platform === 'win32';
     const ntPlatform = isWin ? 3 : 4;
-    session = pin(wrapper.NodeIQQNTWrapperSession.create());
+    if (typeof wrapper.NodeIQQNTWrapperSession?.create === 'function') {
+      session = pin(wrapper.NodeIQQNTWrapperSession.create());
+    } else if (wrapper.NodeIQQNTStartupSessionWrapper) {
+      startupSession = pin(
+        typeof wrapper.NodeIQQNTStartupSessionWrapper.createWithModuleList === 'function'
+          ? wrapper.NodeIQQNTStartupSessionWrapper.createWithModuleList(['nt'])
+          : wrapper.NodeIQQNTStartupSessionWrapper.create()
+      );
+      const idMap = startupSession.getSessionIdList?.();
+      const ntSessionId = (idMap instanceof Map ? idMap.get('nt') : idMap?.nt) || 'nt_1';
+      session = pin(wrapper.NodeIQQNTWrapperSession.getNTWrapperSession(ntSessionId));
+    } else if (typeof wrapper.NodeIQQNTWrapperSession?.getNTWrapperSession === 'function') {
+      session = pin(wrapper.NodeIQQNTWrapperSession.getNTWrapperSession('nt_1'));
+    }
+    if (!session) {
+      throw new Error('Failed to create NodeIQQNTWrapperSession instance');
+    }
+
     session.init(
       {
         selfUin,
@@ -1828,9 +1858,9 @@ async function activateSession(loginInfo = {}) {
         },
         extDataPath: accountDir,
         clientVer: qqInfo.version || (isWin ? '9.9.37-54395' : '6.9.71-34958'),
-        a2: safeStr(loginInfo.a2 || ''),
-        d2: safeStr(loginInfo.d2 || ''),
-        d2Key: safeStr(loginInfo.d2Key || ''),
+        a2: safeStr(infoObj.a2 || ''),
+        d2: safeStr(infoObj.d2 || ''),
+        d2Key: safeStr(infoObj.d2Key || ''),
         machineId,
         platform: ntPlatform,
         deviceType: 2,
@@ -1871,7 +1901,11 @@ async function activateSession(loginInfo = {}) {
       dispatchAdapter,
       sessionListener
     );
-    session.startNT(0);
+    if (startupSession && typeof startupSession.start === 'function') {
+      startupSession.start();
+    } else if (typeof session.startNT === 'function') {
+      session.startNT(0);
+    }
   } catch (err) {
     lastError = String(err?.message || err);
     emitLog('error', `activateSession failed: ${lastError}`);
@@ -1893,6 +1927,7 @@ async function shutdown() {
     ws = null;
   }
   wsConnected = false;
+  try { startupSession?.stop?.(); } catch {}
   try { session?.close?.(''); } catch {}
   try { session?.destroy?.(); } catch {}
   try { loginSvc?.destroy?.(); } catch {}
