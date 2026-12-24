@@ -2,7 +2,7 @@
 
 原生运行在 **Google Antigravity App** 中的跨平台（**Windows + macOS**）QQ 机器人系统：
 - **原生双平台桌面控台与零 Docker 架构**：
-  - **Windows 原生版**：内置零外部 SDK 编译的 **WPF Aurora 暗色桌面主控台 + 系统托盘 (`dist\AntigravityQQAgent.exe`)**、原生 **Windows UI Automation 桌面操控助手 (`WinCuaHelper.exe`)**，无头托管 Windows **`Lagrange.OneBot.exe`** 实时扫码（同时兼容 **NapCat / LLOneBot / SnowLuma**）。
+  - **Windows 原生版**：内置零外部 SDK 编译的 **WPF Aurora 暗色桌面主控台 + 系统托盘 (`dist\AntigravityQQAgent.exe`)**、纯 Node 原生无头直连官方 **Windows QQNT `wrapper.node` (`win-ntqq` · 免云端签名服)**、以及原生 **Windows UI Automation 桌面操控助手 (`WinCuaHelper.exe`)**（同时兼容 **NapCat / LLOneBot / SnowLuma / Lagrange**）。
   - **macOS 原生版**：内置 SwiftUI Aurora 菜单栏控台 (`Antigravity QQ Agent.app`)、无头 `QQ.app wrapper.node` 直连与 `MacCuaHelper` 辅助功能操控。
 - **4 层 SQLite 认知记忆引擎**：融合 **Hermes Agent**（硬上限核心记忆 + 冻结前缀缓存 + SQLite FTS5）、**Letta**（异步睡眠时间整理）、**Mem0**（原地冲突合并）与 **Zep/Graphiti**（双时态事实替代链），彻底告别把记忆堆在聊天记录里的低效模式。
 - **零外部 npm 依赖 & 纯 Node 文档解析**：直接基于 Node.js 22.5+/24+ 内置 `node:sqlite` (FTS5)、`node:zlib`（纯 Node 免 Python 解析 `.xlsx`/`.docx`/`.odt`/`.pdf` + GB18030 自动识别）、原生 `WebSocket` 与 `node:http`。

@@ -13,10 +13,10 @@
 2. **原生 Windows UI Automation 桌面操控插件 (`WinCuaHelper.exe`)**
    - 与 macOS 版 `MacCuaHelper` 协议 100% 对齐：基于 Windows 原生 `UIAutomationClient` 控件树 (`cua_ax_tree` / `cua_act`)、DPI 感知窗口/屏幕截图 (`cua_screenshot`)、Win32 `SendInput` 键鼠与中英文剪贴板无损输入 (`cua_mouse` / `cua_keyboard`)。
    - 内置密码管理器窗口硬屏蔽（1Password / Bitwarden / KeePass / KeePassXC / Windows 凭据与 UAC）、**物理 `Esc` 键全局紧急制动钩子 (`WH_KEYBOARD_LL`)**，以及基于 `SetThreadExecutionState` 的**防息屏保活**。
-3. **三种原生 Windows QQ 协议后端无缝切换（零 Docker）**
-   - **方案 A（推荐 · 零界面无头模式）**：托管原生 Windows `Lagrange.OneBot.exe`（内存 < 80 MB，无需安装桌面 QQ，`daemon.mjs` 自动同步 `lagrange/appsettings.json` 反向 WS 令牌并把 `qr-0.png` 实时推送到桌面控台与 WebUI 扫码）。
-   - **方案 B（NapCat / LLOneBot）**：在 NapCat / LLOneBot 中添加反向 WebSocket `ws://127.0.0.1:3001/onebot/v11/ws`，填入 `config.json` 中的 `onebot.reverseWs.accessToken`。
-   - **方案 C（SnowLuma 正向 WS+HTTP）**：配置 `snowlumaHomeDir` 后自动扫描 `config/onebot_<QQ>.json` 发现账号令牌。
+3. **原生无头直连官方 Windows QQNT 内核（免云端签名服 · 零 Docker）**
+   - **方案 A（默认推荐 · 免云端签名服无头直连）**：自动从注册表识别本机已安装的官方 **Windows 版 QQ (`QQNT`)**，通过纯 Node.js PE64 导入表映射技术（不修改原 QQ 目录任何文件）直接在 `node.exe` 中无头加载 `wrapper.node` (`win-ntqq`)！**100% 腾讯本地签名、免任何第三方云端签名服、不弹窗、内存极低**，直接在桌面主控台与 WebUI 内刷出腾讯官方登录二维码、支持缓存快速登录与群历史拉取。
+   - **方案 B（NapCat / LLOneBot / SnowLuma）**：完美兼容反向 WebSocket (`ws://127.0.0.1:3001/onebot/v11/ws`) 与 SnowLuma 正向 WS+HTTP 自动令牌发现。
+   - **方案 C（Lagrange.OneBot 备用）**：当机器未安装官方桌面 QQ 时可回退托管 `lagrange\Lagrange.OneBot.exe`。
 4. **纯 Node 零依赖文档解析与安全防护**
    - 内置纯 Node `node:zlib` ZIP/XML 与 PDF 内容流提取器，**即使 Windows 未安装 Python / pypdf** 也能原生解析群文件 `.xlsx`、`.docx`、`.odt`、`.pdf`、`.csv`、`.txt`（自动识别 GB18030 / UTF-8 中文编码）。
    - 直连 Antigravity `language_server.exe agentapi`（`shell: false`，彻底杜绝 Windows `cmd.exe` `.bat` 换行截断与命令注入）。

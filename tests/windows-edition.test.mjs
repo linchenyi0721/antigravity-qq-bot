@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createZipBuffer, extractFileContent } from '../src/qq/file-parser.mjs';
 import { resolveLocalFileUri } from '../src/qq/native-ntqq/onebot-converter.mjs';
+import { detectInstalledWinQQ, ensureWindowsWrapperShim } from '../src/qq/native-ntqq/build-shim.mjs';
 import { NativeNtqqDaemon } from '../src/qq/native-ntqq/daemon.mjs';
 import { resolveWindowsAgentApiTarget } from '../src/runtime/antigravity-adapter.mjs';
 import { syncLagrangeConfig } from '../scripts/init-lagrange.mjs';
@@ -216,26 +217,50 @@ test(
       fs.rmSync(tmpCua, { recursive: true, force: true });
     }
 
-    // 2. Compile and self-test dist\AntigravityQQAgent.exe
-    const buildScript = path.join(PROJECT_ROOT, 'scripts', 'build-windows-app.ps1');
-    execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', buildScript], {
-      cwd: PROJECT_ROOT,
-      timeout: 20_000,
-      windowsHide: true,
-      stdio: 'pipe',
-    });
-    const studioExe = path.join(PROJECT_ROOT, 'dist', 'AntigravityQQAgent.exe');
-    assert.equal(fs.existsSync(studioExe), true);
+    // 2. Compile and self-test AntigravityQQAgent.exe into temp output (safe even when user has Studio open!)
+    const tmpExeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-win-studio-exe-'));
+    try {
+      const studioExe = path.join(tmpExeDir, 'AntigravityQQAgent.exe');
+      const buildScript = path.join(PROJECT_ROOT, 'scripts', 'build-windows-app.ps1');
+      execFileSync(
+        'powershell.exe',
+        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', buildScript, '-OutExe', studioExe],
+        {
+          cwd: PROJECT_ROOT,
+          timeout: 20_000,
+          windowsHide: true,
+          stdio: 'pipe',
+        }
+      );
+      assert.equal(fs.existsSync(studioExe), true);
 
-    const selfOut = execFileSync(studioExe, ['--self-test'], {
-      cwd: PROJECT_ROOT,
-      encoding: 'utf8',
-      timeout: 5000,
-      windowsHide: true,
-    }).trim();
-    const selfJson = JSON.parse(selfOut);
-    assert.equal(selfJson.ok, true);
-    assert.equal(selfJson.app, 'AntigravityQQAgent');
-    assert.equal(selfJson.platform, 'win32');
+      const selfOut = execFileSync(studioExe, ['--self-test'], {
+        cwd: PROJECT_ROOT,
+        encoding: 'utf8',
+        timeout: 5000,
+        windowsHide: true,
+      }).trim();
+      const selfJson = JSON.parse(selfOut);
+      assert.equal(selfJson.ok, true);
+      assert.equal(selfJson.app, 'AntigravityQQAgent');
+      assert.equal(selfJson.platform, 'win32');
+    } finally {
+      fs.rmSync(tmpExeDir, { recursive: true, force: true });
+    }
+
+    // 3. If official Windows QQNT is installed on this host, verify pure-Node PE64 wrapper.node shim detection
+    const winQq = detectInstalledWinQQ();
+    if (winQq.available) {
+      assert.equal(winQq.engine, 'win-ntqq');
+      assert.match(winQq.qua, /^V1_WIN_NQ_/);
+      assert.match(winQq.appid, /^537\d{6}$/);
+      const tmpShimDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-win-ntqq-shim-'));
+      try {
+        const shimmed = ensureWindowsWrapperShim(winQq, tmpShimDir);
+        assert.equal(fs.existsSync(shimmed), true);
+      } finally {
+        fs.rmSync(tmpShimDir, { recursive: true, force: true });
+      }
+    }
   }
 );

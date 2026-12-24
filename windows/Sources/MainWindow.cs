@@ -182,7 +182,13 @@ namespace AntigravityQQStudio
                 string icoPath = Path.Combine(Path.GetDirectoryName(exePath), "AppIcon.ico");
                 if (File.Exists(icoPath))
                 {
-                    Icon = new BitmapImage(new Uri(icoPath, UriKind.Absolute));
+                    BitmapImage bi = new BitmapImage();
+                    bi.BeginInit();
+                    bi.CacheOption = BitmapCacheOption.OnLoad;
+                    bi.UriSource = new Uri(icoPath, UriKind.Absolute);
+                    bi.EndInit();
+                    bi.Freeze();
+                    Icon = bi;
                 }
             }
             catch { }
@@ -690,8 +696,9 @@ namespace AntigravityQQStudio
 
             leftStack.Children.Add(new TextBlock
             {
-                Text = "支持 Lagrange.OneBot.exe 零界面无头直连 · 同时兼容 NapCat / SnowLuma",
+                Text = "直连官方 Windows QQNT wrapper.node · 零 Docker · 免云端签名服",
                 FontSize = 11.5,
+                TextWrapping = TextWrapping.Wrap,
                 Foreground = AuroraPalette.BrushOf(AuroraPalette.TextMuted),
                 Margin = new Thickness(0, 0, 0, 14)
             });
@@ -1232,8 +1239,13 @@ namespace AntigravityQQStudio
             bool wsConn = BackendClient.GetBool(nt, "reverseWsConnected", false);
 
             bool online = (state == "online");
+            string shortPill = online
+                ? ("QQ " + uin)
+                : (state == "qr_ready" ? "QQ 等待扫码"
+                   : (state == "qr_scanned" ? "QQ 待手机确认"
+                      : (state == "unavailable" ? "QQ 内核待检测" : "QQ 待登录")));
             _dotQq.Background = AuroraPalette.BrushOf(online ? AuroraPalette.AccentGreen : AuroraPalette.AccentAmber);
-            _lblQq.Text = online ? ("QQ " + uin) : (string.IsNullOrEmpty(stateText) ? "QQ 待登录" : stateText);
+            _lblQq.Text = shortPill;
             if (_trayQqLine != null)
             {
                 _trayQqLine.Text = online ? ("🟢 QQ 已在线: " + uin) : ("🟡 QQ: " + (string.IsNullOrEmpty(stateText) ? state : stateText));

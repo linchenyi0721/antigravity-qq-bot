@@ -1,6 +1,10 @@
 ﻿# Builds Native Windows Desktop App + System Tray: dist\AntigravityQQAgent.exe
 # Zero NuGet, zero Visual Studio / .NET SDK required — uses Windows built-in .NET Framework 4.x csc.exe + WPF.
 
+param(
+    [string]$OutExe = ""
+)
+
 $ErrorActionPreference = 'Stop'
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -8,8 +12,32 @@ $ProjectDir = Split-Path -Parent $ScriptDir
 $DistDir = Join-Path $ProjectDir "dist"
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
-$IconPath = Join-Path $DistDir "AppIcon.ico"
-$OutExe = Join-Path $DistDir "AntigravityQQAgent.exe"
+$IconDir = if ($OutExe) { Split-Path -Parent $OutExe } else { $DistDir }
+New-Item -ItemType Directory -Force -Path $IconDir | Out-Null
+$IconPath = Join-Path $IconDir "AppIcon.ico"
+
+$NeedIconWrite = $true
+if (Test-Path $IconPath) {
+    try {
+        $fsIco = [System.IO.File]::Open($IconPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        $fsIco.Close()
+    } catch {
+        $NeedIconWrite = $false
+    }
+}
+if (-not $OutExe) {
+    $DefaultExe = Join-Path $DistDir "AntigravityQQAgent.exe"
+    $OutExe = $DefaultExe
+    if (Test-Path $DefaultExe) {
+        try {
+            $fsCheck = [System.IO.File]::Open($DefaultExe, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+            $fsCheck.Close()
+        } catch {
+            $OutExe = Join-Path $DistDir "AntigravityQQAgent.next.exe"
+            Write-Output "[NOTE] AntigravityQQAgent.exe is currently running; writing updated build to $OutExe"
+        }
+    }
+}
 
 Write-Output "=== Building Native Windows App: AntigravityQQAgent.exe ==="
 
@@ -49,23 +77,25 @@ $PngMs = New-Object System.IO.MemoryStream
 $Bmp.Save($PngMs, [System.Drawing.Imaging.ImageFormat]::Png)
 $PngBytes = $PngMs.ToArray()
 
-$IcoFs = [System.IO.File]::Open($IconPath, [System.IO.FileMode]::Create)
-$Bw = New-Object System.IO.BinaryWriter($IcoFs)
-# ICONDIR (1 PNG image, 256x256 -> width=0, height=0)
-$Bw.Write([UInt16]0)
-$Bw.Write([UInt16]1)
-$Bw.Write([UInt16]1)
-$Bw.Write([Byte]0)
-$Bw.Write([Byte]0)
-$Bw.Write([Byte]0)
-$Bw.Write([Byte]0)
-$Bw.Write([UInt16]1)
-$Bw.Write([UInt16]32)
-$Bw.Write([UInt32]$PngBytes.Length)
-$Bw.Write([UInt32]22)
-$Bw.Write($PngBytes)
-$Bw.Flush()
-$IcoFs.Close()
+if ($NeedIconWrite) {
+    $IcoFs = [System.IO.File]::Open($IconPath, [System.IO.FileMode]::Create)
+    $Bw = New-Object System.IO.BinaryWriter($IcoFs)
+    # ICONDIR (1 PNG image, 256x256 -> width=0, height=0)
+    $Bw.Write([UInt16]0)
+    $Bw.Write([UInt16]1)
+    $Bw.Write([UInt16]1)
+    $Bw.Write([Byte]0)
+    $Bw.Write([Byte]0)
+    $Bw.Write([Byte]0)
+    $Bw.Write([Byte]0)
+    $Bw.Write([UInt16]1)
+    $Bw.Write([UInt16]32)
+    $Bw.Write([UInt32]$PngBytes.Length)
+    $Bw.Write([UInt32]22)
+    $Bw.Write($PngBytes)
+    $Bw.Flush()
+    $IcoFs.Close()
+}
 $G.Dispose()
 $Bmp.Dispose()
 Write-Output "1. Generated Aurora icon: $IconPath"

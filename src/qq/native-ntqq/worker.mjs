@@ -1808,6 +1808,8 @@ async function activateSession(loginInfo = {}) {
       fs.mkdirSync(d, { recursive: true });
     }
 
+    const isWin = process.platform === 'win32';
+    const ntPlatform = isWin ? 3 : 4;
     session = pin(wrapper.NodeIQQNTWrapperSession.create());
     session.init(
       {
@@ -1825,25 +1827,25 @@ async function activateSession(loginInfo = {}) {
           mobile_qq_market_path: mobileMarketDir,
         },
         extDataPath: accountDir,
-        clientVer: qqInfo.version || '6.9.71-34958',
+        clientVer: qqInfo.version || (isWin ? '9.9.37-54395' : '6.9.71-34958'),
         a2: safeStr(loginInfo.a2 || ''),
         d2: safeStr(loginInfo.d2 || ''),
         d2Key: safeStr(loginInfo.d2Key || ''),
         machineId,
-        platform: 4,
+        platform: ntPlatform,
         deviceType: 2,
         platVer: os.release(),
-        appid: String(qqInfo.appid || '537290767'),
+        appid: String(qqInfo.appid || (isWin ? '537403723' : '537290767')),
         rdeliveryConfig: {
           appKey: '',
           systemId: 0,
           appId: '',
           logicEnvironment: '',
-          platform: 4,
+          platform: ntPlatform,
           language: '',
           sdkVersion: '',
           userId: selfUin,
-          appVersion: qqInfo.version || '6.9.71-34958',
+          appVersion: qqInfo.version || (isWin ? '9.9.37-54395' : '6.9.71-34958'),
           osVersion: os.release(),
           bundleId: '',
           serverUrl: '',
@@ -1852,13 +1854,13 @@ async function activateSession(loginInfo = {}) {
         defaultFileDownloadPath: accountDir,
         deviceInfo: {
           guid: machineId,
-          buildVer: String(qqInfo.buildVersion || '34958'),
+          buildVer: String(qqInfo.buildVersion || (isWin ? '54395' : '34958')),
           localId: 2052,
-          devName: os.hostname() || 'MacBook',
-          devType: 'macOS',
-          vendorName: 'Apple',
+          devName: os.hostname() || (isWin ? 'Windows-PC' : 'MacBook'),
+          devType: isWin ? 'Windows_NT' : 'macOS',
+          vendorName: isWin ? 'Microsoft' : 'Apple',
           osVer: os.release(),
-          vendorOsName: 'macOS',
+          vendorOsName: isWin ? 'Windows' : 'macOS',
           setMute: false,
           vendorType: 0,
         },
@@ -1943,9 +1945,13 @@ async function bootstrap() {
     throw new Error(`未找到 wrapper.node: ${qqInfo.wrapperPath}`);
   }
 
-  emitLog('info', `Loading native wrapper.node (${qqInfo.version}, appid=${qqInfo.appid})`);
+  emitLog('info', `Loading native wrapper.node (${qqInfo.version}, appid=${qqInfo.appid}, platform=${process.platform})`);
   const mod = { exports: {} };
-  process.dlopen(mod, qqInfo.wrapperPath, os.constants.dlopen.RTLD_NOW);
+  if (os.constants?.dlopen?.RTLD_NOW !== undefined) {
+    process.dlopen(mod, qqInfo.wrapperPath, os.constants.dlopen.RTLD_NOW);
+  } else {
+    process.dlopen(mod, qqInfo.wrapperPath);
+  }
   wrapper = mod.exports;
 
   const globalAdapter = pin({
@@ -1964,15 +1970,16 @@ async function bootstrap() {
     onGetOfflineMsg: () => {},
   });
 
+  const isWin = process.platform === 'win32';
   engine = pin(wrapper.NodeIQQNTWrapperEngine.get());
   const ok = engine.initWithDeskTopConfig(
     {
-      platform_type: 4,
+      platform_type: isWin ? 3 : 4,
       app_type: 4,
-      app_version: qqInfo.version || '6.9.71-34958',
+      app_version: qqInfo.version || (isWin ? '9.9.37-54395' : '6.9.71-34958'),
       os_version: os.release(),
       use_xlog: false,
-      qua: qqInfo.qua || 'V1_MAC_NQ_6.9.71_34958_GW_B',
+      qua: qqInfo.qua || (isWin ? 'V1_WIN_NQ_9.9.37_54395_GW_B' : 'V1_MAC_NQ_6.9.71_34958_GW_B'),
       global_path_config: { desktopGlobalPath: globalDir },
       thumb_config: { maxSide: 324, minSide: 48, longLimit: 6, density: 2 },
     },
