@@ -148,6 +148,21 @@ export class ControlApiServer {
           return sendJson(res, 200, this.gateway.getStatusSnapshot(chatKey));
         }
 
+        if (req.method === 'GET' && url.pathname === '/api/selfcheck') {
+          const report = this.gateway.lastSelfCheck
+            || await this.gateway.runSelfCheck({ autoHeal: false, trigger: 'poll' });
+          return sendJson(res, 200, report);
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/selfcheck') {
+          const body = JSON.parse((await readBody(req)) || '{}');
+          const report = await this.gateway.runSelfCheck({
+            autoHeal: body.autoHeal !== false,
+            trigger: 'manual',
+          });
+          return sendJson(res, 200, report);
+        }
+
         // Proxy Native macOS Headless NTQQ Engine Daemon (auto-starts if unreachable)
         if (url.pathname.startsWith('/api/ntqq/')) {
           const ntqqCfg = this.gateway.config.onebot?.nativeNtqq || {};
@@ -460,6 +475,12 @@ export class ControlApiServer {
         if (req.method === 'POST' && url.pathname === '/api/mcp/file') {
           const body = JSON.parse((await readBody(req)) || '{}');
           const out = await this.gateway.handleMcpFile(body);
+          return sendJson(res, out.ok ? 200 : 400, out);
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/mcp/audio') {
+          const body = JSON.parse((await readBody(req)) || '{}');
+          const out = await this.gateway.handleMcpAudio(body);
           return sendJson(res, out.ok ? 200 : 400, out);
         }
 

@@ -89,6 +89,7 @@ namespace AntigravityQQStudio
 
         // Tab 2: Overview widgets
         private readonly TextBlock[] _kpiValues = new TextBlock[6];
+        private TextBox _selfCheckBox;
         private TextBox _liveEventsBox;
         private TextBox _diagJsonBox;
         private Button _muteToggleBtn;
@@ -145,6 +146,8 @@ namespace AntigravityQQStudio
         private bool _isGlobalMuted;
         private bool _isCuaEnabled;
         private bool _isKeepAwakeEnabled;
+        private bool _wasQqOnlineOnce;
+        private long _lastOfflineAlertMs;
 
         public MainWindow(BackendClient client, bool startMinimized)
         {
@@ -185,6 +188,7 @@ namespace AntigravityQQStudio
                 ShowToast("正在连接本地 QQ Gateway 与无头内核...");
                 await _client.EnsureLocalServicesAsync();
                 await RefreshAllTabsAsync();
+                await AutoRecoverNtqqOnLaunchAsync();
                 _pollTimer.Start();
             };
         }
@@ -284,6 +288,11 @@ namespace AntigravityQQStudio
             menu.Items.Add(new Forms.ToolStripSeparator());
 
             menu.Items.Add("打开桌面主控台", null, delegate { RestoreMainWindow(); });
+            menu.Items.Add("一键全链路自检与修复", null, async delegate
+            {
+                RestoreMainWindow();
+                await RunManualSelfCheckAsync();
+            });
             menu.Items.Add("在浏览器打开完整 WebUI", null, delegate { OpenBrowserWebUi(); });
             menu.Items.Add("刷新 QQ 登录二维码", null, async delegate
             {
@@ -629,6 +638,11 @@ namespace AntigravityQQStudio
             refreshBtn.Margin = new Thickness(8, 0, 0, 0);
             refreshBtn.Click += async delegate { await RefreshAllTabsAsync(); };
             left.Children.Add(refreshBtn);
+
+            Button checkBtn = MakeButton("🩺 一键自检", false);
+            checkBtn.Margin = new Thickness(8, 0, 0, 0);
+            checkBtn.Click += async delegate { await RunManualSelfCheckAsync(); };
+            left.Children.Add(checkBtn);
             DockPanel.SetDock(left, Dock.Left);
             dock.Children.Add(left);
 
@@ -856,6 +870,18 @@ namespace AntigravityQQStudio
             Button startGwBtn = MakeButton("检查 / 启动本地 Gateway", false);
             startGwBtn.Click += async delegate
             {
+                bool gwOk = await _client.CheckHealthAsync(_client.GatewayBase);
+                if (gwOk)
+                {
+                    await RefreshLiveStatusAsync(true);
+                    ShowToast("本地 Gateway 已在线且运行正常 (" + _client.GatewayBase + ")");
+                    return;
+                }
+                if (_client.ReadConfiguredRuntimeMode() == "antigravity")
+                {
+                    ShowToast("Antigravity 模式下 Gateway 需在 Antigravity 内运行（请保持 Antigravity 开启并启用 QQ Agent 插件）");
+                    return;
+                }
                 _client.SpawnDetachedNode("src/gateway/cli.mjs", "start");
                 await Task.Delay(900);
                 await RefreshLiveStatusAsync(true);
@@ -927,6 +953,11 @@ namespace AntigravityQQStudio
             sp.Children.Add(kpiGrid);
 
             WrapPanel opsBar = new WrapPanel { Margin = new Thickness(0, 2, 0, 12) };
+            Button selfCheckBtn = MakeButton("🩺 立即全链路自检并自动修复", true);
+            selfCheckBtn.Margin = new Thickness(0, 0, 8, 0);
+            selfCheckBtn.Click += async delegate { await RunManualSelfCheckAsync(); };
+            opsBar.Children.Add(selfCheckBtn);
+
             _muteToggleBtn = MakeButton("🔇 一键全局静音 30 分钟", false);
             _muteToggleBtn.Margin = new Thickness(0, 0, 8, 0);
             _muteToggleBtn.Click += async delegate { await ToggleGlobalMuteAsync(); };
@@ -936,6 +967,10 @@ namespace AntigravityQQStudio
             reloadBtn.Click += async delegate { await RefreshAllTabsAsync(); };
             opsBar.Children.Add(reloadBtn);
             sp.Children.Add(opsBar);
+
+            _selfCheckBox = MakeMultilineBox(150, true);
+            _selfCheckBox.Text = "(每 60 秒后台自动巡检 0 Token · 点击上方「🩺 一键自检」可立即探活并自动修复)";
+            sp.Children.Add(MakeCard("🩺 全链路主动自检与自愈巡检 (QQ 协议 / MSF / 反向 WS / AI 引擎 / 白名单)", _selfCheckBox));
 
             _liveEventsBox = MakeMultilineBox(180, true);
             sp.Children.Add(MakeCard("⚡ 实时消息收发与模型唤醒事件流", _liveEventsBox));
@@ -1295,6 +1330,7 @@ namespace AntigravityQQStudio
                     }
 
                     if (_diagJsonBox != null) _diagJsonBox.Text = BackendClient.PrettyJson(st);
+                    RenderSelfCheckBox(BackendClient.GetObj(st, "selfCheck"));
 
                     Dictionary<string, object> ob = BackendClient.GetObj(st, "onebot");
                     bool revConn = BackendClient.GetBool(ob, "reverseWsConnected", false);
@@ -1379,39 +1415,105 @@ namespace AntigravityQQStudio
             catch { }
         }
 
+        private async Task AutoRecoverNtqqOnLaunchAsync()
+        {
+            try
+            {
+                Dictionary<string, object> nt = await _client.RequestJsonAsync(_client.NtqqBase, "/api/ntqq/status", "GET", null, 4000);
+                string st = BackendClient.GetStr(nt, "state", "");
+                bool avail = BackendClient.GetBool(nt, "available", false);
+                if (!avail) return;
+                if (st == "qr_expired" || st == "kicked")
+                {
+                    ShowToast("检测到 QQ 登录态已过期或失效，正在自动获取新登录二维码...");
+                    await RequestQrCodeAsync();
+                }
+                else if (st == "stopped")
+                {
+                    ArrayList accts = BackendClient.GetList(nt, "quickLoginAccounts");
+                    if (accts.Count > 0)
+                    {
+                        await PostNtqqActionAsync("/api/ntqq/start", "正在自动唤醒无头 QQ 内核...");
+                    }
+                    else
+                    {
+                        await RequestQrCodeAsync();
+                    }
+                }
+            }
+            catch { }
+        }
+
         private void UpdateNtqqUi(Dictionary<string, object> nt)
         {
             if (nt == null) return;
             string state = BackendClient.GetStr(nt, "state", "stopped");
             string stateText = BackendClient.GetStr(nt, "stateText", "");
+            string lastError = BackendClient.GetStr(nt, "lastError", "");
             string uin = BackendClient.GetStr(nt, "selfUin", "");
             string nick = BackendClient.GetStr(nt, "selfNick", "");
             string engine = BackendClient.GetStr(nt, "engine", "win-ntqq");
             bool wsConn = BackendClient.GetBool(nt, "reverseWsConnected", false);
 
             bool online = (state == "online");
+            if (online)
+            {
+                _wasQqOnlineOnce = true;
+            }
+            else if (_wasQqOnlineOnce && (state == "kicked" || state == "qr_ready" || state == "qr_expired" || state == "error"))
+            {
+                long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                if (nowMs - _lastOfflineAlertMs > 180000 && _trayIcon != null)
+                {
+                    _lastOfflineAlertMs = nowMs;
+                    string reason = !string.IsNullOrEmpty(lastError) ? lastError : (string.IsNullOrEmpty(stateText) ? "QQ 登录态已掉线" : stateText);
+                    try
+                    {
+                        _trayIcon.ShowBalloonTip(5000, "⚠️ QQ 机器人掉线提醒", reason + "（打开主控台扫码即可恢复）", Forms.ToolTipIcon.Warning);
+                    }
+                    catch { }
+                }
+            }
+            bool isErrOrKick = (state == "kicked" || state == "error");
             string shortPill = online
                 ? ("QQ " + uin)
                 : (state == "qr_ready" ? "QQ 等待扫码"
                    : (state == "qr_scanned" ? "QQ 待手机确认"
-                      : (state == "unavailable" ? "QQ 内核待检测" : "QQ 待登录")));
-            _dotQq.Background = AuroraPalette.BrushOf(online ? AuroraPalette.AccentGreen : AuroraPalette.AccentAmber);
+                      : (state == "qr_expired" ? "QQ 二维码已过期"
+                         : (state == "reconnecting" ? "QQ 断线重连中"
+                            : (state == "kicked" ? "QQ 登录已失效"
+                               : (state == "unavailable" ? "QQ 内核待检测" : "QQ 待登录"))))));
+            Color pillColor = online
+                ? AuroraPalette.AccentGreen
+                : (isErrOrKick ? AuroraPalette.AccentRose : AuroraPalette.AccentAmber);
+            _dotQq.Background = AuroraPalette.BrushOf(pillColor);
             _lblQq.Text = shortPill;
             if (_trayQqLine != null)
             {
-                _trayQqLine.Text = online ? ("🟢 QQ 已在线: " + uin) : ("🟡 QQ: " + (string.IsNullOrEmpty(stateText) ? state : stateText));
+                _trayQqLine.Text = online
+                    ? ("🟢 QQ 已在线: " + uin)
+                    : ((isErrOrKick ? "🔴 QQ: " : "🟡 QQ: ") + (string.IsNullOrEmpty(stateText) ? state : stateText));
             }
 
             if (_qrStateBadge != null)
             {
-                _qrStateBadge.Text = online ? "已在线" : state;
-                _qrStateBadge.Foreground = AuroraPalette.BrushOf(online ? AuroraPalette.AccentGreen : AuroraPalette.AccentAmber);
+                _qrStateBadge.Text = online ? "已在线" : (state == "kicked" ? "登录已失效" : (state == "reconnecting" ? "重连中" : state));
+                _qrStateBadge.Foreground = AuroraPalette.BrushOf(pillColor);
             }
             if (_qrHintText != null)
             {
-                _qrHintText.Text = online
-                    ? ("已登录 QQ " + uin + (string.IsNullOrEmpty(nick) ? "" : (" (" + nick + ")")))
-                    : stateText;
+                if (online)
+                {
+                    _qrHintText.Text = "已登录 QQ " + uin + (string.IsNullOrEmpty(nick) ? "" : (" (" + nick + ")"));
+                }
+                else if (!string.IsNullOrEmpty(lastError) && stateText.IndexOf(lastError, StringComparison.Ordinal) < 0)
+                {
+                    _qrHintText.Text = stateText + "\n⚠️ " + lastError;
+                }
+                else
+                {
+                    _qrHintText.Text = stateText;
+                }
             }
 
             Dictionary<string, object> qr = BackendClient.GetObj(nt, "qr");
@@ -1485,6 +1587,79 @@ namespace AntigravityQQStudio
             catch
             {
                 return null;
+            }
+        }
+
+        private void RenderSelfCheckBox(Dictionary<string, object> sc)
+        {
+            if (_selfCheckBox == null || sc == null) return;
+            ArrayList checks = BackendClient.GetList(sc, "checks");
+            if (checks.Count == 0) return;
+
+            string overall = BackendClient.GetStr(sc, "overall", "unknown");
+            string summary = BackendClient.GetStr(sc, "summary", "");
+            double tsMs = BackendClient.GetDouble(sc, "tsMs", 0);
+            string timeStr = tsMs > 0
+                ? new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(tsMs).ToLocalTime().ToString("HH:mm:ss")
+                : "--:--:--";
+
+            string badge = overall == "healthy"
+                ? "🟢 全链路正常 (HEALTHY)"
+                : (overall == "action_required" ? "🟡 需扫码确认 (ACTION REQUIRED)"
+                   : (overall == "warning" ? "🟡 注意事项 (WARNING)" : "🔴 链路异常 (ERROR)"));
+
+            StringBuilder sb = new StringBuilder();
+            sb.AppendFormat("巡检结果: {0}  |  最近巡检: {1}\n", badge, timeStr);
+            if (!string.IsNullOrEmpty(summary))
+            {
+                sb.AppendLine("结论摘要: " + summary);
+            }
+            ArrayList healed = BackendClient.GetList(sc, "healedActions");
+            if (healed.Count > 0)
+            {
+                sb.AppendLine("自动自愈: " + JoinList(healed));
+            }
+            sb.AppendLine("------------------------------------------------------------");
+            for (int i = 0; i < checks.Count; i++)
+            {
+                Dictionary<string, object> c = checks[i] as Dictionary<string, object>;
+                if (c == null) continue;
+                string st = BackendClient.GetStr(c, "status", "warn");
+                string icon = st == "ok" ? "[通过]" : (st == "action_required" ? "[待扫码]" : (st == "warn" ? "[提示]" : "[异常]"));
+                sb.Append(icon).Append(" ")
+                  .Append(BackendClient.GetStr(c, "title", "")).Append(": ")
+                  .AppendLine(BackendClient.GetStr(c, "detail", ""));
+            }
+            _selfCheckBox.Text = sb.ToString();
+        }
+
+        private async Task RunManualSelfCheckAsync()
+        {
+            ShowToast("正在执行 5 层全链路主动自检与自动自愈...");
+            try
+            {
+                Dictionary<string, object> body = new Dictionary<string, object>();
+                body["autoHeal"] = true;
+                Dictionary<string, object> report = await _client.RequestJsonAsync(_client.GatewayBase, "/api/selfcheck", "POST", body, 12000);
+                RenderSelfCheckBox(report);
+                string overall = BackendClient.GetStr(report, "overall", "");
+                await RefreshLiveStatusAsync(false);
+                if (overall == "action_required")
+                {
+                    SwitchTab("qqlogin");
+                    ShowToast("自检完成：QQ 需重新扫码登录，已为你切换到二维码页面");
+                }
+                else
+                {
+                    SwitchTab("overview");
+                    ShowToast(overall == "healthy"
+                        ? "全链路 5 项自检全部通过！"
+                        : ("自检完成: " + BackendClient.GetStr(report, "summary", overall)));
+                }
+            }
+            catch (Exception ex)
+            {
+                ShowToast("自检请求失败: " + ex.Message);
             }
         }
 
@@ -1909,11 +2084,17 @@ namespace AntigravityQQStudio
                 _cfgDenyUsersBox.Text = JoinList(BackendClient.GetList(deny, "users"));
                 _cfgBotNamesBox.Text = JoinList(BackendClient.GetList(cfg, "botNames"));
 
-                if (grps.Count > 0 && GetSelectedChatKey() == "group:123456789")
+                string firstValidGroup = "";
+                for (int gi = 0; gi < grps.Count; gi++)
                 {
-                    SetSelectedChatKey("group:" + grps[0].ToString());
+                    string gCandidate = grps[gi] != null ? grps[gi].ToString().Trim() : "";
+                    if (gCandidate.Length >= 5) { firstValidGroup = gCandidate; break; }
                 }
-                else if (grps.Count == 0 && GetSelectedChatKey() == "group:123456789")
+                if (!string.IsNullOrEmpty(firstValidGroup) && GetSelectedChatKey() == "group:123456789")
+                {
+                    SetSelectedChatKey("group:" + firstValidGroup);
+                }
+                else if (string.IsNullOrEmpty(firstValidGroup) && GetSelectedChatKey() == "group:123456789")
                 {
                     string ownerVal = BackendClient.GetStr(cfg, "ownerQQ", "").Trim();
                     ArrayList privs = BackendClient.GetList(allow, "private");

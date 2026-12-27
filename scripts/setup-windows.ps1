@@ -46,6 +46,16 @@ try {
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$ProjectDir\scripts\build-windows-app.ps1"
     }
 
+    # 4b. Optional Tencent SILK v3 voice decoder wheel (for Gemini native multimodal voice hearing)
+    if (Test-Path "C:\Windows\py.exe") {
+        try {
+            & "C:\Windows\py.exe" -3 -m pip install --only-binary=:all: --quiet pysilk-mod 2>$null
+            if ($LASTEXITCODE -eq 0) {
+                Write-Output "Optional SILK_V3 Voice Decoder (pysilk-mod): OK"
+            }
+        } catch {}
+    }
+
     # 5. Optional automatic download of Windows native Lagrange.OneBot.exe
     if ($DownloadLagrange) {
         Write-Output "`n--- Optional: Downloading Windows Lagrange.OneBot ---"

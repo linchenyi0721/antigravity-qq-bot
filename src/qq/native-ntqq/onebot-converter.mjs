@@ -464,10 +464,35 @@ export function ntRecordToOneBotEvent(record, { selfUin = '', uinUidMap = new Ui
           ntMsgId: String(record.msgId || ''),
         },
       });
+    } else if (type === 4 && el.pttElement) {
+      const ptt = el.pttElement;
+      const fname = String(ptt.fileName || ptt.md5HexStr || 'voice.amr').trim() || 'voice.amr';
+      segments.push({
+        type: 'record',
+        data: {
+          file: fname,
+          localPath: String(ptt.filePath || ''),
+          md5: String(ptt.md5HexStr || ''),
+          duration: Number(ptt.duration || 0) || 0,
+          fileSize: String(ptt.fileSize || '0'),
+          formatType: Number(ptt.formatType || 0) || 0,
+          text: String(ptt.text || ''),
+          fileUuid: String(ptt.fileUuid || ''),
+          elementId: String(el.elementId || ''),
+          ntMsgId: String(record.msgId || ''),
+        },
+      });
     } else if (type === 6 && el.faceElement) {
       segments.push({
         type: 'face',
         data: { id: String(el.faceElement.faceIndex ?? 0) },
+      });
+    } else if (type === 11 && el.marketFaceElement) {
+      const mfe = el.marketFaceElement;
+      const faceName = String(mfe.faceName || mfe.summary || '商城表情').trim();
+      segments.push({
+        type: 'text',
+        data: { text: faceName.startsWith('[') ? faceName : `[表情:${faceName}]` },
       });
     } else if (type === 16 || el.multiForwardMsgElement) {
       segments.push({

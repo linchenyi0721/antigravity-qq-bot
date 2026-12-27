@@ -147,6 +147,7 @@ export function renderManagementWebUi(defaultChatKey = 'group:123456789') {
         <input id="chatKey" list="knownChats" value="${safeDefault}" style="width:210px" onchange="refreshAll()" />
         <datalist id="knownChats"></datalist>
         <button class="btn sec" onclick="refreshAll()">刷新数据</button>
+        <button class="btn sec" onclick="runSelfCheckNow()">🩺 一键自检</button>
       </div>
       <div class="row">
         <button class="btn sec" onclick="switchTab('qqlogin')">🐧 扫码登录</button>
@@ -166,6 +167,14 @@ export function renderManagementWebUi(defaultChatKey = 'group:123456789') {
           <div class="kpi"><div class="v" id="kMsgs">-</div><div class="l">归档消息 / 待整理</div></div>
           <div class="kpi"><div class="v" id="kFacts">-</div><div class="l">有效事实 / 历史替代</div></div>
           <div class="kpi"><div class="v" id="kMembers">-</div><div class="l">群友画像 / 已见成员</div></div>
+        </div>
+
+        <div class="card" style="margin-bottom:14px">
+          <h3>
+            <span>🩺 全链路主动自检与自动自愈 (每 60 秒自动巡检 · 0 Token)</span>
+            <button class="btn sec" onclick="runSelfCheckNow()">立即自检并自动修复</button>
+          </h3>
+          <pre class="code" id="selfCheckBox" style="max-height:190px">正在执行首次全链路巡检...</pre>
         </div>
 
         <div class="grid2">
@@ -582,10 +591,13 @@ function renderNtqq(st) {
     online: ['teal', '已在线'],
     qr_ready: ['amber', '待扫码'],
     qr_scanned: ['amber', '已扫码待确认'],
+    qr_expired: ['amber', '二维码过期'],
+    reconnecting: ['amber', '断线重连中'],
+    kicked: ['rose', '登录已失效'],
     logging_in: ['amber', '登录中'],
     session_init: ['amber', '初始化会话'],
     error: ['rose', '异常'],
-    unavailable: ['rose', '未找到 QQ.app']
+    unavailable: ['rose', '未检测到本地 QQNT']
   };
   const pair = map[st.state] || ['', st.state || '未知'];
   tag.className = 'tag ' + pair[0];
@@ -709,9 +721,39 @@ async function refreshAll() {
   document.getElementById('kFacts').textContent = (mem.memories?.valid ?? 0) + ' / ' + (mem.memories?.historical ?? 0);
   document.getElementById('kMembers').textContent = (mem.members?.profiled ?? 0) + ' / ' + (mem.members?.seen ?? 0);
   document.getElementById('statusJson').textContent = JSON.stringify({ onebot: st.onebot, runtime: st.runtime, router: st.router }, null, 2);
+  renderSelfCheckReport(st.selfCheck);
 
   if (document.getElementById('tab-memory').classList.contains('active')) loadMemoryTab();
   if (document.getElementById('tab-traces').classList.contains('active')) loadTraces();
+}
+
+function renderSelfCheckReport(sc) {
+  const el = document.getElementById('selfCheckBox');
+  if (!el) return;
+  if (!sc || !Array.isArray(sc.checks)) {
+    el.textContent = '等待 60 秒自动巡检或点击右上角「立即自检并自动修复」...';
+    return;
+  }
+  const iconOf = (s) => s === 'ok' ? '✅' : (s === 'action_required' ? '🔑' : (s === 'warn' ? '⚠️' : '❌'));
+  const lines = [
+    '状态总览: ' + (sc.overall || 'unknown').toUpperCase() + '  |  巡检时间: ' + fmtTime(sc.tsMs) + '  |  ' + (sc.summary || ''),
+  ];
+  if (Array.isArray(sc.healedActions) && sc.healedActions.length > 0) {
+    lines.push('自动修复: ' + sc.healedActions.join('；'));
+  }
+  for (const c of sc.checks) {
+    lines.push(iconOf(c.status) + ' [' + c.title + '] ' + c.detail);
+  }
+  el.textContent = lines.join('\\n');
+}
+
+async function runSelfCheckNow() {
+  toast('正在执行 5 层全链路自检与自动修复...');
+  const sc = await api('/api/selfcheck', { method: 'POST', body: JSON.stringify({ autoHeal: true }) });
+  renderSelfCheckReport(sc);
+  await refreshStatus();
+  await ntqqRefresh();
+  toast(sc.overall === 'healthy' ? '✅ 全链路 5 项自检全部通过！' : ('自检结果: ' + (sc.summary || sc.overall)));
 }
 
 async function loadTraces() {

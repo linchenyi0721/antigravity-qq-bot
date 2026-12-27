@@ -4,11 +4,18 @@ import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createZipBuffer, extractFileContent } from '../src/qq/file-parser.mjs';
+import {
+  createZipBuffer,
+  extractFileContent,
+  isAudioFileName,
+  stageAudioForInspection,
+} from '../src/qq/file-parser.mjs';
 import { isChatAllowed, isUserDenied } from '../src/qq/onebot-http.mjs';
+import { parseOneBotMessage } from '../src/qq/text-utils.mjs';
+import { evaluatePreToolUse } from '../src/hooks/pre-tool-guard.mjs';
 import { SocialRouter } from '../src/qq/social-router.mjs';
 import { QqBotGateway } from '../src/gateway/index.mjs';
-import { resolveLocalFileUri } from '../src/qq/native-ntqq/onebot-converter.mjs';
+import { ntRecordToOneBotEvent, resolveLocalFileUri } from '../src/qq/native-ntqq/onebot-converter.mjs';
 import { detectInstalledWinQQ, ensureWindowsWrapperShim } from '../src/qq/native-ntqq/build-shim.mjs';
 import { NativeNtqqDaemon } from '../src/qq/native-ntqq/daemon.mjs';
 import { AntigravityRuntimeAdapter, resolveWindowsAgentApiTarget } from '../src/runtime/antigravity-adapter.mjs';
@@ -506,4 +513,288 @@ test('Group member blacklist (deny.users) blocks @mentions, pokes, and DB ingest
   assert.equal(allowedAt.accepted, true);
   router.stopAll();
   mem.close();
+});
+
+test('5-layer Gateway runSelfCheck verifies live OneBot RPC, silent protocol offline, invalid group IDs, and mute state', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-selfcheck-'));
+  const cfg = deepMerge(DEFAULT_CONFIG, {
+    ownerQQ: '100000001',
+    allow: { groups: ['200000001'], private: ['100000001'] },
+    deny: { groups: [], private: [], users: [] },
+    onebot: {
+      transport: 'reverse-ws',
+      reverseWs: { enabled: true, host: '127.0.0.1', port: 0, path: '/onebot/v11/ws', accessToken: '' },
+    },
+    control: { host: '127.0.0.1', port: 0 },
+    _meta: {
+      dbPath: path.join(tmpDir, 'mem.db'),
+      dataDir: tmpDir,
+      personaPath: '',
+      projectRoot: tmpDir,
+    },
+  });
+
+  let mockProtocolOnline = true;
+  const mockRuntime = {
+    runChatTurn: async () => ({ ok: true }),
+    profileStats: {},
+  };
+
+  const gw = new QqBotGateway({
+    config: cfg,
+    runtimeAdapter: mockRuntime,
+    logger: () => {},
+  });
+
+  try {
+    // 1. Before Reverse WS connects -> onebot_bridge reports error
+    const beforeWs = await gw.runSelfCheck({ autoHeal: false, probeNtqq: false });
+    assert.equal(beforeWs.overall, 'error');
+    assert.equal(beforeWs.checks.find((c) => c.id === 'onebot_bridge')?.status, 'error');
+
+    // 2. Simulate active Reverse WS connection + live get_status RPC responder
+    gw.reverseWs = {
+      connected: true,
+      callAction: async (action) => {
+        if (action === 'get_status') return { online: mockProtocolOnline, good: mockProtocolOnline };
+        return {};
+      },
+      stop: async () => {},
+    };
+
+    const healthy = await gw.runSelfCheck({ autoHeal: false, probeNtqq: false });
+    assert.equal(healthy.overall, 'healthy');
+    assert.equal(healthy.checks.length, 5);
+    assert.equal(healthy.checks.every((c) => c.status === 'ok'), true);
+
+    // 3. Silent MSF offline (WS connected, but get_status reports online=false) -> immediately caught as warning!
+    mockProtocolOnline = false;
+    const silentDrop = await gw.runSelfCheck({ autoHeal: false, probeNtqq: false });
+    assert.equal(silentDrop.overall, 'warning');
+    assert.equal(silentDrop.checks.find((c) => c.id === 'onebot_bridge')?.status, 'warn');
+
+    // 4. Invalid short group ID '0' or global mute -> caught by router_policy check
+    mockProtocolOnline = true;
+    gw.config.allow.groups = ['0'];
+    const badGrp = await gw.runSelfCheck({ autoHeal: false, probeNtqq: false });
+    assert.equal(badGrp.overall, 'warning');
+    assert.equal(badGrp.checks.find((c) => c.id === 'router_policy')?.status, 'warn');
+  } finally {
+    await gw.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Multimodal QQ vision: PreToolUse allows ONLY current-conversation offloaded step media_<N> images while blocking all other read_file paths', () => {
+  const convId = '0d4a0fa4-7dc9-41e4-a774-c3b804a3857c';
+  const otherConvId = '11111111-2222-4333-8444-555555555555';
+  const ctx = { managedInfo: { managed: true, chatKey: 'private:100000001' } };
+
+  const validMediaPath = path.join(os.homedir(), '.gemini', 'antigravity', 'brain', convId, '.system_generated', 'steps', '11', 'media_0.jpg');
+  const allowDirect = evaluatePreToolUse(
+    {
+      conversationId: convId,
+      toolCall: { name: 'read_file', args: { Path: validMediaPath } },
+    },
+    ctx
+  );
+  assert.equal(allowDirect.decision, 'allow');
+
+  // JSON-quoted argument format (as recorded in some protojson step wrappers)
+  const allowQuoted = evaluatePreToolUse(
+    {
+      conversationId: convId,
+      toolCall: { name: 'read_file', args: { Path: JSON.stringify(validMediaPath) } },
+    },
+    ctx
+  );
+  assert.equal(allowQuoted.decision, 'allow');
+
+  // Must DENY reading another conversation's offloaded media
+  const otherMediaPath = path.join(os.homedir(), '.gemini', 'antigravity', 'brain', otherConvId, '.system_generated', 'steps', '11', 'media_0.jpg');
+  assert.equal(
+    evaluatePreToolUse({ conversationId: convId, toolCall: { name: 'read_file', args: { Path: otherMediaPath } } }, ctx).decision,
+    'deny'
+  );
+
+  // Must DENY reading transcript.jsonl inside the same conversation's .system_generated/logs
+  const transcriptPath = path.join(os.homedir(), '.gemini', 'antigravity', 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl');
+  assert.equal(
+    evaluatePreToolUse({ conversationId: convId, toolCall: { name: 'read_file', args: { Path: transcriptPath } } }, ctx).decision,
+    'deny'
+  );
+
+  // Must DENY path traversal out of steps/
+  const traversalPath = path.join(os.homedir(), '.gemini', 'antigravity', 'brain', convId, '.system_generated', 'steps', '11', '..', '..', '..', 'notes.md');
+  assert.equal(
+    evaluatePreToolUse({ conversationId: convId, toolCall: { name: 'read_file', args: { Path: traversalPath } } }, ctx).decision,
+    'deny'
+  );
+
+  // Must DENY text-line slicing options on read_file
+  assert.equal(
+    evaluatePreToolUse({ conversationId: convId, toolCall: { name: 'read_file', args: { Path: validMediaPath, StartLine: 1 } } }, ctx).decision,
+    'deny'
+  );
+
+  // Also verify NTQQ image ntMsgId & marketFaceElement sticker preservation
+  const evt = ntRecordToOneBotEvent({
+    msgId: '7722811603433000001',
+    msgSeq: '42',
+    chatType: 1,
+    peerUid: 'u_test_peer',
+    peerUin: '100000001',
+    senderUid: 'u_test_peer',
+    senderUin: '100000001',
+    msgTime: '1798100000',
+    elements: [
+      {
+        elementType: 2,
+        elementId: '7722811603433173692',
+        picElement: { fileName: 'cat.jpg', md5HexStr: '0d73ee41489a86afc786181139a31ddc', originImageUrl: '/download?appid=1406&fileid=abc', summary: '[动画表情]' },
+      },
+      {
+        elementType: 11,
+        marketFaceElement: { faceName: '[蹭蹭]' },
+      },
+    ],
+  });
+  assert.ok(evt);
+  const parsed = parseOneBotMessage(evt, '200000009');
+  assert.equal(parsed.media?.[0]?.ntMsgId, '7722811603433000001');
+  assert.match(parsed.content, /\[图片:\[动画表情\]\]/);
+  assert.match(parsed.content, /\[蹭蹭\]/);
+});
+
+test('Multimodal QQ voice & MP3 audio hearing: PTT conversion, MP3/WAV/SILK staging, and PreToolUse audio-inspect sandbox', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-audio-'));
+  try {
+    // 1. Verify elementType=4 pttElement -> OneBot record -> [语音 6s] with full metadata
+    const pttEvt = ntRecordToOneBotEvent({
+      msgId: '7722811603433999001',
+      msgSeq: '88',
+      chatType: 1,
+      peerUid: 'u_peer_1',
+      peerUin: '100000001',
+      senderUid: 'u_peer_1',
+      senderUin: '100000001',
+      msgTime: '1798138000',
+      elements: [
+        {
+          elementType: 4,
+          elementId: '7722811603433999002',
+          pttElement: {
+            fileName: 'abcd1234.amr',
+            filePath: path.join(tmpDir, 'abcd1234.amr'),
+            md5HexStr: '0123456789abcdef0123456789abcdef',
+            duration: 6,
+            fileSize: '4096',
+            formatType: 2,
+          },
+        },
+      ],
+    });
+    assert.ok(pttEvt);
+    const parsedVoice = parseOneBotMessage(pttEvt, '200000009');
+    assert.equal(parsedVoice.content, '[语音 6s]');
+    assert.equal(parsedVoice.media?.[0]?.type, 'audio');
+    assert.equal(parsedVoice.media?.[0]?.duration, 6);
+    assert.equal(parsedVoice.media?.[0]?.ntMsgId, '7722811603433999001');
+
+    // 2. Verify WAV & MP3 native staging + PreToolUse audio-inspect capability guard
+    assert.equal(isAudioFileName('春日影.mp3'), true);
+    assert.equal(isAudioFileName('guitar_riff.wav'), true);
+    assert.equal(isAudioFileName('report.pdf'), false);
+
+    // Build minimal valid 0.1s 24kHz 16-bit mono WAV
+    const pcmSamples = 2400;
+    const wavBuf = Buffer.alloc(44 + pcmSamples * 2);
+    wavBuf.write('RIFF', 0);
+    wavBuf.writeUInt32LE(36 + pcmSamples * 2, 4);
+    wavBuf.write('WAVEfmt ', 8);
+    wavBuf.writeUInt32LE(16, 16);
+    wavBuf.writeUInt16LE(1, 20);
+    wavBuf.writeUInt16LE(1, 22);
+    wavBuf.writeUInt32LE(24000, 24);
+    wavBuf.writeUInt32LE(48000, 28);
+    wavBuf.writeUInt16LE(2, 32);
+    wavBuf.writeUInt16LE(16, 34);
+    wavBuf.write('data', 36);
+    wavBuf.writeUInt32LE(pcmSamples * 2, 40);
+
+    const srcMp3 = path.join(tmpDir, 'song.mp3');
+    fs.writeFileSync(srcMp3, Buffer.concat([Buffer.from('ID3\x04\x00\x00\x00\x00\x00\x00'), Buffer.alloc(256, 0x55)]));
+    const stageDir = path.join(tmpDir, 'media', 'audio-inspect');
+    const stagedMp3 = stageAudioForInspection(srcMp3, { stageDir, originalName: 'song.mp3' });
+    assert.equal(stagedMp3.ok, true);
+    assert.equal(stagedMp3.mimeType, 'audio/mpeg');
+    assert.match(path.basename(stagedMp3.stagedPath), /^aud_[0-9a-f]{32}\.mp3$/);
+
+    const srcWav = path.join(tmpDir, 'demo.wav');
+    fs.writeFileSync(srcWav, wavBuf);
+    const stagedWav = stageAudioForInspection(srcWav, { stageDir, originalName: 'demo.wav' });
+    assert.equal(stagedWav.ok, true);
+    assert.equal(stagedWav.mimeType, 'audio/wav');
+    assert.equal(stagedWav.durationSec, 0.1);
+
+    // PreToolUse ALLOWS staged aud_<hex>.mp3 (with optional AudioOptions)
+    const ctx = { managedInfo: { managed: true, chatKey: 'private:100000001' }, dataDir: tmpDir };
+    assert.equal(
+      evaluatePreToolUse(
+        {
+          conversationId: 'conv-audio-1',
+          toolCall: { name: 'read_file', args: { Path: stagedMp3.stagedPath, AudioOptions: { StartTime: 0, EndTime: 60000 } } },
+        },
+        ctx
+      ).decision,
+      'allow'
+    );
+
+    // PreToolUse DENIES arbitrary non-token file even inside audio-inspect or outside
+    const rogueAudio = path.join(stageDir, 'secret.mp3');
+    fs.writeFileSync(rogueAudio, 'nope');
+    assert.equal(
+      evaluatePreToolUse({ conversationId: 'conv-audio-1', toolCall: { name: 'read_file', args: { Path: rogueAudio } } }, ctx).decision,
+      'deny'
+    );
+    assert.equal(
+      evaluatePreToolUse({ conversationId: 'conv-audio-1', toolCall: { name: 'read_file', args: { Path: srcMp3 } } }, ctx).decision,
+      'deny'
+    );
+    assert.equal(
+      evaluatePreToolUse({ conversationId: 'conv-audio-1', toolCall: { name: 'read_file', args: { Path: stagedMp3.stagedPath, StartLine: 1 } } }, ctx).decision,
+      'deny'
+    );
+
+    // 3. Verify Gateway handleMcpFile auto-delegates .mp3 attachments to handleMcpAudio
+    const cfg = deepMerge(DEFAULT_CONFIG, {
+      ownerQQ: '100000001',
+      allow: { groups: [], private: ['100000001'] },
+      _meta: { dbPath: path.join(tmpDir, 'gw.db'), dataDir: tmpDir, personaPath: '', projectRoot: tmpDir },
+    });
+    const gw = new QqBotGateway({
+      config: cfg,
+      runtimeAdapter: { runChatTurn: async () => ({ ok: true }), profileStats: {} },
+      logger: () => {},
+    });
+    try {
+      gw.memory.ingestMessage({
+        chatKey: 'private:100000001',
+        msgId: '99001',
+        userId: '100000001',
+        senderName: 'Owner',
+        content: '[文件:song.mp3]',
+        media: [{ type: 'file', name: 'song.mp3', localPath: srcMp3, fileSize: 266 }],
+      });
+      const viaFileAction = await gw.handleMcpFile({ chat_key: 'private:100000001', msg_id: '99001' });
+      assert.equal(viaFileAction.ok, true);
+      assert.equal(viaFileAction.kind, 'audio_file');
+      assert.equal(viaFileAction.mimeType, 'audio/mpeg');
+      assert.ok(fs.existsSync(viaFileAction.inspectPath));
+    } finally {
+      await gw.stop();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
