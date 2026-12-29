@@ -468,8 +468,8 @@ namespace AntigravityQQStudio
                     _cfgAmbientProb.Value = BackendClient.GetDouble(social, "ambientReplyProbability", 0.38);
                     _cfgActiveProbLbl.Text = _cfgActiveProb.Value.ToString("0.00", CultureInfo.InvariantCulture);
                     _cfgAmbientProbLbl.Text = _cfgAmbientProb.Value.ToString("0.00", CultureInfo.InvariantCulture);
-                    _cfgMaxWakesHrBox.Text = BackendClient.GetInt(rl, "maxWakesPerHour", 120).ToString(CultureInfo.InvariantCulture);
-                    _cfgMaxSendsMinBox.Text = BackendClient.GetInt(rl, "maxSendsPerMinute", 12).ToString(CultureInfo.InvariantCulture);
+                    _cfgMaxWakesHrBox.Text = BackendClient.GetInt(rl, "maxWakesPerHour", 240).ToString(CultureInfo.InvariantCulture);
+                    _cfgMaxSendsMinBox.Text = BackendClient.GetInt(rl, "maxSendsPerMinute", 32).ToString(CultureInfo.InvariantCulture);
 
                     Dictionary<string, object> tts = BackendClient.GetObj(cfg, "tts");
                     Dictionary<string, object> gs = BackendClient.GetObj(tts, "gptSovits");
@@ -608,9 +608,9 @@ namespace AntigravityQQStudio
                 rt["keepDisplayAwake"] = _cfgKeepAwakeChk.IsChecked == true;
 
                 int maxWakesHr;
-                if (!int.TryParse(_cfgMaxWakesHrBox.Text.Trim(), out maxWakesHr)) maxWakesHr = 120;
+                if (!int.TryParse(_cfgMaxWakesHrBox.Text.Trim(), out maxWakesHr)) maxWakesHr = 240;
                 int maxSendsMin;
-                if (!int.TryParse(_cfgMaxSendsMinBox.Text.Trim(), out maxSendsMin)) maxSendsMin = 12;
+                if (!int.TryParse(_cfgMaxSendsMinBox.Text.Trim(), out maxSendsMin)) maxSendsMin = 32;
                 Dictionary<string, object> rl = new Dictionary<string, object>();
                 rl["maxWakesPerHour"] = Math.Max(1, maxWakesHr);
                 rl["maxSendsPerMinute"] = Math.Max(1, maxSendsMin);

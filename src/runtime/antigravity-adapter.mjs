@@ -3,23 +3,34 @@
 // within an active window so prefix prompt-caching stays hot, then retiring &
 // auto-archiving before context can ever bloat!).
 
-import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { buildDeltaPrompt, buildEpisodeFrame } from '../memory/prompt-packer.mjs';
-import { estimateTokens } from '../memory/tokenizer.mjs';
+import { packChatTurn, resolveChatFrame } from '../memory/chat-context.mjs';
 import {
   extractTurnTranscript,
   inspectTurnCompletionFromTranscript,
   inspectTurnSubagentState,
   parsePromptSections,
-  resolveTranscriptPaths,
 } from './transcript-reader.mjs';
 
 const execFileAsync = promisify(execFile);
+
+async function withDeadline(operation, timeoutMs) {
+  let timer;
+  try {
+    return await Promise.race([
+      operation,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(Object.assign(new Error('deadline'), { code: 'ETIMEDOUT' })), timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export function resolveWindowsAgentApiTarget(agentapiBin = 'agentapi.bat') {
   const candidates = [];
@@ -54,6 +65,25 @@ export function resolveWindowsAgentApiTarget(agentapiBin = 'agentapi.bat') {
 }
 
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+
+// execFile errors normally include argv, i.e. the complete QQ prompt. Only
+// expose a fixed diagnostic, never argv, stderr or response bodies.
+function agentApiFailure(action, err) {
+  const raw = String(err?.stderr || err?.stdout || err?.message || '');
+  const detail = raw.startsWith('Command failed:') ? String(err?.stderr || '') : raw;
+  let reason = 'command failed';
+  if (err?.killed || err?.signal || err?.code === 'ETIMEDOUT') reason = 'timeout or interruption';
+  else if (err?.code === 'ENOENT') reason = 'executable not found';
+  else if (/--as-user|only be used by a sidecar/i.test(detail)) reason = 'as-user unsupported';
+  else if (/invalid profile model alias/i.test(detail)) reason = 'invalid profile model alias';
+  else if (/(?:profile|--profile).*(?:unrecognized|unknown|not found|invalid|unsupported)|(?:unknown|invalid|unsupported|no such).*(?:profile|--profile)/i.test(detail)) reason = 'invalid profile';
+  else if (/conversation.*(?:not found|deleted|archived|does not exist)|no such conversation/i.test(detail)) reason = 'conversation unavailable';
+  const error = new Error('agentapi ' + action + ': ' + reason);
+  error.profileRejected = reason.startsWith('invalid profile');
+  error.conversationGone = reason === 'conversation unavailable';
+  error.asUserUnsupported = reason === 'as-user unsupported';
+  return error;
+}
 
 export function parseConversationId(stdout) {
   const text = String(stdout ?? '').trim();
@@ -117,33 +147,50 @@ export class AntigravityRuntimeAdapter {
       lastFallbackReason: '',
       lastFallbackAtMs: 0,
     };
-    // Tracks highest ingested seq already delivered into each active episode
-    this.episodeLastSeq = new Map();
     this._asUserSupported = null;
   }
 
-  async _runAgentApi(args, { timeoutMs = 30_000 } = {}) {
+  async _runAgentApi(args, { timeoutMs = 30_000, deadline = Infinity } = {}) {
+    timeoutMs = Math.floor(Math.min(timeoutMs, deadline - Date.now()));
+    if (timeoutMs <= 0) throw new Error('agentapi deadline reached');
+
     if (!this._hasCustomExec && process.platform === 'win32') {
       const target = resolveWindowsAgentApiTarget(this.agentapiBin);
-      const { stdout, stderr } = await this.execImpl(target.bin, [...target.prefixArgs, ...args], {
+      const winOpts = {
         timeout: timeoutMs,
+        killSignal: 'SIGKILL',
         maxBuffer: 2 * 1024 * 1024,
         windowsHide: true,
         shell: target.shell,
-      });
-      return { stdout: String(stdout ?? ''), stderr: String(stderr ?? '') };
+      };
+      try {
+        const { stdout, stderr } = await withDeadline(
+          this.execImpl(target.bin, [...target.prefixArgs, ...args], winOpts),
+          timeoutMs
+        );
+        return { stdout: String(stdout ?? ''), stderr: String(stderr ?? '') };
+      } catch (err) {
+        throw agentApiFailure(args[0], err);
+      }
     }
+
     const opts = {
       timeout: timeoutMs,
+      // Only this short-lived CLI invocation is ours to terminate.
+      killSignal: 'SIGKILL',
       maxBuffer: 2 * 1024 * 1024,
       windowsHide: true,
       shell: process.platform === 'win32' && /\.bat$/i.test(this.agentapiBin),
     };
-    const { stdout, stderr } = await this.execImpl(this.agentapiBin, args, opts);
-    return { stdout: String(stdout ?? ''), stderr: String(stderr ?? '') };
+    try {
+      const { stdout, stderr } = await withDeadline(this.execImpl(this.agentapiBin, args, opts), timeoutMs);
+      return { stdout: String(stdout ?? ''), stderr: String(stderr ?? '') };
+    } catch (err) {
+      throw agentApiFailure(args[0], err);
+    }
   }
 
-  async _createConversation({ prompt, model, title, profile }) {
+  async _createConversation({ prompt, model, title, profile, deadline = Date.now() + 60_000 }) {
     const buildArgs = (useProfile) => {
       const a = ['new-conversation'];
       if (model) a.push(`--model=${model}`);
@@ -154,14 +201,14 @@ export class AntigravityRuntimeAdapter {
     };
 
     try {
-      const res = await this._runAgentApi(buildArgs(Boolean(profile)));
+      const res = await this._runAgentApi(buildArgs(Boolean(profile)), { deadline });
       const convId = parseConversationId(res.stdout) || parseConversationId(res.stderr);
-      if (!convId) throw new Error(`Could not parse conversation ID from agentapi output: ${res.stdout.slice(0, 200)}`);
+      if (!convId) throw new Error('Missing conversation ID from agentapi');
       this.profileStats.lastUsedProfile = Boolean(profile);
       this.profileStats.lastRequestedProfile = String(profile || '');
       return { conversationId: convId, usedProfile: Boolean(profile) };
     } catch (err) {
-      if (profile && this.config.runtime.fallbackWithoutProfile !== false) {
+      if (profile && err.profileRejected && this.config.runtime.fallbackWithoutProfile !== false) {
         const reason = String(err?.message ?? err).slice(0, 240);
         this.profileStats.fallbackCount += 1;
         this.profileStats.lastUsedProfile = false;
@@ -169,9 +216,9 @@ export class AntigravityRuntimeAdapter {
         this.profileStats.lastFallbackReason = reason;
         this.profileStats.lastFallbackAtMs = Date.now();
         this.logger(`[WARN] [PROFILE_FALLBACK] agentapi --profile=${profile} failed (${reason}); retrying without --profile (PreToolUse hook still guards tools).`);
-        const res = await this._runAgentApi(buildArgs(false));
+        const res = await this._runAgentApi(buildArgs(false), { deadline });
         const convId = parseConversationId(res.stdout) || parseConversationId(res.stderr);
-        if (!convId) throw new Error(`Could not parse conversation ID on fallback: ${res.stdout.slice(0, 200)}`);
+        if (!convId) throw new Error('Missing conversation ID on profile fallback');
         try {
           this.onProfileFallback?.({ profile, error: this.profileStats.lastFallbackReason, conversationId: convId });
         } catch {}
@@ -181,19 +228,18 @@ export class AntigravityRuntimeAdapter {
     }
   }
 
-  async _sendMessage({ conversationId, prompt, model, title }) {
+  async _sendMessage({ conversationId, prompt, model, title, deadline }) {
     if (this._asUserSupported !== false) {
       const args = ['send-message', '--as-user'];
       if (model) args.push(`--model=${model}`);
       if (title) args.push(`--title=${title}`);
       args.push(String(conversationId), prompt);
       try {
-        await this._runAgentApi(args);
+        await this._runAgentApi(args, { deadline });
         this._asUserSupported = true;
         return { asUser: true };
       } catch (err) {
-        const msg = String(err?.stdout || err?.stderr || err?.message || err);
-        if (!/--as-user|only be used by a sidecar|Command failed/i.test(msg)) {
+        if (!err.asUserUnsupported) {
           throw err;
         }
         this._asUserSupported = false;
@@ -203,11 +249,11 @@ export class AntigravityRuntimeAdapter {
     const fallbackArgs = ['send-message'];
     if (title) fallbackArgs.push(`--title=${title}`);
     fallbackArgs.push(String(conversationId), prompt);
-    await this._runAgentApi(fallbackArgs);
+    await this._runAgentApi(fallbackArgs, { deadline });
     return { asUser: false };
   }
 
-  async _queryRunState(targetConvId) {
+  async _queryRunState(targetConvId, deadline = Date.now() + 13_000) {
     let state = 'UNKNOWN';
     if (this.lsAddress && this.csrfToken) {
       try {
@@ -221,7 +267,7 @@ export class AntigravityRuntimeAdapter {
               'x-antigravity-csrf-token': this.csrfToken,
             },
             body: JSON.stringify({ conversationId: String(targetConvId) }),
-            signal: AbortSignal.timeout(5000),
+            signal: AbortSignal.timeout(Math.min(5000, Math.max(1, deadline - Date.now()))),
           }
         );
         if (res.ok) {
@@ -232,13 +278,25 @@ export class AntigravityRuntimeAdapter {
     }
     if (state === 'UNKNOWN') {
       try {
-        const { stdout } = await this._runAgentApi(['get-conversation-metadata', String(targetConvId)], { timeoutMs: 8000 });
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) return 'POLL_ERROR';
+        const { stdout } = await this._runAgentApi(['get-conversation-metadata', String(targetConvId)], { timeoutMs: Math.min(8000, remaining) });
         state = parseRunState(stdout);
       } catch {
         return 'POLL_ERROR';
       }
     }
     return state;
+  }
+
+  async probeReadiness() {
+    const row = this.memory.db.prepare(
+      "SELECT conversation_id FROM episodes WHERE status = 'active' AND chat_key NOT LIKE 'consolidate:%' ORDER BY last_active_ms DESC LIMIT 1"
+    ).get();
+    if (!row) return { state: 'NO_EPISODE', ok: null };
+    const state = await withDeadline(this._queryRunState(row.conversation_id, Date.now() + 2500), 2500)
+      .catch(() => 'POLL_ERROR');
+    return { state, ok: state.startsWith('RUN_STATE_') };
   }
 
   async waitForIdle(
@@ -254,23 +312,55 @@ export class AntigravityRuntimeAdapter {
     } = {}
   ) {
     const start = Date.now();
+    const deadline = start + timeoutMs;
+    const elapsed = () => Date.now() - start;
+    const pause = (ms) => new Promise((resolve) => setTimeout(resolve, Math.max(0, Math.min(ms, deadline - Date.now()))));
+    const query = async (id) => {
+      if (Date.now() >= deadline) return 'POLL_ERROR';
+      let timer;
+      try {
+        return await Promise.race([
+          this._queryRunState(id, deadline),
+          new Promise((resolve) => { timer = setTimeout(() => resolve('POLL_ERROR'), deadline - Date.now()); }),
+        ]);
+      } catch {
+        return 'POLL_ERROR';
+      } finally {
+        clearTimeout(timer);
+      }
+    };
     // Brief grace delay so the language server transitions from IDLE -> RUNNING
     if (this.initialGraceMs > 0) {
-      await new Promise((r) => setTimeout(r, Math.min(this.initialGraceMs, pollMs)));
+      await pause(Math.min(this.initialGraceMs, pollMs));
     }
     const inspectOpts = appDataDir ? { appDataDir } : {};
     const idleSubagentStrikes = new Map();
     let subagentWaitPolls = 0;
+    let pollErrors = 0;
+    let idleSince = null;
     let lastTranscriptStepIdx = -1;
     let transcriptSettledStrikes = 0;
 
-    while (Date.now() - start < timeoutMs) {
-      const state = await this._queryRunState(conversationId);
+    while (Date.now() < deadline) {
+      const state = await query(conversationId);
+      if (Date.now() >= deadline) break;
+
       if (state === 'POLL_ERROR') {
-        return { completed: false, state: 'POLL_ERROR', elapsedMs: Date.now() - start };
+        idleSince = null;
+        if (++pollErrors >= 3) return { completed: false, state: 'POLL_ERROR', elapsedMs: elapsed() };
+        await pause(pollMs * pollErrors);
+        continue;
       }
+
       if (state === 'UNKNOWN') {
+        idleSince = null;
         const txDone = inspectTurnCompletionFromTranscript(conversationId, turnIndex, inspectOpts);
+        if (txDone.reason === 'no_transcript') {
+          if (++pollErrors >= 3) return { completed: false, state: 'POLL_ERROR', elapsedMs: elapsed() };
+          await pause(pollMs * pollErrors);
+          continue;
+        }
+        pollErrors = 0;
         if (txDone.settled) {
           if (txDone.lastStepIndex === lastTranscriptStepIdx) {
             transcriptSettledStrikes += 1;
@@ -282,7 +372,7 @@ export class AntigravityRuntimeAdapter {
             return {
               completed: true,
               state: 'RUN_STATE_IDLE_TRANSCRIPT',
-              elapsedMs: Date.now() - start,
+              elapsedMs: elapsed(),
               subagentIds: txDone.spawnedIds || [],
             };
           }
@@ -294,50 +384,49 @@ export class AntigravityRuntimeAdapter {
               onSubagentWait?.({
                 pendingSubagentIds: txDone.subagentState.pendingSubagentIds,
                 spawnedIds: txDone.subagentState.spawnedIds,
-                elapsedMs: Date.now() - start,
+                elapsedMs: elapsed(),
               });
             } catch {}
           }
         }
+        await pause(pollMs);
+        continue;
       }
+
+      pollErrors = 0;
+      if (state !== 'RUN_STATE_IDLE') idleSince = null;
       if (state === 'RUN_STATE_IDLE') {
-        if (turnIndex !== null && Number(turnIndex) >= 2) {
-          const txPaths = resolveTranscriptPaths(conversationId, inspectOpts.appDataDir);
-          if (fs.existsSync(txPaths.compact)) {
-            const txCheck = inspectTurnCompletionFromTranscript(conversationId, turnIndex, inspectOpts);
-            if (!txCheck.settled) {
-              if (txCheck.subagentState && !txCheck.subagentState.allSettled) {
-                try {
-                  onSubagentWait?.({
-                    pendingSubagentIds: txCheck.subagentState.pendingSubagentIds,
-                    spawnedIds: txCheck.subagentState.spawnedIds,
-                    elapsedMs: Date.now() - start,
-                  });
-                } catch {}
-              }
-              await new Promise((r) => setTimeout(r, pollMs));
-              continue;
-            }
-          }
-        }
+        idleSince ??= Date.now();
         const sub = inspectTurnSubagentState(conversationId, turnIndex, inspectOpts);
+        const stale = sub.transcriptPresent
+          ? (!sub.turnStarted || !sub.hasPlanner || sub.terminalError)
+          : !this._hasCustomExec;
+        if (stale || (!sub.transcriptPresent && this.initialGraceMs > 0 && Date.now() - idleSince < Math.min(1000, 5 * this.initialGraceMs))) {
+          if (Date.now() - idleSince >= 2500) {
+            return { completed: false, state: sub.terminalError ? 'MODEL_ERROR' : 'NO_TURN_PROGRESS', elapsedMs: elapsed() };
+          }
+          await pause(pollMs);
+          continue;
+        }
         if (sub.allSettled) {
-          return { completed: true, state, elapsedMs: Date.now() - start, subagentIds: sub.spawnedIds };
+          return { completed: true, state, elapsedMs: elapsed(), subagentIds: sub.spawnedIds };
         }
 
         try {
           onSubagentWait?.({
             pendingSubagentIds: sub.pendingSubagentIds,
             spawnedIds: sub.spawnedIds,
-            elapsedMs: Date.now() - start,
+            elapsedMs: elapsed(),
           });
         } catch {}
 
         subagentWaitPolls += 1;
         if (sub.pendingSubagentIds.length > 0 && subagentWaitPolls % Math.max(1, subagentCheckEveryPolls) === 0) {
-          for (const subId of sub.pendingSubagentIds) {
-            const subState = await this._queryRunState(subId);
-            if (subState === 'RUN_STATE_IDLE' || subState === 'POLL_ERROR' || subState === 'RUN_STATE_CANCELLING') {
+          const states = await Promise.all(sub.pendingSubagentIds.map(query));
+          if (Date.now() >= deadline) break;
+          for (const [idx, subId] of sub.pendingSubagentIds.entries()) {
+            const subState = states[idx];
+            if (subState === 'RUN_STATE_IDLE' || subState === 'RUN_STATE_CANCELLING') {
               idleSubagentStrikes.set(subId, (idleSubagentStrikes.get(subId) || 0) + 1);
             } else {
               idleSubagentStrikes.set(subId, 0);
@@ -349,408 +438,183 @@ export class AntigravityRuntimeAdapter {
           if (allDead) {
             const recheck = inspectTurnSubagentState(conversationId, turnIndex, inspectOpts);
             if (recheck.allSettled) {
-              return { completed: true, state, elapsedMs: Date.now() - start, subagentIds: recheck.spawnedIds };
+              return { completed: true, state, elapsedMs: elapsed(), subagentIds: recheck.spawnedIds };
             }
-            if (recheck.pendingSubagentIds.length > 0) {
-              this.logger(
-                `[WARN] [SUBAGENT_IDLE_NO_WAKE] Subagents [${recheck.pendingSubagentIds.join(', ')}] remained IDLE without waking ${conversationId}; ending wait.`
-              );
-              return {
-                completed: true,
-                state: 'SUBAGENT_IDLE_NO_WAKE',
-                elapsedMs: Date.now() - start,
-                subagentIds: recheck.spawnedIds,
-              };
-            }
+            this.logger(
+              `[WARN] [SUBAGENT_IDLE_NO_WAKE] Subagent(s) ${sub.pendingSubagentIds.join(',')} stuck IDLE without waking parent ${conversationId}; releasing chat lock.`
+            );
+            return {
+              completed: true,
+              state: 'SUBAGENT_IDLE_NO_WAKE',
+              elapsedMs: elapsed(),
+              subagentIds: sub.spawnedIds,
+              deadSubagentIds: sub.pendingSubagentIds,
+            };
           }
         }
       }
-      await new Promise((r) => setTimeout(r, pollMs));
+      await pause(pollMs);
     }
-    return { completed: false, state: 'TIMEOUT', elapsedMs: Date.now() - start };
+    return { completed: false, state: 'TIMEOUT', elapsedMs: elapsed() };
   }
 
   async archiveConversation(conversationId) {
-    if (!this.config.runtime.archiveRetiredEpisodes) return { archived: false, skipped: true };
-    if (!this.lsAddress || !this.csrfToken) return { archived: false, reason: 'no_ls_address' };
+    if (!conversationId || !this.config.runtime.archiveRetiredEpisodes) return;
+    if (this.lsAddress && this.csrfToken) {
+      try {
+        const res = await this.fetchImpl(
+          `http://${this.lsAddress}/product.v1.ConversationService/UpdateConversation`,
+          {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'connect-protocol-version': '1',
+              'x-antigravity-csrf-token': this.csrfToken,
+            },
+            body: JSON.stringify({
+              conversationId: String(conversationId),
+              annotations: { archived: 'true' },
+            }),
+            signal: AbortSignal.timeout(5000),
+          }
+        );
+        if (res.ok) return;
+      } catch {}
+    }
     try {
-      const res = await this.fetchImpl(
-        `http://${this.lsAddress}/product.v1.ConversationService/UpdateConversation`,
-        {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            'connect-protocol-version': '1',
-            'x-antigravity-csrf-token': this.csrfToken,
-          },
-          body: JSON.stringify({
-            conversationId: String(conversationId),
-            annotations: { archived: true },
-          }),
-          signal: AbortSignal.timeout(5000),
-        }
-      );
-      return { archived: res.ok, status: res.status };
-    } catch (err) {
-      return { archived: false, error: err?.message ?? String(err) };
+      await this._runAgentApi(['delete-conversation', String(conversationId)], { timeoutMs: 8000 });
+    } catch {
+      // Best-effort cleanup
     }
   }
 
-  /**
-   * Executes one QQ chat turn using bounded episode rotation:
-   * - Turn 1: Fresh conversation with frozen Persona + Tier-1 Hot Memory + Active Speaker Cards + Compact Window.
-   * - Turns 2..maxEpisodeTurns: Reuses same conversation sending ONLY delta lines (prefix cache stays hot!).
-   * - Beyond maxEpisodeTurns or idle window: Retires + archives old conversation and opens a clean new episode.
-   */
+  _retire(episode) {
+    this.memory.retireEpisode(episode.id, { status: 'archived' });
+    // Archival is bookkeeping. A slow language server should not hold up
+    // the next user message or the release of a desktop grant.
+    return this.archiveConversation(episode.conversationId).catch(() => {});
+  }
+
   async runChatTurn({
-    chatKey,
-    botSelfId = '',
-    personaText = '',
-    recentMessages = [],
-    triggerSummary = '',
-    onSubagentWait = null,
-    appDataDir = undefined,
-    nowMs = Date.now(),
+    chatKey, botSelfId = '', personaText = '', recentMessages = [], triggerSummary = '',
+    onSubagentWait = null, appDataDir, nowMs = Date.now(), prioritySeqs = [],
   }) {
     const startMs = Date.now();
-    const activeSpeakerIds = [...new Set(recentMessages.filter((m) => !m.isSelf).map((m) => m.userId))];
-    const personaHash = crypto.createHash('sha1').update(String(personaText || '')).digest('hex').slice(0, 12);
-    const coreHash = `${this.memory.getCoreSnapshotHash(chatKey, activeSpeakerIds)}:${personaHash}`;
-    const activeEp = this.memory.getActiveEpisode(chatKey);
-
-    const maxTurns = Number(this.config.runtime.maxEpisodeTurns) || 6;
-    const idleMs = Number(this.config.runtime.episodeIdleMs) || 270_000;
     const model = this.config.runtime.model || 'gemini-helium-high';
-    const latestSeq = recentMessages.length > 0 ? recentMessages[recentMessages.length - 1].seq : 0;
-
-    let reuseEpisode = null;
-    if (activeEp) {
-      const expired = nowMs - activeEp.lastActiveMs > idleMs;
-      const turnCapHit = activeEp.turnCount >= maxTurns;
-      const coreChanged = activeEp.frozenCoreHash !== coreHash;
-      if (!expired && !turnCapHit && !coreChanged && !this.episodeLastSeq.has(activeEp.id)) {
-        // Recover watermark across Gateway restarts so an active episode conversation continues seamlessly
-        const priorMsgs = recentMessages.filter((m) => m.isSelf || (Number(m.tsMs) > 0 && Number(m.tsMs) <= activeEp.lastActiveMs + 1500));
-        if (priorMsgs.length > 0) {
-          this.episodeLastSeq.set(activeEp.id, priorMsgs[priorMsgs.length - 1].seq);
-        }
-      }
-      const hasDeliveredSeq = this.episodeLastSeq.has(activeEp.id);
-      if (!expired && !turnCapHit && !coreChanged && hasDeliveredSeq) {
-        reuseEpisode = activeEp;
-      } else {
-        this.memory.retireEpisode(activeEp.id, { status: 'archived', nowMs });
-        this.episodeLastSeq.delete(activeEp.id);
-        await this.archiveConversation(activeEp.conversationId);
-      }
+    const deadline = startMs + (Number(this.config.runtime.turnTimeoutMs) || 180_000);
+    const frame = resolveChatFrame(this.memory, this.config, { chatKey, personaText, botSelfId });
+    const context = { recentMessages, triggerSummary, nowMs, prioritySeqs };
+    let ep = this.memory.getActiveEpisode(chatKey);
+    let cursor = ep && this.memory.getEpisodeCursor(ep);
+    if (ep && (!cursor || ep.frozenCoreHash !== frame.coreHash ||
+        ep.turnCount >= (Number(this.config.runtime.maxEpisodeTurns) || 6) ||
+        nowMs - ep.lastActiveMs > (Number(this.config.runtime.episodeIdleMs) || 270_000))) {
+      this._retire(ep);
+      ep = null;
+      cursor = null;
     }
 
-    const dmTargetId = chatKey.startsWith('private:') ? chatKey.slice('private:'.length) : '';
-    const sharedGroups = dmTargetId && typeof this.memory.resolveSharedGroupsForUser === 'function'
-      ? this.memory.resolveSharedGroupsForUser(dmTargetId, this.config.allow?.groups || [], { ownerQQ: this.config.ownerQQ })
-      : [];
-
-    const autoRecalls = this.memory.autoRecallForWindow(chatKey, recentMessages, { extraScopes: sharedGroups, nowMs });
-
-    // Branch A: Cache-hot incremental delta turn inside active bounded episode
-    if (reuseEpisode) {
-      const prevSeq = this.episodeLastSeq.get(reuseEpisode.id) || 0;
-      const deltaMessages = recentMessages.filter((m) => m.seq > prevSeq);
-      const effectiveDelta = deltaMessages.length > 0 ? deltaMessages : recentMessages.slice(-2);
-      const deltaTextJoined = effectiveDelta.map((m) => m.content).join('\n');
-      const deltaSlang = this.memory.matchSlangInText(
-        sharedGroups.length > 0 ? [chatKey, ...sharedGroups] : chatKey,
-        deltaTextJoined,
-        4
-      );
-      const delta = buildDeltaPrompt({
-        chatKey,
-        deltaMessages: effectiveDelta,
-        autoRecalls,
-        slangMatches: deltaSlang,
-        triggerSummary,
-        nowMs,
-      });
-
-      const turnIdx = reuseEpisode.turnCount + 1;
-      let sentDeltaOk = false;
+    let prompt;
+    let usedProfile;
+    if (ep) {
+      prompt = packChatTurn(this.memory, this.config, frame, { ...context, cursor });
+      // Crash during delivery? On restart rotate instead of guessing what
+      // reached the remote model or silently skipping back-to-back messages.
+      this.memory.clearEpisodeCursor(chatKey);
       try {
-        await this._sendMessage({
-          conversationId: reuseEpisode.conversationId,
-          prompt: delta.text,
-          model,
-        });
-        sentDeltaOk = true;
-      } catch (err) {
-        const retiredConvId = reuseEpisode.conversationId;
-        this.logger(
-          `[WARN] Episode reuse send-message failed for ${retiredConvId} (${String(err?.message ?? err).slice(0, 180)}); archiving & rotating to fresh episode.`
-        );
-        this.memory.retireEpisode(reuseEpisode.id, { status: 'archived', nowMs });
-        this.episodeLastSeq.delete(reuseEpisode.id);
-        reuseEpisode = null;
-        await this.archiveConversation(retiredConvId);
-      }
-
-      if (sentDeltaOk && reuseEpisode) {
-        const waitRes = await this.waitForIdle(reuseEpisode.conversationId, {
-          timeoutMs: Number(this.config.runtime.turnTimeoutMs) || 180_000,
-          turnIndex: turnIdx,
-          onSubagentWait,
-          appDataDir,
-        });
-
-        this.memory.bumpEpisodeTurn(reuseEpisode.id, { deltaTokensEst: delta.tokensEst, nowMs: Date.now() });
-        this.episodeLastSeq.set(reuseEpisode.id, latestSeq);
-
-        const cachedPrefix = reuseEpisode.promptTokensEst + this.toolSchemaTokensEst;
-        const latencyMs = Date.now() - startMs;
-        const transcript = extractTurnTranscript(
-          reuseEpisode.conversationId,
-          turnIdx,
-          appDataDir ? { appDataDir } : {}
-        );
-        const effectivePromptTok = transcript.found && transcript.totals
-          ? transcript.totals.inputTokens
-          : delta.tokensEst;
-        const effectiveCacheTok = transcript.found && transcript.totals
-          ? transcript.totals.cacheReadTokens
-          : cachedPrefix;
-
-        const traceId = this.memory.saveTurnTrace({
-          chatKey,
-          episodeId: reuseEpisode.id,
-          conversationId: reuseEpisode.conversationId,
-          kind: 'reply',
-          turnIndex: turnIdx,
-          reusedEpisode: true,
-          model: transcript.model || model,
-          triggerSummary,
-          promptSent: delta.text,
-          promptSections: parsePromptSections(delta.text),
-          thinking: transcript.thinkingSteps,
-          toolCalls: transcript.toolCalls,
-          sentMessages: transcript.sentMessages,
-          actualInputTokens: transcript.found ? transcript.totals?.inputTokens : null,
-          actualCacheReadTokens: transcript.found ? transcript.totals?.cacheReadTokens : null,
-          actualOutputTokens: transcript.found ? transcript.totals?.outputTokens : null,
-          estPromptTokens: delta.tokensEst,
-          estCachedTokens: cachedPrefix,
-          latencyMs,
-          tsMs: Date.now(),
-        });
-
-        this.memory.recordTelemetry({
-          chatKey,
-          kind: 'reply',
-          episodeId: reuseEpisode.id,
-          turnIndex: turnIdx,
-          model: transcript.model || model,
-          promptTokensEst: effectivePromptTok,
-          deltaTokensEst: delta.tokensEst,
-          cachedPrefixTokensEst: effectiveCacheTok,
-          toolSchemaTokensEst: this.toolSchemaTokensEst,
-          latencyMs,
-          tsMs: Date.now(),
-        });
-
-        return {
-          ok: true,
-          traceId,
-          reusedEpisode: true,
-          episodeId: reuseEpisode.id,
-          conversationId: reuseEpisode.conversationId,
-          turnIndex: turnIdx,
-          deltaTokensEst: delta.tokensEst,
-          cachedPrefixTokensEst: effectiveCacheTok,
-          transcriptFound: transcript.found,
-          waitRes,
-        };
+        await this._sendMessage({ conversationId: ep.conversationId, prompt: prompt.text, model, deadline });
+      } catch (error) {
+        const retired = this._retire(ep);
+        // A timeout is ambiguous. A second conversation could double-send.
+        if (!error.conversationGone) throw error;
+        await withDeadline(retired, Math.min(300, Math.max(1, deadline - Date.now()))).catch(() => {});
+        this.logger('[WARN] Episode unavailable, rotating to a new conversation.');
+        ep = null;
+        cursor = null;
       }
     }
-
-    // Branch B: Fresh episode with frozen Tier-1 core memory & selective speaker cards
-    const groupCore = this.memory.getCoreBlock(chatKey, 'group_core').content;
-    const workingNotes = this.memory.getCoreBlock(chatKey, 'working_notes').content;
-    const sharedGroupCores = [];
-    if (chatKey.startsWith('private:') && sharedGroups.length > 0) {
-      let coreBudget = 1400;
-      for (const grpKey of sharedGroups.slice(0, 2)) {
-        const content = String(this.memory.getCoreBlock(grpKey, 'group_core').content || '').trim();
-        if (!content) continue;
-        const clipped = content.length > coreBudget ? content.slice(0, Math.max(0, coreBudget)) : content;
-        if (clipped) {
-          sharedGroupCores.push({ chatKey: grpKey, content: clipped });
-          coreBudget -= clipped.length;
-        }
-        if (coreBudget <= 80) break;
-      }
+    if (!ep) {
+      prompt = packChatTurn(this.memory, this.config, frame, context);
+      const created = await this._createConversation({
+        prompt: prompt.text, model, title: 'QQ ' + chatKey, deadline,
+        profile: this.config.runtime.responderProfile || 'qq-responder',
+      });
+      usedProfile = created.usedProfile;
+      ep = this.memory.createEpisode({
+        chatKey, conversationId: created.conversationId, frozenCoreHash: frame.coreHash,
+        promptTokensEst: prompt.tokensEst, nowMs,
+      });
     }
-    const sharedGroupFiles = chatKey.startsWith('private:') && sharedGroups.length > 0 && typeof this.memory.getRecentMediaIndex === 'function'
-      ? this.memory.getRecentMediaIndex(sharedGroups, { types: ['file'], limit: 5 })
-      : [];
-    const speakerLookupIds = [
-      ...new Set([
-        ...activeSpeakerIds,
-        ...(dmTargetId ? [dmTargetId] : []),
-        ...sharedGroupFiles.map((f) => f.userId).filter(Boolean),
-      ]),
-    ];
-    let speakerCards = [];
-    if (chatKey.startsWith('private:') && sharedGroups.length > 0) {
-      const mergedCards = new Map();
-      for (const scopeKey of [...sharedGroups, chatKey]) {
-        for (const card of this.memory.getActiveSpeakerCards(scopeKey, speakerLookupIds)) {
-          const prev = mergedCards.get(card.userId);
-          if (!prev || String(card.cardText || '').length >= String(prev.cardText || '').length) {
-            mergedCards.set(card.userId, card);
-          }
-        }
-      }
-      speakerCards = [...mergedCards.values()];
+
+    const reusedEpisode = Boolean(cursor);
+    const turnIndex = reusedEpisode ? ep.turnCount + 1 : 1;
+    const conversationId = ep.conversationId;
+    let waitRes;
+    let transcript;
+    try {
+      waitRes = await this.waitForIdle(conversationId, {
+        timeoutMs: Math.max(0, deadline - Date.now()), turnIndex, onSubagentWait, appDataDir,
+      });
+      transcript = extractTurnTranscript(conversationId, turnIndex, { appDataDir });
+    } catch (err) {
+      this._retire(ep);
+      throw err;
+    }
+
+    let failure = '';
+    if (!waitRes.completed || waitRes.state === 'SUBAGENT_IDLE_NO_WAKE') failure = waitRes.state;
+    else if (transcript.terminalError) failure = 'MODEL_ERROR';
+    else if (transcript.partialSends) failure = 'SEND_PARTIAL';
+    else if (transcript.pendingSends) failure = 'SEND_UNCONFIRMED';
+    else if (transcript.failedSends && !transcript.confirmedSends) failure = 'SEND_FAILED';
+    if (failure) {
+      this._retire(ep);
     } else {
-      speakerCards = this.memory.getActiveSpeakerCards(chatKey, speakerLookupIds);
+      if (reusedEpisode) this.memory.bumpEpisodeTurn(ep.id, { deltaTokensEst: prompt.tokensEst });
+      this.memory.saveEpisodeCursor(ep, { seq: prompt.seq, turn: turnIndex, snapshot: prompt.snapshot });
     }
-    const affinities = typeof this.memory.getAffinitiesForUsers === 'function'
-      ? this.memory.getAffinitiesForUsers(speakerLookupIds)
-      : [];
-    const windowText = recentMessages.map((m) => m.content).join(' ');
-    const slangMatches = this.memory.matchSlangInText(
-      chatKey.startsWith('private:') && sharedGroups.length > 0 ? [chatKey, ...sharedGroups] : chatKey,
-      windowText,
-      4
-    );
-
-    const ownerId = String(this.config.ownerQQ || '').trim();
-    const denyPrivate = this.config.deny?.private || [];
-    const allowedDmUsers = [
-      ...new Set([
-        ...(this.config.allow?.private || []),
-        ...(ownerId && !denyPrivate.includes(ownerId) ? [ownerId] : []),
-      ]),
-    ];
-
-    const frame = buildEpisodeFrame({
-      chatKey,
-      botSelfId,
-      personaText,
-      groupCore,
-      sharedGroups,
-      sharedGroupCores,
-      sharedGroupFiles,
-      workingNotes,
-      speakerCards,
-      affinities,
-      allowedDmUsers,
-      autoRecalls,
-      slangMatches,
-      recentMessages,
-      triggerSummary,
-      nowMs,
-      workingWindowMaxChars: this.config.memory?.workingWindowMaxChars || 2200,
-    });
-
-    const created = await this._createConversation({
-      prompt: frame.text,
-      model,
-      title: `QQ ${chatKey}`,
-      profile: this.config.runtime.responderProfile || 'qq-responder',
-    });
-
-    const ep = this.memory.createEpisode({
-      chatKey,
-      conversationId: created.conversationId,
-      frozenCoreHash: coreHash,
-      promptTokensEst: frame.tokensEst,
-      nowMs,
-    });
-    this.episodeLastSeq.set(ep.id, latestSeq);
-
-    const waitRes = await this.waitForIdle(created.conversationId, {
-      timeoutMs: Number(this.config.runtime.turnTimeoutMs) || 180_000,
-      turnIndex: 1,
-      onSubagentWait,
-      appDataDir,
-    });
 
     const latencyMs = Date.now() - startMs;
-    const transcript = extractTurnTranscript(
-      created.conversationId,
-      1,
-      appDataDir ? { appDataDir } : {}
-    );
-    const estTotal = frame.tokensEst + this.toolSchemaTokensEst;
-    const effectivePromptTok = transcript.found && transcript.totals?.inputTokens
-      ? transcript.totals.inputTokens
-      : estTotal;
-    const effectiveCacheTok = transcript.found && transcript.totals
-      ? transcript.totals.cacheReadTokens
-      : 0;
-
+    const estPromptTokens = prompt.tokensEst + (reusedEpisode ? 0 : this.toolSchemaTokensEst);
+    const estCachedTokens = reusedEpisode ? ep.promptTokensEst + this.toolSchemaTokensEst : 0;
+    const cachedPrefixTokensEst = transcript.totals?.cacheReadTokens ?? estCachedTokens;
+    const record = {
+      chatKey, kind: 'reply', episodeId: ep.id, turnIndex, model: transcript.model || model,
+      latencyMs, tsMs: Date.now(),
+    };
     const traceId = this.memory.saveTurnTrace({
-      chatKey,
-      episodeId: ep.id,
-      conversationId: created.conversationId,
-      kind: 'reply',
-      turnIndex: 1,
-      reusedEpisode: false,
-      model: transcript.model || model,
-      triggerSummary,
-      promptSent: frame.text,
-      promptSections: parsePromptSections(frame.text),
-      thinking: transcript.thinkingSteps,
-      toolCalls: transcript.toolCalls,
-      sentMessages: transcript.sentMessages,
-      actualInputTokens: transcript.found ? transcript.totals?.inputTokens : null,
-      actualCacheReadTokens: transcript.found ? transcript.totals?.cacheReadTokens : null,
-      actualOutputTokens: transcript.found ? transcript.totals?.outputTokens : null,
-      estPromptTokens: estTotal,
-      estCachedTokens: 0,
-      latencyMs,
-      tsMs: Date.now(),
+      ...record, conversationId, reusedEpisode,
+      triggerSummary: failure ? triggerSummary + ' [FAILED ' + failure + ']' : triggerSummary,
+      promptSent: prompt.text, promptSections: parsePromptSections(prompt.text),
+      thinking: transcript.thinkingSteps, toolCalls: transcript.toolCalls,
+      sentMessages: transcript.confirmedMessages || [],
+      actualInputTokens: transcript.totals?.inputTokens ?? null,
+      actualCacheReadTokens: transcript.totals?.cacheReadTokens ?? null,
+      actualOutputTokens: transcript.totals?.outputTokens ?? null,
+      estPromptTokens, estCachedTokens,
     });
-
     this.memory.recordTelemetry({
-      chatKey,
-      kind: 'reply',
-      episodeId: ep.id,
-      turnIndex: 1,
-      model: transcript.model || model,
-      promptTokensEst: effectivePromptTok,
-      deltaTokensEst: frame.tokensEst,
-      cachedPrefixTokensEst: effectiveCacheTok,
-      toolSchemaTokensEst: this.toolSchemaTokensEst,
-      latencyMs,
-      tsMs: Date.now(),
+      ...record, promptTokensEst: transcript.totals?.inputTokens ?? estPromptTokens,
+      deltaTokensEst: prompt.tokensEst, cachedPrefixTokensEst, toolSchemaTokensEst: this.toolSchemaTokensEst,
     });
-
     return {
-      ok: true,
-      traceId,
-      reusedEpisode: false,
-      episodeId: ep.id,
-      conversationId: created.conversationId,
-      turnIndex: 1,
-      frameTokensEst: frame.tokensEst,
-      usedProfile: created.usedProfile,
-      sentCount: transcript.sentMessages?.length || 0,
-      toolCallCount: transcript.toolCalls?.length || 0,
+      ok: !failure, ...(failure ? { error: failure } : {}), traceId, reusedEpisode, episodeId: ep.id,
+      conversationId, turnIndex, cachedPrefixTokensEst, waitRes,
+      ...(reusedEpisode ? { deltaTokensEst: prompt.tokensEst } : { frameTokensEst: prompt.tokensEst, usedProfile }),
+      sentCount: transcript.confirmedSends || 0, toolCallCount: transcript.toolCalls.length,
       transcriptFound: transcript.found,
-      waitRes,
     };
   }
 
-  /**
-   * Runs one-shot Sleep-Time Memory Consolidation on the cheapest model tier (`flash_lite`),
-   * then immediately archives the consolidation conversation.
-   */
-  async runConsolidationTurn({ chatKey, prompt, tokensEst }) {
+  async runConsolidationTurn({ chatKey, prompt, tokensEst, appDataDir }) {
     const startMs = Date.now();
+    const deadline = startMs + 90_000;
     const model = this.config.runtime.consolidatorModel || 'gemini-helium-medium';
     const created = await this._createConversation({
       prompt,
       model,
       title: `QQ Memory Consolidate (${chatKey})`,
+      deadline,
       profile: this.config.runtime.consolidatorProfile || 'qq-consolidator',
     });
     const ep = this.memory.createEpisode({
@@ -759,14 +623,26 @@ export class AntigravityRuntimeAdapter {
       frozenCoreHash: 'consolidate',
       promptTokensEst: tokensEst,
     });
-    const waitRes = await this.waitForIdle(created.conversationId, {
-      timeoutMs: 90_000,
-      pollMs: this.pollMs,
-    });
+    let waitRes;
+    let transcript;
+    try {
+      waitRes = await this.waitForIdle(created.conversationId, {
+        timeoutMs: Math.max(0, deadline - Date.now()), turnIndex: 1, appDataDir,
+      });
+      transcript = extractTurnTranscript(created.conversationId, 1, { appDataDir });
+    } finally {
+      const archive = this._retire(ep);
+      // Successful background runs normally finish bookkeeping before
+      // returning. Never block an already overdue run or the chat path.
+      const remaining = Math.min(300, deadline - Date.now());
+      if (waitRes?.completed && remaining > 0) await withDeadline(archive, remaining).catch(() => {});
+    }
     const latencyMs = Date.now() - startMs;
-    const transcript = extractTurnTranscript(created.conversationId, 1);
-    this.memory.retireEpisode(ep.id, { status: 'archived' });
-    await this.archiveConversation(created.conversationId);
+    const idleOk = waitRes.state === 'RUN_STATE_IDLE' || waitRes.state === 'RUN_STATE_IDLE_TRANSCRIPT';
+    const ok = waitRes.completed && idleOk && !transcript.terminalError &&
+      !transcript.pendingMutations && !transcript.failedMutations &&
+      ((!transcript.found && this._hasCustomExec) || transcript.confirmedMutations > 0 ||
+        /^SKIP$/i.test(transcript.assistantText?.trim() || ''));
 
     this.memory.saveTurnTrace({
       chatKey,
@@ -776,7 +652,7 @@ export class AntigravityRuntimeAdapter {
       turnIndex: 1,
       reusedEpisode: false,
       model: transcript.model || model,
-      triggerSummary: 'Sleep-Time Memory Consolidation',
+      triggerSummary: ok ? 'Sleep-Time Memory Consolidation' : 'Consolidation incomplete (' + waitRes.state + ')',
       promptSent: prompt,
       promptSections: parsePromptSections(prompt),
       thinking: transcript.thinkingSteps,
@@ -797,14 +673,19 @@ export class AntigravityRuntimeAdapter {
       episodeId: ep.id,
       turnIndex: 1,
       model: transcript.model || model,
-      promptTokensEst: transcript.found && transcript.totals?.inputTokens ? transcript.totals.inputTokens : tokensEst + this.toolSchemaTokensEst,
+      promptTokensEst: transcript.found && transcript.totals?.inputTokens
+        ? transcript.totals.inputTokens
+        : tokensEst + this.toolSchemaTokensEst,
       deltaTokensEst: tokensEst,
-      cachedPrefixTokensEst: transcript.found && transcript.totals ? transcript.totals.cacheReadTokens : 0,
+      cachedPrefixTokensEst: transcript.found ? (transcript.totals?.cacheReadTokens || 0) : 0,
       toolSchemaTokensEst: this.toolSchemaTokensEst,
       latencyMs,
       tsMs: Date.now(),
     });
 
-    return { ok: waitRes.completed, conversationId: created.conversationId, usedProfile: created.usedProfile, waitRes };
+    return {
+      ok, confirmedMutations: transcript.confirmedMutations || 0, pendingMutations: transcript.pendingMutations || 0,
+      conversationId: created.conversationId, usedProfile: created.usedProfile, waitRes,
+    };
   }
 }

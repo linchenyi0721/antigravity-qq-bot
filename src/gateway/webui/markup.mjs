@@ -423,8 +423,8 @@ export function renderBody(safeDefault) {
             <label class="muted mt12" style="display:block">${dualLabel('不理睬的群友黑名单（填不想让她搭理的 QQ 号）', '群友黑名单（不回复指定 QQ 号消息，即使群内 @ 也不理会）')}</label>
             <input id="cfgDenyUsers" class="mt8" placeholder="例如: 111111111, 222222222" />
             <div class="row mt12 pro-only">
-              <div style="flex:1;min-width:140px"><label class="muted">每小时最大唤醒次数</label><input id="cfgMaxWakesHr" type="number" min="1" max="200" class="mt8" /></div>
-              <div style="flex:1;min-width:140px"><label class="muted">每分钟最大发送条数</label><input id="cfgMaxSendsMin" type="number" min="1" max="30" class="mt8" /></div>
+              <div style="flex:1;min-width:140px"><label class="muted">每小时最大唤醒次数</label><input id="cfgMaxWakesHr" type="number" min="1" max="1000" class="mt8" /></div>
+              <div style="flex:1;min-width:140px"><label class="muted">每分钟最大发送条数</label><input id="cfgMaxSendsMin" type="number" min="1" max="120" class="mt8" /></div>
             </div>
             <div class="preset-bar">
               <span class="muted" style="font-weight:800">群里说话频率一键预设：</span>

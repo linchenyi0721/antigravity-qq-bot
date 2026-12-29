@@ -60,6 +60,9 @@ export const DEFAULT_CONFIG = Object.freeze({
     allowBrowser: true,
     allowComputerUse: false,
     computerUseAllowOwnerGroupAt: true,
+    // Preserve owner-only, read-only access to explicitly allowed DMs.
+    // False keeps every DM separate, including the owner's.
+    ownerReadOtherDms: true,
     keepDisplayAwake: false,
     responderProfile: 'qq-responder',
     consolidatorProfile: 'qq-consolidator',
@@ -101,9 +104,9 @@ export const DEFAULT_CONFIG = Object.freeze({
       keywords: [],
     },
     rateLimit: {
-      maxWakesPerHour: 120,
-      maxSendsPerMinute: 12,
-      maxSendsPerHour: 240,
+      maxWakesPerHour: 240,
+      maxSendsPerMinute: 32,
+      maxSendsPerHour: 480,
       minWakeIntervalMs: 2000,
     },
   },
@@ -123,6 +126,8 @@ export const DEFAULT_CONFIG = Object.freeze({
       enabled: true,
       useLlm: true,
       minNewMessages: 16,
+      activeQuietMs: 90_000,
+      forceMaxPending: 80,
       idleTriggerMs: 8 * 60 * 1000,
       maxBatchMessages: 40,
       checkIntervalMs: 60_000,

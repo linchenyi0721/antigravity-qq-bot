@@ -10,7 +10,7 @@ import {
   readPersonaBackup,
   savePersonaWithBackup,
 } from '../config.mjs';
-import { buildEpisodeFrame } from '../memory/prompt-packer.mjs';
+import { packChatTurn, resolveChatFrame, sharedGroupsForChat } from '../memory/chat-context.mjs';
 import { parsePromptSections } from '../runtime/transcript-reader.mjs';
 import { renderManagementWebUi } from './webui.mjs';
 
@@ -42,10 +42,11 @@ function sendJson(res, status, data) {
 }
 
 export class ControlApiServer {
-  constructor({ config, token, gateway }) {
+  constructor({ config, token, gateway, onShutdown = null }) {
     this.config = config;
     this.token = token;
     this.gateway = gateway;
+    this.onShutdown = onShutdown;
     this.server = null;
     this.sseClients = new Set();
     this.recentEvents = [];
@@ -67,13 +68,27 @@ export class ControlApiServer {
     return Boolean(this.token) && (headerTok === this.token || queryTok === this.token);
   }
 
+  _isHeaderAuthorized(req) {
+    const headerTok = String(req.headers['x-qq-control-token'] ?? '').trim();
+    return Boolean(this.token) && headerTok === this.token;
+  }
+
+  _isLoopbackRequest(req) {
+    const addr = String(req.socket?.remoteAddress || '');
+    return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1' || addr === '';
+  }
+
   _defaultChatKey() {
     const cfg = this.gateway?.config || this.config || {};
     const knownFromDb = this.gateway?.memory?.listKnownChats?.() || [];
     if (knownFromDb.length > 0) return knownFromDb[0];
     if (cfg.allow?.groups?.[0]) return `group:${cfg.allow.groups[0]}`;
     const ownerId = String(cfg.ownerQQ || '').trim();
-    if (ownerId && !(cfg.deny?.private || []).includes(ownerId)) return `private:${ownerId}`;
+    const denyPrivate = cfg.deny?.private || [];
+    const denyUsers = cfg.deny?.users || [];
+    if (ownerId && !denyPrivate.includes(ownerId) && !denyUsers.includes(ownerId)) {
+      return `private:${ownerId}`;
+    }
     if (cfg.allow?.private?.[0]) return `private:${cfg.allow.private[0]}`;
     return 'group:123456789';
   }
@@ -111,6 +126,23 @@ export class ControlApiServer {
           sidecar: Boolean(process.env.ANTIGRAVITY_LS_ADDRESS),
           pid: process.pid,
         });
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/shutdown') {
+        if (!this._isLoopbackRequest(req) || !this._isHeaderAuthorized(req)) {
+          return sendJson(res, 401, { ok: false, error: 'Unauthorized: loopback POST with x-qq-control-token header required' });
+        }
+        sendJson(res, 200, { ok: true, shuttingDown: true, pid: process.pid });
+        setTimeout(() => {
+          if (typeof this.onShutdown === 'function') {
+            Promise.resolve(this.onShutdown()).catch(() => process.exit(0));
+          } else {
+            this.gateway.stop()
+              .then(() => process.exit(0))
+              .catch(() => process.exit(0));
+          }
+        }, 80).unref?.();
+        return;
       }
 
       if (!this._isAuthorized(req, url)) {
@@ -324,6 +356,7 @@ export class ControlApiServer {
             ok: true,
             runtime: updated.runtime,
             allow: updated.allow,
+            deny: updated.deny,
           });
         }
 
@@ -349,43 +382,16 @@ export class ControlApiServer {
             limit: Number(this.gateway.config.memory?.workingWindowMessages) || 14,
           });
           if (!body.persist && mockMsg.content) recent.push(mockMsg);
-          const activeSpeakers = [...new Set(recent.filter((m) => !m.isSelf).map((m) => m.userId))];
-          const dmTargetId = chatKey.startsWith('private:') ? chatKey.slice('private:'.length) : '';
-          const sharedGroups = dmTargetId && typeof this.gateway.memory.resolveSharedGroupsForUser === 'function'
-            ? this.gateway.memory.resolveSharedGroupsForUser(dmTargetId, this.gateway.config.allow?.groups || [], { ownerQQ: this.gateway.config.ownerQQ })
-            : [];
-          const sharedGroupCores = chatKey.startsWith('private:')
-            ? sharedGroups.slice(0, 2).map((grpKey) => ({
-                chatKey: grpKey,
-                content: String(this.gateway.memory.getCoreBlock(grpKey, 'group_core').content || '').trim(),
-              })).filter((g) => g.content)
-            : [];
-          const sharedGroupFiles = chatKey.startsWith('private:') && sharedGroups.length > 0 && typeof this.gateway.memory.getRecentMediaIndex === 'function'
-            ? this.gateway.memory.getRecentMediaIndex(sharedGroups, { types: ['file'], limit: 5 })
-            : [];
-          const autoRecalls = this.gateway.memory.autoRecallForWindow(chatKey, recent, { extraScopes: sharedGroups, nowMs });
-          const frame = buildEpisodeFrame({
+          const { memory, config } = this.gateway;
+          const info = resolveChatFrame(memory, config, {
             chatKey,
             botSelfId: this.gateway.selfInfo.userId || 'bot',
-            personaText: loadPersonaText(this.gateway.config._meta.personaPath),
-            groupCore: this.gateway.memory.getCoreBlock(chatKey, 'group_core').content,
-            sharedGroups,
-            sharedGroupCores,
-            sharedGroupFiles,
-            workingNotes: this.gateway.memory.getCoreBlock(chatKey, 'working_notes').content,
-            speakerCards: this.gateway.memory.getActiveSpeakerCards(chatKey, activeSpeakers),
-            affinities: this.gateway.memory.getAffinitiesForUsers([...new Set([...activeSpeakers, ...(dmTargetId ? [dmTargetId] : [])])]),
-            allowedDmUsers: this.gateway.config.allow?.private || [],
-            autoRecalls,
-            slangMatches: this.gateway.memory.matchSlangInText(
-              chatKey.startsWith('private:') && sharedGroups.length > 0 ? [chatKey, ...sharedGroups] : chatKey,
-              recent.map((m) => m.content).join(' '),
-              4
-            ),
-            recentMessages: recent,
-            triggerSummary: 'Dry-Run Simulator Preview',
-            nowMs,
+            personaText: loadPersonaText(config._meta.personaPath),
           });
+          const { text, chars, tokensEst, autoRecalls } = packChatTurn(memory, config, info, {
+            recentMessages: recent, triggerSummary: 'Dry-Run Simulator Preview', nowMs,
+          });
+          const frame = { text, chars, tokensEst };
           return sendJson(res, 200, {
             ok: true,
             frame,
@@ -398,10 +404,7 @@ export class ControlApiServer {
         if (req.method === 'POST' && url.pathname === '/api/memory/recall') {
           const body = JSON.parse((await readBody(req)) || '{}');
           const ck = this._resolveEffectiveChatKey(body.chat_key || body.chatKey);
-          const dmUid = ck.startsWith('private:') ? ck.slice('private:'.length) : '';
-          const extraScopes = dmUid && typeof this.gateway.memory.resolveSharedGroupsForUser === 'function'
-            ? this.gateway.memory.resolveSharedGroupsForUser(dmUid, this.gateway.config.allow?.groups || [], { ownerQQ: this.gateway.config.ownerQQ })
-            : [];
+          const extraScopes = sharedGroupsForChat(this.gateway.memory, this.gateway.config, ck);
           const resData = this.gateway.memory.recall({
             chatKey: ck,
             extraScopes,
@@ -512,16 +515,6 @@ export class ControlApiServer {
             watchUserIds: body.watch_user_ids,
           });
           return sendJson(res, 200, out);
-        }
-
-        if (req.method === 'POST' && url.pathname === '/api/shutdown') {
-          sendJson(res, 200, { ok: true, shuttingDown: true, pid: process.pid });
-          setTimeout(() => {
-            this.gateway.stop()
-              .then(() => process.exit(0))
-              .catch(() => process.exit(0));
-          }, 80).unref?.();
-          return;
         }
 
         return sendJson(res, 404, { ok: false, error: 'Not found' });

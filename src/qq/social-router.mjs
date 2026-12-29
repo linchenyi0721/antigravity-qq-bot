@@ -4,6 +4,7 @@
 // whitelist enforcement, and rate limiting.
 
 import { isChatAllowed, isChatSpeakAllowed, isUserDenied } from './onebot-http.mjs';
+import { rateWindow } from './rate-window.mjs';
 import { looksLikeUnfinished } from './text-utils.mjs';
 
 const DIRECT_QUESTION_RE = /[？?]$|(?:怎么看|觉得呢|知不知道|是不是|对不对|真的假的|怎么回事|为啥|为什么)/;
@@ -237,7 +238,7 @@ export class SocialRouter {
 
     // Check ambient headroom before queuing optional background chatter so ambient chime-ins
     // never flood `onThrottled` logs or eat 100% of the hourly wake budget reserved for @mentions.
-    const maxHrCfg = Number(this.config.social?.rateLimit?.maxWakesPerHour) || 120;
+    const maxHrCfg = Number(this.config.social?.rateLimit?.maxWakesPerHour) || 240;
     if (maxHrCfg >= 8) {
       const recentWakes = this.wakeTimestamps.filter((t) => nowMs - t < 3_600_000).length;
       const ambientCap = Math.max(4, Math.floor(maxHrCfg * 0.75));
@@ -294,6 +295,8 @@ export class SocialRouter {
    * Buffers bursts and debounces unfinished thoughts before waking the agent ONCE.
    */
   handleIncomingMessage(evt) {
+    if (evt.isSelf) return { accepted: false, reason: 'self_message' };
+    if (!isChatAllowed(this.config, evt.chatKey)) return { accepted: false, reason: 'not_whitelisted' };
     if (!evt.isSelf && isUserDenied(this.config, evt.userId)) {
       return { accepted: false, reason: 'blacklisted_user' };
     }
@@ -324,7 +327,7 @@ export class SocialRouter {
     if (st.pendingBuffer.length === 0) {
       st.firstPendingMs = nowMs;
     }
-    st.pendingBuffer.push(evt);
+    st.pendingBuffer.push({ ...evt, wakeReason: decision.shouldWake ? decision.reason : null });
     if (decision.shouldWake) st.pendingReasons.add(decision.reason);
 
     const elapsed = nowMs - st.firstPendingMs;
@@ -332,16 +335,7 @@ export class SocialRouter {
     const baseDelay = this._computeBaseDebounceMs(evt);
     const delay = Math.max(0, Math.min(baseDelay, maxWait - elapsed));
 
-    if (st.debounceTimer) clearTimeout(st.debounceTimer);
-    if (delay === 0) {
-      this._flushWake(evt.chatKey);
-    } else {
-      st.debounceTimer = setTimeout(() => {
-        st.debounceTimer = null;
-        this._flushWake(evt.chatKey);
-      }, delay);
-      st.debounceTimer.unref?.();
-    }
+    this._scheduleWake(evt.chatKey, delay);
 
     return {
       accepted: true,
@@ -360,18 +354,23 @@ export class SocialRouter {
     });
   }
 
+  _wakeLimits() {
+    const normal = Math.max(1, Math.ceil(Number(this.config.social?.rateLimit?.maxWakesPerHour) || 240));
+    return { normal, direct: Math.max(normal + 10, Math.ceil(normal * 1.5)) };
+  }
+
   _canWakeNow(chatKey, nowMs, { isExplicitDirect = false, isOwnerDirect = false } = {}) {
     const rl = this.config.social?.rateLimit ?? {};
-    const maxHr = Number(rl.maxWakesPerHour) || 120;
-    const effectiveMaxHr = isExplicitDirect ? Math.max(maxHr + 20, Math.ceil(maxHr * 1.5)) : maxHr;
+    const { normal, direct } = this._wakeLimits();
+    const effectiveMaxHr = isExplicitDirect ? direct : normal;
     const minInterval = Number(rl.minWakeIntervalMs) || 2000;
     const st = this._getState(chatKey);
 
     if (this.inFlightChats.has(chatKey)) {
       return { ok: false, reason: 'already_in_flight' };
     }
-    if (nowMs - st.lastWakeMs < minInterval) {
-      return { ok: false, reason: 'min_interval_cooldown' };
+    if (st.lastWakeMs && nowMs - st.lastWakeMs < minInterval) {
+      return { ok: false, reason: 'min_interval_cooldown', retryMs: minInterval - (nowMs - st.lastWakeMs) };
     }
     this.wakeTimestamps = this.wakeTimestamps.filter((t) => nowMs - t < 3_600_000);
     // Owner DM / Owner explicit @mention is never locked out by background group hourly caps
@@ -381,12 +380,41 @@ export class SocialRouter {
     return { ok: true };
   }
 
+  _scheduleWake(chatKey, delayMs) {
+    const st = this._getState(chatKey);
+    if (st.debounceTimer) clearTimeout(st.debounceTimer);
+    st.debounceTimer = setTimeout(() => {
+      st.debounceTimer = null;
+      this._flushWake(chatKey).catch(() => {
+        this.onThrottled?.(chatKey, { reason: 'wake_error', reasons: [], droppedCount: 0 });
+      });
+    }, delayMs);
+    st.debounceTimer.unref?.();
+  }
+
+  _finishWake(chatKey) {
+    this.inFlightChats.delete(chatKey);
+    const st = this._getState(chatKey);
+    if (st.pendingBuffer.length && !st.debounceTimer) this._scheduleWake(chatKey, 0);
+  }
+
   async _flushWake(chatKey) {
     const st = this._getState(chatKey);
     if (st.pendingBuffer.length === 0) return;
+    // A user can be removed while the model is still handling a prior turn.
+    if (st.pendingBuffer.some((m) => isUserDenied(this.config, m.userId))) {
+      st.pendingBuffer = st.pendingBuffer.filter((m) => !isUserDenied(this.config, m.userId));
+      st.pendingReasons = new Set(st.pendingBuffer.map((m) => m.wakeReason).filter(Boolean));
+      if (!st.pendingReasons.size) {
+        st.pendingBuffer = [];
+        st.firstPendingMs = 0;
+        return;
+      }
+    }
     if (!isChatSpeakAllowed(this.config, chatKey)) {
       st.pendingBuffer = [];
       st.pendingReasons.clear();
+      st.firstPendingMs = 0;
       return;
     }
 
@@ -401,15 +429,15 @@ export class SocialRouter {
       chatKey === `private:${ownerQQ}`
       || (isExplicitDirect && st.pendingBuffer.some((m) => !m.isSelf && String(m.userId) === ownerQQ))
     );
-    const gate = this._canWakeNow(chatKey, nowMs, { isExplicitDirect, isOwnerDirect });
+    const gate = this.globalMuteUntilMs > nowMs || !isChatAllowed(this.config, chatKey)
+      ? { ok: false, reason: this.globalMuteUntilMs > nowMs ? 'global_muted' : 'not_whitelisted' }
+      : this._canWakeNow(chatKey, nowMs, { isExplicitDirect, isOwnerDirect });
     if (!gate.ok) {
-      // If another turn is currently running, retry once after short backoff
-      if (gate.reason === 'already_in_flight') {
-        st.debounceTimer = setTimeout(() => {
-          st.debounceTimer = null;
-          this._flushWake(chatKey);
-        }, 2000);
-        st.debounceTimer.unref?.();
+      // The running turn's finally drains the queue, including proactive
+      // turns. A short cooldown delays the next batch instead of losing it.
+      if (gate.reason === 'already_in_flight') return;
+      if (gate.retryMs) {
+        this._scheduleWake(chatKey, gate.retryMs);
         return;
       }
       if (hasChimeIn) {
@@ -419,6 +447,7 @@ export class SocialRouter {
       const droppedCount = st.pendingBuffer.length;
       st.pendingBuffer = [];
       st.pendingReasons.clear();
+      st.firstPendingMs = 0;
       this.onThrottled?.(chatKey, { reason: gate.reason, limit: gate.limit, reasons, droppedCount });
       return;
     }
@@ -442,15 +471,7 @@ export class SocialRouter {
         wakeMs: nowMs,
       });
     } finally {
-      this.inFlightChats.delete(chatKey);
-      // If more messages accumulated while turn was running, flush them cleanly
-      if (st.pendingBuffer.length > 0 && !st.debounceTimer) {
-        st.debounceTimer = setTimeout(() => {
-          st.debounceTimer = null;
-          this._flushWake(chatKey);
-        }, 1200);
-        st.debounceTimer.unref?.();
-      }
+      this._finishWake(chatKey);
     }
   }
 
@@ -462,6 +483,53 @@ export class SocialRouter {
     const cur = d.getHours() + d.getMinutes() / 60;
     if (startH < endH) return cur >= startH && cur < endH;
     return cur >= startH || cur < endH;
+  }
+
+  _restoreProactive(chatKey, st, nowMs) {
+    const db = this.memory?.db;
+    if (!db || st.proactiveRestored) return;
+    const midnight = new Date(nowMs).setHours(0, 0, 0, 0);
+    const row = db.prepare('SELECT value FROM meta WHERE key = ?').get('proactive:' + chatKey);
+    let saved;
+    try { if (row) saved = JSON.parse(row.value); } catch {}
+    if (Number.isSafeInteger(saved?.at) && saved.at > 0 &&
+        Number.isSafeInteger(saved.count) && saved.count > 0 &&
+        Number.isSafeInteger(saved.seq) && saved.seq >= 0) {
+      st.lastProactiveMs = saved.at;
+      st.proactiveCountToday = saved.at >= midnight ? saved.count : 0;
+      // A group reply cannot satisfy a pending DM, even for the same user.
+      st.awaitingProactiveReply = !db.prepare(
+        'SELECT 1 FROM messages WHERE chat_key = ? AND seq > ? AND is_self = 0 LIMIT 1'
+      ).get(chatKey, saved.seq);
+    } else {
+      // First start after upgrading. Traces record completion, while cooldown
+      // and daily quotas begin at wake time (which can be before midnight).
+      const filter = "FROM turn_traces WHERE chat_key = ? AND kind = 'reply' " +
+        "AND instr(trigger_summary, 'Reasons=[proactive_checkin]') = 1";
+      const last = db.prepare('SELECT ts_ms - latency_ms AS started ' + filter +
+        ' ORDER BY ts_ms DESC LIMIT 1').get(chatKey);
+      if (last) {
+        st.lastProactiveMs = last.started;
+        st.proactiveCountToday = db.prepare('SELECT COUNT(*) AS n ' + filter +
+          ' AND ts_ms >= ? AND ts_ms - latency_ms >= ?').get(chatKey, midnight, midnight).n;
+        st.awaitingProactiveReply = !db.prepare(
+          'SELECT 1 FROM messages WHERE chat_key = ? AND ts_ms > ? AND is_self = 0 LIMIT 1'
+        ).get(chatKey, last.started);
+      }
+    }
+    if (st.lastPeerMsgMs > st.lastProactiveMs) st.awaitingProactiveReply = false;
+    st.proactiveRestored = true;
+  }
+
+  _reserveProactive(chatKey, at, count) {
+    const db = this.memory?.db;
+    if (!db) return;
+    // Reserve before invoking the model. A crash between sending to QQ and
+    // writing the trace must not cause a second check-in after restart.
+    const { seq } = db.prepare('SELECT COALESCE(MAX(seq), 0) AS seq FROM messages WHERE chat_key = ?').get(chatKey);
+    db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run(
+      'proactive:' + chatKey, JSON.stringify({ at, count, seq })
+    );
   }
 
   /**
@@ -497,6 +565,7 @@ export class SocialRouter {
         st.proactiveDayKey = dayKey;
         st.proactiveCountToday = 0;
       }
+      this._restoreProactive(chatKey, st, nowMs);
       if (st.mode === 'quiet' || st.muteUntilMs > nowMs) continue;
       if (st.awaitingProactiveReply) continue;
       if (st.proactiveCountToday >= maxPerDay) continue;
@@ -534,6 +603,7 @@ export class SocialRouter {
       const gate = this._canWakeNow(chatKey, nowMs, { isExplicitDirect: false });
       if (!gate.ok) continue;
 
+      this._reserveProactive(chatKey, nowMs, st.proactiveCountToday + 1);
       st.lastProactiveMs = nowMs;
       st.proactiveCountToday += 1;
       st.awaitingProactiveReply = true;
@@ -550,7 +620,7 @@ export class SocialRouter {
           wakeMs: nowMs,
         });
       } finally {
-        this.inFlightChats.delete(chatKey);
+        this._finishWake(chatKey);
       }
     }
     return triggered;
@@ -558,6 +628,9 @@ export class SocialRouter {
 
   stopAll() {
     for (const st of this.chatStates.values()) {
+      st.pendingBuffer = [];
+      st.pendingReasons.clear();
+      st.firstPendingMs = 0;
       if (st.debounceTimer) {
         clearTimeout(st.debounceTimer);
         st.debounceTimer = null;
@@ -575,12 +648,18 @@ export class SocialRouter {
         lastBotReplyMs: st.lastBotReplyMs,
         lastWakeMs: st.lastWakeMs,
         bufferedCount: st.pendingBuffer.length,
+        queuedMs: st.pendingBuffer.length ? Math.max(0, this.now() - st.firstPendingMs) : 0,
+        inFlightMs: this.inFlightChats.has(k) ? Math.max(0, this.now() - st.lastWakeMs) : 0,
         inFlight: this.inFlightChats.has(k),
       };
     }
     const snapNow = this.now();
+    const limits = this._wakeLimits();
+    const normal = rateWindow(this.wakeTimestamps, snapNow, 3_600_000, limits.normal);
+    const direct = rateWindow(this.wakeTimestamps, snapNow, 3_600_000, limits.direct);
     return {
-      wakesLastHour: this.wakeTimestamps.filter((t) => snapNow - t < 3_600_000).length,
+      wakesLastHour: normal.used,
+      wakeBudget: { normal, direct },
       globalMuted: this.globalMuteUntilMs > snapNow,
       globalMuteUntilMs: this.globalMuteUntilMs,
       personaProfile: this.personaProfile,

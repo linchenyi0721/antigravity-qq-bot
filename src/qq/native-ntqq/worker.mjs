@@ -57,7 +57,7 @@ function pin(obj) {
 
 function ipcSend(msg) {
   if (typeof process.send === 'function' && process.connected) {
-    try { process.send(msg); } catch {}
+    try { process.send(msg, () => {}); } catch {}
   }
 }
 
@@ -1870,7 +1870,7 @@ async function handleOneBotAction(packet) {
   }
 }
 
-async function runActiveSessionSelfCheck() {
+async function runActiveSessionSelfCheck({ autoHeal = true } = {}) {
   lastSelfCheckAtMs = Date.now();
   if (shuttingDown || !sessionActivated || kickedOffline) {
     lastSelfCheckOk = Boolean(sessionActivated && msfOnline && !kickedOffline);
@@ -1885,22 +1885,29 @@ async function runActiveSessionSelfCheck() {
   }
 
   try {
-    if (msgSvc && typeof msgSvc.startMsgSync === 'function') {
+    if (autoHeal && msgSvc && typeof msgSvc.startMsgSync === 'function') {
       try { msgSvc.startMsgSync(); } catch {}
     }
-    if (profileSvc && typeof profileSvc.getUserSimpleInfo === 'function' && selfUid) {
+    if (autoHeal && profileSvc && typeof profileSvc.getUserSimpleInfo === 'function' && selfUid) {
       try { profileSvc.getUserSimpleInfo(true, [selfUid]); } catch {}
     }
     if (loginSvc && typeof loginSvc.getLoginList === 'function') {
-      await Promise.race([
-        loginSvc.getLoginList().catch(() => null),
-        new Promise((r) => setTimeout(r, 3000)),
-      ]);
+      let timeout;
+      try {
+        await Promise.race([
+          loginSvc.getLoginList(),
+          new Promise((_, reject) => {
+            timeout = setTimeout(() => reject(new Error('Login service probe timed out')), 3000);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timeout);
+      }
     }
-    if (!wsConnected) {
+    if (autoHeal && !wsConnected) {
       connectReverseWs();
     }
-    if (!msfOnline && !msfRecoveryTimer) {
+    if (autoHeal && !msfOnline && !msfRecoveryTimer) {
       msfRecoveryTimer = setTimeout(() => {
         msfRecoveryTimer = null;
         if (!msfOnline && sessionActivated && !kickedOffline && !shuttingDown) {
@@ -1927,14 +1934,7 @@ async function runActiveSessionSelfCheck() {
 
 function connectReverseWs() {
   if (shuttingDown || !sessionActivated || kickedOffline) return;
-  if (wsReconnectTimer) {
-    clearTimeout(wsReconnectTimer);
-    wsReconnectTimer = null;
-  }
-  if (ws) {
-    try { ws.close(); } catch {}
-    ws = null;
-  }
+  disconnectReverseWs();
 
   const u = new URL(reverseWsUrl);
   if (reverseWsToken) {
@@ -1957,8 +1957,16 @@ function connectReverseWs() {
     sock = new WebSocket(targetUrl);
   }
   ws = sock;
+  const connectTimeout = setTimeout(() => {
+    if (ws === sock && !wsConnected) {
+      emitLog('warn', 'Reverse WS handshake timed out, retrying.');
+      connectReverseWs();
+    }
+  }, 10_000);
+  connectTimeout.unref?.();
 
   sock.addEventListener('open', () => {
+    clearTimeout(connectTimeout);
     if (ws !== sock) return;
     wsConnected = true;
     emitLog('info', `OneBot Reverse WS connected as QQ ${selfUin}`);
@@ -1986,6 +1994,7 @@ function connectReverseWs() {
   });
 
   sock.addEventListener('message', (evt) => {
+    if (ws !== sock) return;
     try {
       const packet = JSON.parse(String(evt.data));
       if (packet && typeof packet.action === 'string') {
@@ -1995,7 +2004,9 @@ function connectReverseWs() {
   });
 
   const onClose = () => {
+    clearTimeout(connectTimeout);
     if (ws !== sock) return;
+    ws = null;
     wsConnected = false;
     if (wsHeartbeatTimer) {
       clearInterval(wsHeartbeatTimer);
@@ -2576,7 +2587,7 @@ process.on('message', (msg) => {
     }
   } else if (msg.cmd === 'probe_session') {
     const reqId = safeStr(msg.reqId);
-    void runActiveSessionSelfCheck().then((res) => {
+    void runActiveSessionSelfCheck({ autoHeal: msg.autoHeal !== false }).then((res) => {
       ipcSend({ type: 'probe_result', reqId, ...res });
     });
   }
@@ -2643,6 +2654,7 @@ async function bootstrap() {
           }
         } else if (prop === 'onLoginConnected') {
           loginConnected = true;
+          ipcSend({ type: 'login_progress' });
           emitLog('info', 'MSF login server connected.');
           void (async () => {
             await refreshLoginList();
@@ -2664,7 +2676,8 @@ async function bootstrap() {
           })();
         } else if (prop === 'onLoginDisConnected') {
           loginConnected = false;
-          emitLog('warn', `MSF login server disconnected: ${JSON.stringify(args)}`);
+          ipcSend({ type: 'login_progress' });
+          emitLog('warn', 'MSF login server disconnected.');
         } else if (prop === 'onQRCodeGetPicture') {
           const data = args[0] || {};
           const rawB64 = safeStr(data.pngBase64QrcodeData);

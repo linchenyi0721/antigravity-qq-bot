@@ -883,8 +883,8 @@ function clientMain() {
     $('cfgDenyUsers').value = ((c.deny && c.deny.users) || []).join(', ');
     $('cfgOwnerQQ').value = c.ownerQQ || '';
     $('cfgBotNames').value = (c.botNames || []).join(', ');
-    $('cfgMaxWakesHr').value = rl.maxWakesPerHour ?? 120;
-    $('cfgMaxSendsMin').value = rl.maxSendsPerMinute ?? 12;
+    $('cfgMaxWakesHr').value = rl.maxWakesPerHour ?? 240;
+    $('cfgMaxSendsMin').value = rl.maxSendsPerMinute ?? 32;
     $('cfgActiveProb').value = so.activeReplyProbability ?? 0.85;
     $('cfgAmbientProb').value = so.ambientReplyProbability ?? 0.38;
     syncRange('cfgActiveProb');
@@ -991,8 +991,8 @@ function clientMain() {
         activeReplyProbability: Number($('cfgActiveProb').value),
         ambientReplyProbability: Number($('cfgAmbientProb').value),
         rateLimit: {
-          maxWakesPerHour: Number($('cfgMaxWakesHr').value) || 120,
-          maxSendsPerMinute: Number($('cfgMaxSendsMin').value) || 12,
+          maxWakesPerHour: Number($('cfgMaxWakesHr').value) || 240,
+          maxSendsPerMinute: Number($('cfgMaxSendsMin').value) || 32,
         },
       },
       tts: collectTtsPatch(),

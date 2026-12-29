@@ -14,6 +14,7 @@
     "setup:win": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup-windows.ps1",
     "mcp": "node src/mcp/server.mjs",
     "test": "node scripts/run-tests.mjs",
+    "diagnose": "node scripts/diagnose.mjs",
     "benchmark": "node scripts/benchmark-tokens.mjs",
     "install-plugin": "node scripts/install-plugin.mjs",
     "init-lagrange": "node scripts/init-lagrange.mjs",

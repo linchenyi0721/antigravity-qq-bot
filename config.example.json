@@ -45,6 +45,7 @@
     "episodeIdleMs": 720000,
     "turnTimeoutMs": 120000,
     "archiveRetiredEpisodes": true,
+    "ownerReadOtherDms": true,
     "directLlm": {
       "provider": "openai-compatible",
       "baseUrl": "",
@@ -71,9 +72,9 @@
       "keywords": []
     },
     "rateLimit": {
-      "maxWakesPerHour": 120,
-      "maxSendsPerMinute": 12,
-      "maxSendsPerHour": 240,
+      "maxWakesPerHour": 240,
+      "maxSendsPerMinute": 32,
+      "maxSendsPerHour": 480,
       "minWakeIntervalMs": 2000
     }
   },
@@ -93,6 +94,8 @@
       "enabled": true,
       "useLlm": true,
       "minNewMessages": 16,
+      "activeQuietMs": 90000,
+      "forceMaxPending": 80,
       "idleTriggerMs": 480000,
       "maxBatchMessages": 40,
       "checkIntervalMs": 60000

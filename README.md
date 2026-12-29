@@ -27,6 +27,8 @@ bash scripts/setup-macos.sh
 
 ## 常用命令
 - 运行全部自动化测试（跨平台）：`npm test`
+- 一键本地 5 层健康度与配额快照（不锁库、零隐私输出）：`npm run diagnose`（实时主动探活：`npm run diagnose -- --probe`）
+- 核验/修复旧版个人事实归属（默认只读预检，加 `--apply` 自动在线备份后事务修复）：`node scripts/repair-memory.mjs`
 - 编译 Windows 原生桌面控台 (`dist\AntigravityQQAgent.exe`)：`npm run build:app:win`
 - 初始化/同步 Lagrange 反向 WS 令牌：`npm run init-lagrange`
 - 安装/同步 Antigravity 全局插件：`npm run install-plugin`
