@@ -178,6 +178,67 @@ export function buildNtPicElementFromPath(
   };
 }
 
+export function buildNtPttElementFromPath(
+  rawPath,
+  {
+    targetPath = null,
+    md5Override = '',
+    duration = 0,
+    formatType = null,
+    waveAmplitudes = null,
+  } = {}
+) {
+  const cleanPath = resolveLocalFileUri(rawPath);
+  if (!cleanPath || !fs.existsSync(cleanPath)) return null;
+  const stat = fs.statSync(cleanPath);
+  if (!stat.isFile() || stat.size <= 0 || stat.size > 15 * 1024 * 1024) return null;
+  const buf = fs.readFileSync(cleanPath);
+  const md5HexStr = String(
+    md5Override || crypto.createHash('md5').update(buf).digest('hex')
+  ).trim().toLowerCase();
+  const resolvedSource = targetPath ? path.resolve(targetPath) : path.resolve(cleanPath);
+
+  const isSilk = (buf.length >= 10 && buf[0] === 0x02 && buf.subarray(1, 10).toString('ascii') === '#!SILK_V3')
+    || (buf.length >= 9 && buf.subarray(0, 9).toString('ascii') === '#!SILK_V3');
+  const resolvedFormatType = formatType != null ? Number(formatType) : (isSilk ? 1 : 0);
+  const estDuration = Math.max(1, Math.min(60, Math.round(Number(duration) || Math.max(1, Math.round(buf.length / 3000)))));
+  const waves = Array.isArray(waveAmplitudes) && waveAmplitudes.length >= 4
+    ? waveAmplitudes.map((v) => Math.max(4, Math.min(99, Math.round(Number(v) || 24))))
+    : Array.from({ length: 24 }, (_, i) => 20 + ((i * 23) % 58));
+
+  // Complete 23-field NodePttElement compatible with Windows QQNT 9.9.37 & macOS QQNT 6.9.71
+  // (includes otherBusinessInfo.aiVoiceType and storeID required by NTQQ >= 9.9.36).
+  return {
+    elementType: 4,
+    elementId: '',
+    pttElement: {
+      fileName: `${md5HexStr}.amr`,
+      filePath: resolvedSource,
+      md5HexStr,
+      fileSize: String(buf.length),
+      duration: estDuration,
+      formatType: resolvedFormatType,
+      voiceType: 1,
+      autoConvertText: 0,
+      voiceChangeType: 0,
+      canConvert2Text: true,
+      fileId: 0,
+      fileUuid: '',
+      text: '',
+      translateStatus: 0,
+      transferStatus: 0,
+      progress: 0,
+      playState: 0,
+      waveAmplitudes: waves,
+      invalidState: 0,
+      fileSubId: '',
+      fileBizId: null,
+      otherBusinessInfo: { aiVoiceType: 0 },
+      storeID: 0,
+    },
+  };
+}
+
 export class UinUidMap {
   constructor() {
     this.uinToUid = new Map();
@@ -512,6 +573,7 @@ export function ntRecordToOneBotEvent(record, { selfUin = '', uinUidMap = new Ui
     if (s.type === 'at') return `[CQ:at,qq=${s.data.qq}]`;
     if (s.type === 'reply') return `[CQ:reply,id=${s.data.id}]`;
     if (s.type === 'image') return `[CQ:image,file=${s.data.file}]`;
+    if (s.type === 'record') return `[CQ:record,file=${s.data.file}]`;
     if (s.type === 'file') return `[CQ:file,name=${s.data.name || s.data.file}]`;
     if (s.type === 'face') return `[CQ:face,id=${s.data.id}]`;
     if (s.type === 'forward') return `[CQ:forward,id=${s.data.id}]`;
@@ -660,7 +722,21 @@ export function oneBotSegmentsToNtElements(message, {
         summary: data.summary || '',
       });
       if (picEl) elements.push(picEl);
+    } else if (type === 'record') {
+      const pttEl = buildNtPttElementFromPath(data.path || data.file || '', {
+        targetPath: data.resolvedPath || null,
+        md5Override: data.md5HexStr || '',
+        duration: data.duration || 0,
+        formatType: data.formatType ?? null,
+        waveAmplitudes: data.waveAmplitudes || null,
+      });
+      if (pttEl) elements.push(pttEl);
     }
+  }
+
+  // QQNT requires pttElement (elementType === 4) to be sent as a standalone element without mixed text/reply
+  if (elements.some((e) => e.elementType === 4) && elements.length > 1) {
+    return [elements.find((e) => e.elementType === 4)];
   }
 
   return elements;

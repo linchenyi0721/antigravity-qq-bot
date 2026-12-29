@@ -456,10 +456,18 @@ export class AntigravityRuntimeAdapter {
     if (reuseEpisode) {
       const prevSeq = this.episodeLastSeq.get(reuseEpisode.id) || 0;
       const deltaMessages = recentMessages.filter((m) => m.seq > prevSeq);
+      const effectiveDelta = deltaMessages.length > 0 ? deltaMessages : recentMessages.slice(-2);
+      const deltaTextJoined = effectiveDelta.map((m) => m.content).join('\n');
+      const deltaSlang = this.memory.matchSlangInText(
+        sharedGroups.length > 0 ? [chatKey, ...sharedGroups] : chatKey,
+        deltaTextJoined,
+        4
+      );
       const delta = buildDeltaPrompt({
         chatKey,
-        deltaMessages: deltaMessages.length > 0 ? deltaMessages : recentMessages.slice(-2),
+        deltaMessages: effectiveDelta,
         autoRecalls,
+        slangMatches: deltaSlang,
         triggerSummary,
         nowMs,
       });

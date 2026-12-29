@@ -436,7 +436,15 @@ export class ControlApiServer {
 
         if (req.method === 'POST' && url.pathname === '/api/mcp/send') {
           const body = JSON.parse((await readBody(req)) || '{}');
+          // Strip internal _forceVoice flag on external HTTP requests so only internal testTtsVoice can force it
+          delete body._forceVoice;
           const out = await this.gateway.handleMcpSend(body);
+          return sendJson(res, out.ok ? 200 : 400, out);
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/tts/test') {
+          const body = JSON.parse((await readBody(req)) || '{}');
+          const out = await this.gateway.testTtsVoice(body);
           return sendJson(res, out.ok ? 200 : 400, out);
         }
 

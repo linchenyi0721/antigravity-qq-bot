@@ -142,5 +142,18 @@ test('Zero-token heuristic sleep-time consolidation extracts facts and advances 
 
   const recall = mem.recall({ chatKey: chat, query: '香菜', userId: '102' });
   assert.match(recall.facts[0].content, /香菜/);
+
+  // Compound slang alias matching (e.g. "67/666接777" matches "@ME 6666") + delta prompt injection
+  mem.upsertSlang(chat, '67/666接777', '群内接龙暗号：有人刷666时顺手接777或反串回怼', { usageHint: '直接回7777或顺杆反串' });
+  const slangHits = mem.matchSlangInText(chat, '@ME 666666');
+  assert.equal(slangHits.length, 1);
+  const deltaWithSlang = buildDeltaPrompt({
+    chatKey: chat,
+    deltaMessages: [{ seq: 9, msgId: '99', userId: '101', senderName: '小明', isSelf: false, content: '@ME 6666', tsMs: Date.now() }],
+    slangMatches: slangHits,
+    triggerSummary: 'at_mention',
+  });
+  assert.match(deltaWithSlang.text, /Slang:\n- 67\/666接777:/);
+  assert.match(deltaWithSlang.text, /接法: 直接回7777或顺杆反串/);
   mem.close();
 });

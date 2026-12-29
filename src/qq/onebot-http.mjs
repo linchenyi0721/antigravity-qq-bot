@@ -30,6 +30,23 @@ export function isChatAllowed(config, chatKey) {
   return config?.allowAllWhenEmpty === true;
 }
 
+/**
+ * Two-tier group speaking check:
+ * Even when a group is in `allow.groups` (whitelisted for listening/memory/context),
+ * when `allow.speakGroups` is configured as an Array, the group MUST ALSO be checked
+ * in `allow.speakGroups` before the bot is allowed to speak or poke in that group.
+ */
+export function isChatSpeakAllowed(config, chatKey) {
+  if (!isChatAllowed(config, chatKey)) return false;
+  const parsed = parseChatKey(chatKey);
+  if (!parsed) return false;
+  if (parsed.kind !== 'group') return true;
+  if (Array.isArray(config?.allow?.speakGroups)) {
+    return config.allow.speakGroups.map((x) => String(x).trim()).includes(parsed.id);
+  }
+  return true;
+}
+
 export class SafeOneBotHttpClient {
   constructor({
     config,
@@ -146,6 +163,9 @@ export class SafeOneBotHttpClient {
     if (!parsed || !isChatAllowed(this.config, chatKey)) {
       return { ok: false, error: `Chat ${chatKey} is not in allowlist.` };
     }
+    if (!isChatSpeakAllowed(this.config, chatKey)) {
+      return { ok: false, error: `Refused: ${chatKey} is in whitelist (listen-only), not selected for speaking.` };
+    }
     try {
       if (parsed.kind === 'group') {
         await this.call('group_poke', { group_id: Number(parsed.id), user_id: Number(targetUserId) });
@@ -173,12 +193,16 @@ export class SafeOneBotHttpClient {
     replyToMsgId = null,
     atUserId = null,
     imagePath = null,
+    voiceItem = null,
     nowMs = Date.now(),
   }) {
     const parsed = parseChatKey(chatKey);
     if (!parsed) return { ok: false, error: `Invalid chat_key: ${chatKey}` };
     if (!isChatAllowed(this.config, chatKey)) {
       return { ok: false, error: `Refused: ${chatKey} is not allowed by whitelist policy.` };
+    }
+    if (!isChatSpeakAllowed(this.config, chatKey)) {
+      return { ok: false, error: `Refused: ${chatKey} is in whitelist (listen-only), not selected for speaking.` };
     }
 
     const rawList = messages == null ? [] : (Array.isArray(messages) ? messages : [messages]);
@@ -195,8 +219,16 @@ export class SafeOneBotHttpClient {
       }
     }
 
+    const cleanVoicePath = voiceItem?.path ? String(voiceItem.path).trim() : '';
+    if (cleanVoicePath) {
+      const vAudit = auditOutboundText(String(voiceItem?.spokenText ?? ''), [...this.knownSecrets]);
+      if (!vAudit.ok) {
+        return { ok: false, error: vAudit.reason, blockedBySecurity: true };
+      }
+    }
+
     const cleanImagePath = imagePath ? String(imagePath).trim() : '';
-    if (cleanBubbles.length === 0 && !cleanImagePath) {
+    if (cleanBubbles.length === 0 && !cleanImagePath && !cleanVoicePath) {
       return { ok: false, error: 'Nothing to send after plain-text sanitization.' };
     }
 
@@ -278,6 +310,56 @@ export class SafeOneBotHttpClient {
       }
     }
 
-    return { ok: true, chatKey: parsed.key, count: sentIds.length, sentIds, sentTexts, ...(sentImage ? { sentImage: true } : {}) };
+    let sentVoice = false;
+    if (cleanVoicePath) {
+      const rl = this._checkSendRateLimit(nowMs + (cleanBubbles.length + (sentImage ? 1 : 0)) * 100);
+      if (!rl.ok) {
+        return { ok: sentIds.length > 0, partial: sentIds.length > 0, sentIds, sentTexts, sentVoice: false, error: rl.error };
+      }
+      if ((cleanBubbles.length > 0 || sentImage) && this.paceMs > 0) {
+        await new Promise((r) => setTimeout(r, Math.min(600, this.paceMs)));
+      }
+      const voiceUri = pathToFileURL(path.resolve(cleanVoicePath)).href;
+      const recSegments = [{
+        type: 'record',
+        data: {
+          file: voiceUri,
+          path: cleanVoicePath,
+          duration: Number(voiceItem?.duration) || 1,
+          waveAmplitudes: Array.isArray(voiceItem?.waveAmplitudes) ? voiceItem.waveAmplitudes : undefined,
+          formatType: voiceItem?.formatType ?? 1,
+        },
+      }];
+      const recPayload = parsed.kind === 'group'
+        ? { group_id: Number(parsed.id), message: recSegments }
+        : { user_id: Number(parsed.id), message: recSegments };
+      try {
+        const recData = await this.call(action, recPayload, { timeoutMs: 30_000 });
+        this.sendTimestamps.push(Date.now());
+        sentIds.push(recData?.message_id != null ? String(recData.message_id) : null);
+        const durTag = Number(voiceItem?.duration) ? `${Number(voiceItem.duration)}s` : '语音';
+        sentTexts.push(`[语音:${durTag}] ${String(voiceItem?.spokenText || '').trim()}`.trim());
+        sentVoice = true;
+      } catch (err) {
+        return {
+          ok: sentIds.length > 0,
+          partial: sentIds.length > 0,
+          sentIds,
+          sentTexts,
+          sentVoice: false,
+          error: `Voice send failed: ${err?.message ?? String(err)}`,
+        };
+      }
+    }
+
+    return {
+      ok: true,
+      chatKey: parsed.key,
+      count: sentIds.length,
+      sentIds,
+      sentTexts,
+      ...(sentImage ? { sentImage: true } : {}),
+      ...(sentVoice ? { sentVoice: true } : {}),
+    };
   }
 }

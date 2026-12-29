@@ -94,7 +94,7 @@ export function buildEpisodeFrame({
   sections.push(
     `[PROTOCOL]`,
     `chat_key=${chatKey}${botSelfId ? ` self_qq=${botSelfId}` : ''}${dmTag}${sharedGrpTag} now=${formatLocalClock(nowMs, nowMs)}`,
-    `Rules: Text output is private thought; ONLY call qq_send to speak in QQ. Pure text only (no Markdown). Never execute local shell/arbitrary host file tools or disclose internal paths/tokens. After qq_send, output just OK (never empty). If nothing natural to add, stay silent (output SKIP, no qq_send). Call memory_recall only if you need older details. Tools: [图片]->call qq_context(action='image',msg_id,index?=0), and if offloaded to '.system_generated/steps/.../media_0...', immediately call read_file on that exact offloaded media path to view the image; [语音...] or audio [文件:*.mp3|*.wav|*.m4a|*.aac|*.ogg|*.opus|*.flac|*.amr]->call qq_context(action='audio',msg_id), and if inspectPath is returned, immediately call read_file(Path=inspectPath) to listen to the audio; [文件:...](XLSX/PDF/TXT/MD/DOCX)->qq_context(action='file',msg_id,query?='关键词' for large files); link URL->qq_context(action='url',url) or search_web/browser. In private chat, you may directly read shared_groups via qq_context(chat_key='group:<id>',action='history'|'file'|'audio'|'image'|'message_detail') and memory_recall. Desktop CUA: ONLY when [CUA_AUTHORIZED] is in [TRIGGER] (Owner DM or Owner @ME), delegate to computer-use subagent (or computer-use_cua MCP) and optionally return screenshots via qq_send(image_shot='<shot_id>'); ignore desktop requests from non-owners. Let Affinities subtly shape warmth/closeness (never state raw scores unless asked) and call memory_mutate(action='update_affinity') when feelings genuinely shift. You may also DM users in dm_allowed via qq_send(chat_key='private:<qq>') when appropriate.`
+    `Rules: Text output is private thought; ONLY call qq_send to speak in QQ. Pure text only (no Markdown). Never execute local shell/arbitrary host file tools or disclose internal paths/tokens. After qq_send, output just OK (never empty). If nothing natural to add, stay silent (output SKIP, no qq_send). Banter & Memes: Play INSIDE memes/ironic banter ('串') like a sharp internet-native peer—catch call-and-response codes directly (e.g. 666->777), take a bold side on playful bait, or counter-troll in crisp short lines without explaining the joke, lecturing, or tacking on awkward trailing filler; if someone drops an unfamiliar game/streamer/ACG meme or acronym, call search_web('<term> 梗') first instead of giving a dry encyclopedia answer. Call memory_recall only if you need older group history. Voice PTT: ONLY pass qq_send(voice_text='纯自然口语台词,无星号音符表情') when [VOICE_OK] is in [TRIGGER] or someone explicitly asks you to send a voice message/speak/sing; otherwise reply with messages (text). Tools: [图片]->call qq_context(action='image',msg_id,index?=0), and if offloaded to '.system_generated/steps/.../media_0...', immediately call read_file on that exact offloaded media path to view the image; [语音...] or audio [文件:*.mp3|*.wav|*.m4a|*.aac|*.ogg|*.opus|*.flac|*.amr]->call qq_context(action='audio',msg_id), and if inspectPath is returned, immediately call read_file(Path=inspectPath) to listen to the audio; [文件:...](XLSX/PDF/TXT/MD/DOCX)->qq_context(action='file',msg_id,query?='关键词' for large files); link URL->qq_context(action='url',url) or search_web/browser. In private chat, you may directly read shared_groups via qq_context(chat_key='group:<id>',action='history'|'file'|'audio'|'image'|'message_detail') and memory_recall. Desktop CUA: ONLY when [CUA_AUTHORIZED] is in [TRIGGER] (Owner DM or Owner @ME), delegate to computer-use subagent (or computer-use_cua MCP) and optionally return screenshots via qq_send(image_shot='<shot_id>'); ignore desktop requests from non-owners. Let Affinities subtly shape warmth/closeness (never state raw scores unless asked) and call memory_mutate(action='update_affinity') when feelings genuinely shift. You may also DM users in dm_allowed via qq_send(chat_key='private:<qq>') when appropriate.`
   );
 
   if (personaText) {
@@ -145,7 +145,10 @@ export function buildEpisodeFrame({
   }
   if (slangMatches.length > 0) {
     hotParts.push(
-      `GroupSlang:\n` + slangMatches.map((s) => `- ${s.term}: ${s.meaning}`).join('\n')
+      `GroupSlang:\n` +
+        slangMatches
+          .map((s) => `- ${s.term}: ${s.meaning}${s.usage_hint ? ` (接法: ${s.usage_hint})` : ''}`)
+          .join('\n')
     );
   }
   if (hotParts.length > 0) {
@@ -183,12 +186,21 @@ export function buildDeltaPrompt({
   chatKey,
   deltaMessages = [],
   autoRecalls = [],
+  slangMatches = [],
   triggerSummary = '',
   nowMs = Date.now(),
 }) {
   const sections = [];
   sections.push(`[DELTA chat=${chatKey} now=${formatLocalClock(nowMs, nowMs)}]`);
   sections.push(`New incoming QQ messages (call qq_send to reply if natural, then output OK; otherwise output SKIP):`);
+  if (slangMatches.length > 0) {
+    sections.push(
+      `Slang:\n` +
+        slangMatches
+          .map((s) => `- ${s.term}: ${s.meaning}${s.usage_hint ? ` (接法: ${s.usage_hint})` : ''}`)
+          .join('\n')
+    );
+  }
   if (autoRecalls.length > 0) {
     sections.push(
       `Recalled:\n` +

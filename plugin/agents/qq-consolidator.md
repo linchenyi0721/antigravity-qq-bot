@@ -16,7 +16,7 @@ You MUST NEVER call `qq_send`. Use ONLY `memory_mutate` (and optionally `memory_
 
 Strict Grounding & Anti-Hallucination Rules:
 1. Extract ONLY facts, preferences, events, relationships, or group slang explicitly supported by the provided `[NEW_MESSAGES_BATCH]`. Never infer, extrapolate, or invent unstated personal traits.
-2. Ignore disposable small talk and jokes that should not become permanent facts.
+2. Ignore disposable small talk, EXCEPT recurring group memes/slang/call-and-response codes — capture those via `memory_mutate(action='upsert_slang', term='<简短触发词>', meaning='<梗含义与标准接梗方式>')`. NEVER record a past stiff bot refusal (e.g. "ME婉拒玩某梗") as a permanent rule or preference.
 3. Enforce bi-temporal accuracy: if a new statement directly contradicts an existing fact ID in `[EXISTING_RELEVANT_FACTS]`, pass `supersede_id` so history is preserved without polluting active recall.
 4. Respect hard character caps on `group_core` and speaker cards—condense/prune stale details instead of overflowing.
 5. Add at most one compact `episode` digest (<=120 chars) grounded strictly in the batch.

@@ -5,6 +5,7 @@ import { CognitiveMemoryEngine } from '../src/memory/engine.mjs';
 import { QqBotGateway } from '../src/gateway/index.mjs';
 import { ntRecordToOneBotEvent } from '../src/qq/native-ntqq/onebot-converter.mjs';
 import { derivePersonaSocialProfile } from '../src/qq/persona-profile.mjs';
+import { isChatAllowed, isChatSpeakAllowed, SafeOneBotHttpClient } from '../src/qq/onebot-http.mjs';
 import { SocialRouter } from '../src/qq/social-router.mjs';
 
 test('SocialRouter enforces fail-closed whitelist and bundles burst messages into one wake', async () => {
@@ -417,4 +418,153 @@ test('Gateway _handleWake uses distinct proactive_checkin prompts for private DM
     gw.router.stopAll();
     mem.close();
   }
+});
+
+test('SocialRouter honors explicit 0 ambient slider, enforces chime-in cooldown, reserves @mention headroom, and never throttles Owner', async () => {
+  const profile = derivePersonaSocialProfile('姓名：爱音\n性格：元气、话很多、喜欢凑热闹聊天');
+  const mem = new CognitiveMemoryEngine(':memory:');
+  let fakeNow = 1_800_000_000_000;
+
+  // 1) Explicit ambientReplyProbability === 0 MUST disable peer_chatter_chimein even when personaDrivenEngagement is true
+  const quietCfg = deepMerge(DEFAULT_CONFIG, {
+    ownerQQ: '1000010000',
+    allow: { groups: ['900001'], private: [] },
+    social: {
+      personaDrivenEngagement: true,
+      ambientReplyProbability: 0,
+      debounceNormalMs: 5,
+    },
+  });
+  const quietRouter = new SocialRouter({
+    config: quietCfg,
+    memoryEngine: mem,
+    personaProfile: profile,
+    rng: () => 0.01,
+    now: () => fakeNow,
+    onWake: async () => {},
+  });
+  for (let i = 0; i < 6; i += 1) {
+    const res = quietRouter.handleIncomingMessage({
+      chatKey: 'group:900001',
+      userId: String(100 + i),
+      content: '大家随便聊聊晚饭',
+      atSelf: false,
+      isSelf: false,
+    });
+    assert.equal(res.accepted, false);
+  }
+  quietRouter.stopAll();
+
+  // 2) Ambient chatter reserves 25% headroom so @mentions & Owner DM are NEVER starved by peer_chatter_chimein
+  const activeCfg = deepMerge(DEFAULT_CONFIG, {
+    ownerQQ: '1000010000',
+    allow: { groups: ['900001'], private: [] },
+    social: {
+      personaDrivenEngagement: true,
+      ambientReplyProbability: 0.4,
+      debounceNormalMs: 5,
+      rateLimit: { maxWakesPerHour: 12, minWakeIntervalMs: 1 },
+    },
+  });
+  const wakes = [];
+  const activeRouter = new SocialRouter({
+    config: activeCfg,
+    memoryEngine: mem,
+    personaProfile: profile,
+    rng: () => 0.1,
+    now: () => fakeNow,
+    onWake: async (ck, ctx) => { wakes.push({ ck, reasons: ctx.reasons }); },
+  });
+  // Pre-fill 9 wakes (75% of 12) -> ambient/chime-in silently yields ('ambient_budget_reserved'), zero throttle spam!
+  activeRouter.wakeTimestamps = Array.from({ length: 9 }, (_, i) => fakeNow - (i + 1) * 1000);
+  const ambientDec = activeRouter.evaluateTrigger({
+    chatKey: 'group:900001',
+    userId: '202',
+    content: '群友闲聊',
+    atSelf: false,
+    isSelf: false,
+  });
+  assert.equal(ambientDec.shouldWake, false);
+  assert.equal(ambientDec.reason, 'ambient_budget_reserved');
+
+  // Yet explicit @mention STILL wakes cleanly!
+  const atDec = activeRouter.evaluateTrigger({
+    chatKey: 'group:900001',
+    userId: '202',
+    content: '@ME 爱音在吗',
+    atSelf: true,
+    isSelf: false,
+  });
+  assert.equal(atDec.shouldWake, true);
+
+  // Even if wakeTimestamps exceeds 100 wakes/hr, Owner DM / Owner @mention NEVER hits hourly_wake_limit!
+  activeRouter.wakeTimestamps = Array.from({ length: 50 }, (_, i) => fakeNow - (i + 1) * 500);
+  const ownerGate = activeRouter._canWakeNow('private:1000010000', fakeNow, { isExplicitDirect: true, isOwnerDirect: true });
+  assert.equal(ownerGate.ok, true);
+
+  activeRouter.stopAll();
+  mem.close();
+});
+
+test('Two-tier whitelisted group speaking gate: unselected whitelisted group listens silently and refuses outbound speech', async () => {
+  const cfg = deepMerge(DEFAULT_CONFIG, {
+    ownerQQ: '1000010000',
+    allow: {
+      groups: ['10001', '10002'],
+      speakGroups: ['10001'], // 10002 is in whitelist, NOT selected for speaking!
+      private: [],
+    },
+  });
+
+  // Both are whitelisted for passive archive/context reading
+  assert.equal(isChatAllowed(cfg, 'group:10001'), true);
+  assert.equal(isChatAllowed(cfg, 'group:10002'), true);
+
+  // Only selected group 10001 is allowed to speak
+  assert.equal(isChatSpeakAllowed(cfg, 'group:10001'), true);
+  assert.equal(isChatSpeakAllowed(cfg, 'group:10002'), false);
+  assert.equal(isChatSpeakAllowed(cfg, 'private:1000010000'), true);
+
+  const mem = new CognitiveMemoryEngine(':memory:');
+  const router = new SocialRouter({
+    config: cfg,
+    memoryEngine: mem,
+    onWake: async () => {},
+  });
+
+  // @mention in unselected whitelisted group 10002 MUST NOT wake the bot
+  const unselectedDec = router.evaluateTrigger({
+    chatKey: 'group:10002',
+    userId: '202',
+    content: '@ME 出来说话',
+    atSelf: true,
+    isSelf: false,
+  });
+  assert.equal(unselectedDec.shouldWake, false);
+  assert.equal(unselectedDec.reason, 'group_speak_unselected');
+
+  // @mention in selected whitelisted group 10001 wakes normally
+  const selectedDec = router.evaluateTrigger({
+    chatKey: 'group:10001',
+    userId: '202',
+    content: '@ME 出来说话',
+    atSelf: true,
+    isSelf: false,
+  });
+  assert.equal(selectedDec.shouldWake, true);
+
+  // Direct sendMessages / sendPoke to unselected whitelisted group 10002 is hard-refused
+  const client = new SafeOneBotHttpClient({
+    config: cfg,
+    wsActionCaller: async () => ({ handled: true, data: { message_id: 1 } }),
+  });
+  const blockedSend = await client.sendMessages({ chatKey: 'group:10002', messages: '你好' });
+  assert.equal(blockedSend.ok, false);
+  assert.match(blockedSend.error, /listen-only/);
+
+  const allowedSend = await client.sendMessages({ chatKey: 'group:10001', messages: '你好' });
+  assert.equal(allowedSend.ok, true);
+
+  router.stopAll();
+  mem.close();
 });

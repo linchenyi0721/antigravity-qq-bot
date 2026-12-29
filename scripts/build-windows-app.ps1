@@ -66,37 +66,61 @@ if (-not $OutExe) {
 
 Write-Output "=== Building Native Windows App: AntigravityQQAgent.exe ==="
 
-# 1. Generate high-DPI PNG-compressed Aurora AppIcon.ico via System.Drawing
+# 1. Generate high-DPI 16-bit Pixel-Art Starport x BanG Dream AppIcon.ico via System.Drawing
 Add-Type -AssemblyName System.Drawing
 $Bmp = New-Object System.Drawing.Bitmap(256, 256)
 $G = [System.Drawing.Graphics]::FromImage($Bmp)
-$G.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
-$G.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
+$G.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::None
+$G.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::NearestNeighbor
+$G.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::Half
 $G.Clear([System.Drawing.Color]::Transparent)
 
-$Rect = New-Object System.Drawing.Rectangle(12, 12, 232, 232)
-$Grad = New-Object System.Drawing.Drawing2D.LinearGradientBrush(
-    $Rect,
-    [System.Drawing.Color]::FromArgb(255, 14, 165, 233),
-    [System.Drawing.Color]::FromArgb(255, 99, 102, 241),
-    45.0
+$Ink = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 9, 11, 27))
+$Rim = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 144, 165, 255))
+$Gem = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 101, 248, 238))
+$Fill = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 25, 28, 54))
+$Hi = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 58, 62, 104))
+$Gold = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 255, 214, 92))
+$Pink = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 255, 107, 158))
+$White = [System.Drawing.Brushes]::White
+
+# Stepped 16x16 pixel keycap scaled 16x -> 256x256
+$S = 16
+$G.FillRectangle($Ink, 2*$S, 0, 12*$S, 16*$S)
+$G.FillRectangle($Ink, 1*$S, 1*$S, 14*$S, 14*$S)
+$G.FillRectangle($Ink, 0, 2*$S, 16*$S, 12*$S)
+$G.FillRectangle($Rim, 2*$S, 1*$S, 12*$S, 14*$S)
+$G.FillRectangle($Rim, 1*$S, 2*$S, 14*$S, 12*$S)
+$G.FillRectangle($Fill, 2*$S, 2*$S, 12*$S, 12*$S)
+$G.FillRectangle($Hi, 3*$S, 2*$S, 10*$S, 1*$S)
+$G.FillRectangle($Hi, 2*$S, 3*$S, 1*$S, 10*$S)
+$G.FillRectangle($Gem, 2*$S, 2*$S, $S, $S)
+$G.FillRectangle($Gem, 13*$S, 2*$S, $S, $S)
+$G.FillRectangle($Gem, 2*$S, 13*$S, $S, $S)
+$G.FillRectangle($Gem, 13*$S, 13*$S, $S, $S)
+
+# Pixel Star Beat emblem in center
+$StarGrid = @(
+  "......GG......",
+  ".....GWWG.....",
+  "....GGPPGG....",
+  ".GGGGPWWPGGGG.",
+  "GGPPPPWWPPPPGG",
+  ".GGPPWWWWPPGG.",
+  "..GGPPWWPPGG..",
+  "...GGPPPPGG...",
+  "..GGPP..PPGG..",
+  "..GG......GG.."
 )
-
-$Path = New-Object System.Drawing.Drawing2D.GraphicsPath
-$Diam = 96
-$Path.AddArc(12, 12, $Diam, $Diam, 180, 90)
-$Path.AddArc(244 - $Diam, 12, $Diam, $Diam, 270, 90)
-$Path.AddArc(244 - $Diam, 244 - $Diam, $Diam, $Diam, 0, 90)
-$Path.AddArc(12, 244 - $Diam, $Diam, $Diam, 90, 90)
-$Path.CloseFigure()
-$G.FillPath($Grad, $Path)
-
-$Font = New-Object System.Drawing.Font("Segoe UI", 86, [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
-$Sf = New-Object System.Drawing.StringFormat
-$Sf.Alignment = [System.Drawing.StringAlignment]::Center
-$Sf.LineAlignment = [System.Drawing.StringAlignment]::Center
-$TextRect = New-Object System.Drawing.RectangleF(12, 16, 232, 228)
-$G.DrawString("QQ", $Font, [System.Drawing.Brushes]::White, $TextRect, $Sf)
+for ($ry = 0; $ry -lt $StarGrid.Length; $ry++) {
+  $row = $StarGrid[$ry]
+  for ($rx = 0; $rx -lt $row.Length; $rx++) {
+    $ch = $row[$rx]
+    if ($ch -eq 'G') { $G.FillRectangle($Gold, ($rx+1)*$S, ($ry+3)*$S, $S, $S) }
+    elseif ($ch -eq 'P') { $G.FillRectangle($Pink, ($rx+1)*$S, ($ry+3)*$S, $S, $S) }
+    elseif ($ch -eq 'W') { $G.FillRectangle($White, ($rx+1)*$S, ($ry+3)*$S, $S, $S) }
+  }
+}
 
 $PngMs = New-Object System.IO.MemoryStream
 $Bmp.Save($PngMs, [System.Drawing.Imaging.ImageFormat]::Png)

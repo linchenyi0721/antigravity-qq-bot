@@ -8,7 +8,7 @@ export const PROJECT_ROOT = path.resolve(__dirname, '..');
 
 export const DEFAULT_CONFIG = Object.freeze({
   ownerQQ: '',
-  allow: { groups: [], private: [] },
+  allow: { groups: [], speakGroups: null, private: [] },
   deny: { groups: [], private: [], users: [] },
   allowAllWhenEmpty: false,
   botNames: [],
@@ -101,9 +101,9 @@ export const DEFAULT_CONFIG = Object.freeze({
       keywords: [],
     },
     rateLimit: {
-      maxWakesPerHour: 60,
-      maxSendsPerMinute: 8,
-      maxSendsPerHour: 120,
+      maxWakesPerHour: 120,
+      maxSendsPerMinute: 12,
+      maxSendsPerHour: 240,
       minWakeIntervalMs: 2000,
     },
   },
@@ -132,6 +132,31 @@ export const DEFAULT_CONFIG = Object.freeze({
       endpoint: '',
       apiKeyEnv: '',
       model: '',
+    },
+  },
+  tts: {
+    enabled: true,
+    // 'on-demand': only send QQ voice bar when a user explicitly asks for voice/speaking/singing;
+    // 'auto': allow occasional spontaneous short voice replies in addition to explicit requests.
+    triggerMode: 'on-demand',
+    // 'edge-neural' (0-key Microsoft Neural Girl Voice) | 'gpt-sovits' (Chihaya Anon voice cloning) | 'openai-tts' | 'windows-sapi'
+    provider: 'edge-neural',
+    edgeVoice: 'zh-CN-XiaoyiNeural',
+    rate: '+4%',
+    pitch: '+5Hz',
+    fallbackToEdge: true,
+    gptSovits: {
+      endpoint: 'http://127.0.0.1:9880',
+      refAudioPath: '',
+      promptText: '',
+      promptLang: 'zh',
+      textLang: 'zh',
+    },
+    openaiTts: {
+      endpoint: '',
+      apiKeyEnv: 'QQ_BOT_TTS_API_KEY',
+      model: 'gpt-4o-mini-tts',
+      voice: 'alloy',
     },
   },
   personaPath: 'persona.md',
@@ -220,25 +245,27 @@ export function loadConfig(explicitPath = null) {
     merged.onebot.forward.wsUrl = merged.snowluma.wsUrl;
   }
 
-  // Environment overrides (used by Antigravity sidecar arguments)
-  if (process.env.QQ_BOT_OWNER_QQ) merged.ownerQQ = String(process.env.QQ_BOT_OWNER_QQ).trim();
-  if (process.env.QQ_BOT_ALLOW_GROUPS) {
-    merged.allow.groups = process.env.QQ_BOT_ALLOW_GROUPS
-      .split(/[,;\s]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-  }
-  if (process.env.QQ_BOT_ALLOW_PRIVATE) {
-    merged.allow.private = process.env.QQ_BOT_ALLOW_PRIVATE
-      .split(/[,;\s]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-  }
-  if (process.env.QQ_BOT_DENY_USERS) {
-    merged.deny.users = process.env.QQ_BOT_DENY_USERS
-      .split(/[,;\s]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
+  // Environment overrides (used by Antigravity sidecar arguments; skipped once user saves via Studio UI)
+  const cleanEnvIds = (raw) => String(raw || '')
+    .split(/[,;\s]+/)
+    .map((s) => s.trim())
+    .filter((s) => Boolean(s) && s !== '0' && s.toLowerCase() !== 'none');
+
+  if (merged.allowPinned !== true) {
+    const envOwner = String(process.env.QQ_BOT_OWNER_QQ || '').trim();
+    if (envOwner && envOwner !== '0') merged.ownerQQ = envOwner;
+    if (process.env.QQ_BOT_ALLOW_GROUPS) {
+      const envGroups = cleanEnvIds(process.env.QQ_BOT_ALLOW_GROUPS);
+      if (envGroups.length > 0) merged.allow.groups = envGroups;
+    }
+    if (process.env.QQ_BOT_ALLOW_PRIVATE) {
+      const envPriv = cleanEnvIds(process.env.QQ_BOT_ALLOW_PRIVATE);
+      if (envPriv.length > 0) merged.allow.private = envPriv;
+    }
+    if (process.env.QQ_BOT_DENY_USERS) {
+      const envDeny = cleanEnvIds(process.env.QQ_BOT_DENY_USERS);
+      if (envDeny.length > 0) merged.deny.users = envDeny;
+    }
   }
   if (process.env.QQ_BOT_SNOWLUMA_HOME) {
     merged.snowluma.homeDir = process.env.QQ_BOT_SNOWLUMA_HOME;
@@ -257,13 +284,36 @@ export function loadConfig(explicitPath = null) {
   if (process.env.QQ_BOT_CONTROL_PORT) merged.control.port = Number(process.env.QQ_BOT_CONTROL_PORT) || merged.control.port;
   if (process.env.QQ_BOT_RUNTIME_MODE) merged.runtime.mode = process.env.QQ_BOT_RUNTIME_MODE.trim();
 
-  // Normalize string IDs
+  // Auto-upgrade legacy early-alpha rateLimit defaults (12 wakes/hr, 4 sends/min, 30 sends/hr)
+  if (
+    merged.social?.rateLimit
+    && Number(merged.social.rateLimit.maxWakesPerHour) === 12
+    && Number(merged.social.rateLimit.maxSendsPerMinute) === 4
+    && Number(merged.social.rateLimit.maxSendsPerHour) === 30
+  ) {
+    merged.social.rateLimit.maxWakesPerHour = 120;
+    merged.social.rateLimit.maxSendsPerMinute = 12;
+    merged.social.rateLimit.maxSendsPerHour = 240;
+  }
+
+  // Normalize string IDs (strip accidental placeholder "0")
   merged.ownerQQ = String(merged.ownerQQ ?? '').trim();
-  merged.allow.groups = (merged.allow?.groups ?? []).map((x) => String(x).trim()).filter(Boolean);
-  merged.allow.private = (merged.allow?.private ?? []).map((x) => String(x).trim()).filter(Boolean);
-  merged.deny.groups = (merged.deny?.groups ?? []).map((x) => String(x).trim()).filter(Boolean);
-  merged.deny.private = (merged.deny?.private ?? []).map((x) => String(x).trim()).filter(Boolean);
-  merged.deny.users = (merged.deny?.users ?? []).map((x) => String(x).trim()).filter(Boolean);
+  if (merged.ownerQQ === '0') merged.ownerQQ = '';
+  merged.allow.groups = (merged.allow?.groups ?? []).map((x) => String(x).trim()).filter((x) => Boolean(x) && x !== '0');
+  if (Array.isArray(merged.allow?.speakGroups)) {
+    const allowedSet = new Set(merged.allow.groups);
+    merged.allow.speakGroups = [...new Set(
+      merged.allow.speakGroups
+        .map((x) => String(x).trim())
+        .filter((x) => Boolean(x) && x !== '0' && allowedSet.has(x))
+    )];
+  } else {
+    merged.allow.speakGroups = null;
+  }
+  merged.allow.private = (merged.allow?.private ?? []).map((x) => String(x).trim()).filter((x) => Boolean(x) && x !== '0');
+  merged.deny.groups = (merged.deny?.groups ?? []).map((x) => String(x).trim()).filter((x) => Boolean(x) && x !== '0');
+  merged.deny.private = (merged.deny?.private ?? []).map((x) => String(x).trim()).filter((x) => Boolean(x) && x !== '0');
+  merged.deny.users = (merged.deny?.users ?? []).map((x) => String(x).trim()).filter((x) => Boolean(x) && x !== '0');
   merged.botNames = (merged.botNames ?? []).map((x) => String(x).trim()).filter(Boolean);
 
   const baseDir = path.dirname(configPath);
@@ -295,6 +345,12 @@ export function saveUserConfigPatch(config, patch) {
   const cleanPatch = isPlainObject(patch) ? structuredClone(patch) : {};
   if (cleanPatch?.runtime?.model !== undefined && cleanPatch.runtime.modelPinned === undefined) {
     cleanPatch.runtime.modelPinned = true;
+  }
+  if (
+    (cleanPatch.ownerQQ !== undefined || cleanPatch.allow !== undefined || cleanPatch.deny !== undefined)
+    && cleanPatch.allowPinned === undefined
+  ) {
+    cleanPatch.allowPinned = true;
   }
   const nextDisk = deepMerge(isPlainObject(currentDisk) ? currentDisk : {}, cleanPatch);
   delete nextDisk._meta;

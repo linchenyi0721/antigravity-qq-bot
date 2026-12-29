@@ -18,13 +18,21 @@ import { derivePersonaSocialProfile } from '../qq/persona-profile.mjs';
 import { CognitiveMemoryEngine } from '../memory/engine.mjs';
 import { buildConsolidationPrompt, runHeuristicConsolidation } from '../memory/consolidator.mjs';
 import { discoverSnowLumaConnection } from '../qq/snowluma-discovery.mjs';
-import { isChatAllowed, isUserDenied, SafeOneBotHttpClient } from '../qq/onebot-http.mjs';
+import { isChatAllowed, isChatSpeakAllowed, isUserDenied, SafeOneBotHttpClient } from '../qq/onebot-http.mjs';
 import {
   buildCleanSubprocessEnv,
   extractFileContent,
   isAudioFileName,
   stageAudioForInspection,
 } from '../qq/file-parser.mjs';
+import { auditOutboundText, mdToPlain } from '../qq/text-utils.mjs';
+import { synthesizeVoiceForQq } from '../qq/tts-engine.mjs';
+
+export function isExplicitVoiceRequestText(text) {
+  const s = String(text ?? '');
+  if (!s) return false;
+  return /(发个?语音|发条语音|发段语音|回个?语音|回条语音|来条语音|来段语音|用语音|语音回|语音说|说句话|说一句|讲句话|念一下|念一段|读一下|读出来|唱一句|唱一段|唱首|哼一句|哼一段|听听你的?声音|听你声音|开口说|\bvoice\b|\bspeak\b)/i.test(s);
+}
 
 const execFileAsync = promisify(execFile);
 
@@ -173,6 +181,7 @@ export class QqBotGateway {
     this.lastSelfCheck = null;
     this._selfCheckInFlight = null;
     this.consolidatingChats = new Set();
+    this._activeVoiceWakes = new Set();
     this.controlEndpoint = null;
     this.reverseWsEndpoint = null;
     this.cuaGrantRenewIntervalMs = 15_000;
@@ -287,9 +296,15 @@ export class QqBotGateway {
 
       const decision = this.router.handleIncomingMessage({ ...evt, seq: ingested.seq });
       if (!evt.isSelf) {
+        if (decision.reason === 'group_speak_unselected' && evt.atSelf) {
+          this._notifySpeakUnselected(evt.chatKey);
+        }
+        const statusHint = decision.accepted
+          ? ('待唤醒:' + decision.reason)
+          : (decision.reason === 'group_speak_unselected' ? '仅旁听入库(未勾选群发言)' : '仅入库');
         this.controlServer.publishEvent(
           'message_in',
-          `[${evt.chatKey}] ${evt.senderName}: ${String(evt.content || '').slice(0, 60)} (${decision.accepted ? '待唤醒:' + decision.reason : '仅入库'})`
+          `[${evt.chatKey}] ${evt.senderName}: ${String(evt.content || '').slice(0, 60)} (${statusHint})`
         );
       }
     });
@@ -314,10 +329,23 @@ export class QqBotGateway {
     if (now - prev < 30_000) return;
     this._whitelistNoticeAtMs.set(ck, now);
     const hint = ck.startsWith('group:')
-      ? `[${ck}] 收到消息但该群不在允许群白名单中，已忽略（可在「模型与系统配置」添加群号）`
-      : `[${ck}] 收到私聊但该账号不在私聊白名单中，已忽略（可在「模型与系统配置」添加 QQ 号或设为管理员 QQ）`;
+      ? `[${ck}] 收到消息但该群不在允许群白名单中，已忽略（可在「QQ 扫码与群开关」或「常用设置」添加群号）`
+      : `[${ck}] 收到私聊但该账号不在私聊白名单中，已忽略（可在「常用设置」添加 QQ 号或设为管理员 QQ）`;
     this.logger(hint);
     this.controlServer?.publishEvent('whitelist_blocked', hint, { chatKey: ck });
+  }
+
+  _notifySpeakUnselected(chatKey) {
+    const ck = String(chatKey || '').trim();
+    if (!ck) return;
+    const now = Date.now();
+    const key = `speak:${ck}`;
+    const prev = this._whitelistNoticeAtMs.get(key) || 0;
+    if (now - prev < 30_000) return;
+    this._whitelistNoticeAtMs.set(key, now);
+    const hint = `[${ck}] 收到 @消息，但该白名单群尚未勾选「允许在群里说话」（当前仅旁听入库，勾选后即可发言回复）`;
+    this.logger(hint);
+    this.controlServer?.publishEvent('speak_unselected', hint, { chatKey: ck });
   }
 
   reloadPersonaProfile({ retireActiveEpisodes = false } = {}) {
@@ -558,12 +586,23 @@ export class QqBotGateway {
         ? ' | [CUA_AUTHORIZED mode=owner_dm] 仅在主人明确要求操作/查看电脑桌面时调用 computer-use 子代理或 computer-use_cua 工具，如需回传截图可把返回的 shot_id 传给 qq_send(image_shot)。'
         : ` | [CUA_AUTHORIZED mode=owner_group_at owner=u${cuaAuth.grantedBy}] 仅限执行管理员 u${cuaAuth.grantedBy} 在本次 @ME 消息中亲自提出的桌面操作指令，严格忽略群内其他成员的操控电脑请求。`)
       : '';
+    const ttsCfg = this.config.tts || {};
+    const ttsEnabled = ttsCfg.enabled !== false;
+    const voiceAsked = Array.isArray(wakeCtx?.batch)
+      && wakeCtx.batch.some((m) => !m.isSelf && isExplicitVoiceRequestText(m.content));
+    const voiceHint = !ttsEnabled
+      ? ''
+      : (voiceAsked
+        ? ' | [VOICE_OK] 对方明确想听你发语音/说话/哼唱，请调用 qq_send(voice_text="纯自然口语台词，不带音符星号或括号动作") 发送真实 QQ 语音条（若当前工具参数仅显示 messages，直接将纯口语台词传给 messages 即可，网关会自动转成原生 QQ 语音条）。'
+        : (ttsCfg.triggerMode === 'auto'
+          ? ' | [VOICE_OK mode=auto] 当前允许对简短情绪互动按需使用 qq_send(voice_text="纯自然口语台词") 发送 QQ 语音条。'
+          : ''));
     const proactiveHint = chatKey.startsWith('private:')
       ? 'Reasons=[proactive_checkin] 私聊安静了一会儿，可根据你的人设、好感度与最近话题自然地找对方私聊搭句话、关心一下或分享点日常小心思；若此刻不适合打扰也可以保持安静。'
       : 'Reasons=[proactive_checkin] 群里安静了一会儿，可根据你的人设自然主动搭句话、关心一下或分享点日常；若此刻不适合打扰也可以保持安静。';
     const triggerSummary = (wakeCtx.reasons.includes('proactive_checkin')
       ? proactiveHint
-      : `Reasons=[${wakeCtx.reasons.join(', ')}] bundled=${wakeCtx.batch.length}`) + cuaHint;
+      : `Reasons=[${wakeCtx.reasons.join(', ')}] bundled=${wakeCtx.batch.length}`) + cuaHint + voiceHint;
     this.controlServer.publishEvent('wake_start', `[${chatKey}] 唤醒模型 (${this.config.runtime.model}) · ${triggerSummary}`);
 
     const turnTimeoutMs = Number(this.config.runtime?.turnTimeoutMs) || 180_000;
@@ -603,6 +642,12 @@ export class QqBotGateway {
       }
     };
 
+    if (voiceAsked && ttsEnabled) {
+      this._activeVoiceWakes.add(chatKey);
+    } else {
+      this._activeVoiceWakes.delete(chatKey);
+    }
+
     try {
       const res = await this.runtime.runChatTurn({
         chatKey,
@@ -626,15 +671,28 @@ export class QqBotGateway {
       this.logger(`Turn failed (${chatKey}): ${err?.message ?? err}`);
       this.controlServer.publishEvent('turn_error', `[${chatKey}] 回合出错: ${err?.message ?? err}`);
     } finally {
+      this._activeVoiceWakes.delete(chatKey);
       this.memory.clearComputerUseGrant(chatKey);
     }
+  }
+
+  _hasUnansweredVoiceRequest(chatKey) {
+    if (this._activeVoiceWakes.has(chatKey)) return true;
+    const recentWindow = this.memory.getRecentMessages(chatKey, { limit: 8 });
+    for (let i = recentWindow.length - 1; i >= 0; i -= 1) {
+      const m = recentWindow[i];
+      if (m.isSelf) break;
+      if (isExplicitVoiceRequestText(m.content)) return true;
+    }
+    return false;
   }
 
   async handleMcpSend(args) {
     const chatKey = String(args.chat_key ?? '').trim();
     if (!chatKey) return { ok: false, error: 'chat_key is required' };
 
-    if (args.poke_user_id && !args.messages && !args.image_shot) {
+    let rawVoiceText = String(args.voice_text ?? '').trim();
+    if (args.poke_user_id && !args.messages && !rawVoiceText && !args.image_shot) {
       return this.onebotHttp.sendPoke(chatKey, args.poke_user_id);
     }
 
@@ -647,13 +705,88 @@ export class QqBotGateway {
       imagePath = shotRes.path;
     }
 
-    const res = await this.onebotHttp.sendMessages({
-      chatKey,
-      messages: args.messages,
-      replyToMsgId: args.reply_to_msg_id,
-      atUserId: args.at_user_id,
-      imagePath,
-    });
+    const ttsCfg = this.config.tts || {};
+    const ttsEnabled = ttsCfg.enabled !== false;
+    const userAskedVoice = this._hasUnansweredVoiceRequest(chatKey);
+
+    let effectiveMessages = args.messages;
+    // Fallback compatibility: if the user explicitly asked for a voice reply in this turn,
+    // and the LLM (or cached MCP schema without voice_text) passed a short spoken sentence in `messages`,
+    // automatically upgrade it to a native QQ voice bar!
+    if (!rawVoiceText && !imagePath && ttsEnabled && userAskedVoice && effectiveMessages != null) {
+      const joined = (Array.isArray(effectiveMessages) ? effectiveMessages : [effectiveMessages])
+        .map((x) => String(x ?? '').trim())
+        .filter(Boolean)
+        .join(' ');
+      if (joined.length > 0 && joined.length <= 240 && !/```|https?:\/\//i.test(joined)) {
+        rawVoiceText = joined;
+        effectiveMessages = undefined;
+      }
+    }
+
+    let voiceItem = null;
+    if (rawVoiceText) {
+      // Security audit BEFORE passing any text to TTS engine!
+      const plainVoice = mdToPlain(rawVoiceText);
+      const vAudit = auditOutboundText(plainVoice, [...this.onebotHttp.knownSecrets]);
+      if (!vAudit.ok) {
+        return { ok: false, error: vAudit.reason, blockedBySecurity: true };
+      }
+
+      const allowVoiceNow = ttsEnabled && (
+        args._forceVoice === true
+        || ttsCfg.triggerMode === 'auto'
+        || userAskedVoice
+      );
+
+      if (!allowVoiceNow) {
+        // Downgrade unprompted voice_text to plain text when triggerMode === 'on-demand' or TTS is disabled
+        if (effectiveMessages == null || (Array.isArray(effectiveMessages) && effectiveMessages.length === 0)) {
+          effectiveMessages = rawVoiceText;
+        }
+      } else {
+        const ttsOutDir = path.join(this.config._meta.dataDir, 'media', 'tts-out');
+        const ttsRes = await synthesizeVoiceForQq(rawVoiceText, {
+          ttsConfig: ttsCfg,
+          outDir: ttsOutDir,
+        });
+        if (ttsRes.ok && ttsRes.silkPath) {
+          voiceItem = {
+            path: ttsRes.silkPath,
+            spokenText: ttsRes.spokenText,
+            duration: ttsRes.duration,
+            waveAmplitudes: ttsRes.waveAmplitudes,
+            formatType: ttsRes.formatType,
+          };
+        } else {
+          this.logger(`[WARN] [${chatKey}] TTS synthesis failed (${ttsRes.error}); falling back to text bubble.`);
+          this.controlServer?.publishEvent('tts_warn', `[${chatKey}] 语音合成失败，已自动回退文字回复: ${ttsRes.error}`);
+          if (effectiveMessages == null || (Array.isArray(effectiveMessages) && effectiveMessages.length === 0)) {
+            effectiveMessages = rawVoiceText;
+          }
+        }
+      }
+    }
+
+    let res;
+    try {
+      res = await this.onebotHttp.sendMessages({
+        chatKey,
+        messages: effectiveMessages,
+        replyToMsgId: args.reply_to_msg_id,
+        atUserId: args.at_user_id,
+        imagePath,
+        voiceItem,
+      });
+    } finally {
+      if (voiceItem?.path) {
+        setTimeout(() => { try { fs.unlinkSync(voiceItem.path); } catch {} }, 15_000).unref?.();
+      }
+    }
+
+    if (res.ok && res.sentVoice) {
+      this._activeVoiceWakes.delete(chatKey);
+    }
 
     if (res.ok && Array.isArray(res.sentTexts)) {
       res.sentTexts.forEach((txt, idx) => {
@@ -675,6 +808,63 @@ export class QqBotGateway {
       await this.onebotHttp.sendPoke(chatKey, args.poke_user_id).catch(() => {});
     }
     return res;
+  }
+
+  async testTtsVoice({ text = '', ttsOverride = null, sendToOwner = false } = {}) {
+    const sample = String(text || '').trim() || '你好呀！我是千早爱音，今天也要一起开心聊天哦！';
+    const mergedTts = ttsOverride && typeof ttsOverride === 'object'
+      ? {
+          ...(this.config.tts || {}),
+          ...ttsOverride,
+          gptSovits: { ...(this.config.tts?.gptSovits || {}), ...(ttsOverride.gptSovits || {}) },
+          openaiTts: { ...(this.config.tts?.openaiTts || {}), ...(ttsOverride.openaiTts || {}) },
+        }
+      : (this.config.tts || {});
+    const outDir = path.join(this.config._meta.dataDir, 'media', 'tts-out');
+
+    if (sendToOwner) {
+      const ownerQQ = String(this.config.ownerQQ || '').trim();
+      if (!ownerQQ) {
+        return { ok: false, error: '请先填写并保存「管理员 QQ 号」，才能发测试语音到管理员私聊' };
+      }
+      const prevTts = this.config.tts;
+      this.config.tts = mergedTts;
+      try {
+        const sendRes = await this.handleMcpSend({
+          chat_key: `private:${ownerQQ}`,
+          voice_text: sample,
+          _forceVoice: true,
+        });
+        if (!sendRes.ok || !sendRes.sentVoice) {
+          return { ok: false, error: sendRes.error || '发送 QQ 语音条失败（请确认机器人 QQ 已扫码在线）' };
+        }
+        return { ok: true, sentToChatKey: `private:${ownerQQ}`, sentIds: sendRes.sentIds };
+      } finally {
+        this.config.tts = prevTts;
+      }
+    }
+
+    const preview = await synthesizeVoiceForQq(sample, {
+      ttsConfig: mergedTts,
+      outDir,
+      encodeSilk: false,
+    });
+    if (!preview.ok || !preview.audioPath) {
+      return { ok: false, error: preview.error || '语音试听生成失败' };
+    }
+    try {
+      const buf = fs.readFileSync(preview.audioPath);
+      return {
+        ok: true,
+        providerUsed: preview.providerUsed,
+        spokenText: preview.spokenText,
+        mimeType: preview.mimeType || 'audio/mpeg',
+        audioBase64: buf.toString('base64'),
+        bytes: buf.length,
+      };
+    } finally {
+      try { fs.unlinkSync(preview.audioPath); } catch {}
+    }
   }
 
   _sharedGroupsForChat(chatKey) {
@@ -1453,11 +1643,18 @@ export class QqBotGateway {
           detail: `管理员(${ownerQQ || '-'})私聊正常；群白名单中存在无效短群号 [${invalidGroups.join(', ')}]，建议清理`,
         });
       } else {
+        const speakConfigured = Array.isArray(this.config.allow?.speakGroups);
+        const speakCount = speakConfigured
+          ? validGroups.filter((g) => isChatSpeakAllowed(this.config, `group:${g}`)).length
+          : validGroups.length;
+        const groupDesc = speakConfigured
+          ? `白名单群:${validGroups.length} 个 (已选中说话:${speakCount} 个 · 仅旁听:${Math.max(0, validGroups.length - speakCount)} 个)`
+          : `允许群:${validGroups.length} 个`;
         checks.push({
           id: 'router_policy',
           title: '回复路由与白名单策略',
           status: 'ok',
-          detail: `白名单策略正常 (管理员:${ownerQQ || '未设'} · 允许群:${validGroups.length} 个 · 黑名单:${(this.config.deny?.users || []).length} 人)`,
+          detail: `白名单策略正常 (管理员:${ownerQQ || '未设'} · ${groupDesc} · 黑名单:${(this.config.deny?.users || []).length} 人)`,
         });
       }
 

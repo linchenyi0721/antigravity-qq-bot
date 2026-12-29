@@ -1,167 +1,147 @@
-// Native Windows WPF Dark Aurora Studio Window + System Tray Controller (AntigravityQQAgent.exe).
-// 1:1 Windows counterpart to macos/Sources/{App,WorkspaceViews,QQLoginView,Theme}.swift.
-// Compiles cleanly with Windows built-in .NET Framework 4.x csc.exe (zero external SDK/NuGet).
+// Native Windows WPF "BanG Dream! Kira Kira Live Studio" main window + System Tray controller
+// (AntigravityQQAgent.exe). Split into partial classes:
+//   MainWindow.cs            shell, sidebar, topbar, tray, toast, confirm modal, theme switching
+//   MainWindow.Overview.cs   KPI tickets, 5-layer self-check matrix, live event feed, diagnostics
+//   MainWindow.QqLogin.cs    QR stage, quick-login account pills, joined-group whitelist, kernel logs
+//   MainWindow.Traces.cs     trace list + structured thinking / prompt sections / tool calls
+//   MainWindow.Memory.cs     5 memory sub-panels (core, facts, members, affinity, slang) + recall
+//   MainWindow.Persona.cs    persona.md studio + backup rollback
+//   MainWindow.Settings.cs   whitelist / models / social sliders / CUA toggles
+//   MainWindow.Simulator.cs  0-token context sandbox with chat bubbles
+// Compiles with Windows built-in .NET Framework 4.x csc.exe (C# 5, zero SDK / NuGet).
 
 using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
-using System.Text;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
+using System.Windows.Shapes;
 using System.Windows.Threading;
 using Forms = System.Windows.Forms;
+using Path = System.Windows.Shapes.Path;
 
 namespace AntigravityQQStudio
 {
-    public static class AuroraPalette
-    {
-        public static readonly Color BgDark = Color.FromRgb(6, 9, 17);
-        public static readonly Color SidebarBg = Color.FromRgb(10, 14, 27);
-        public static readonly Color TopbarBg = Color.FromRgb(12, 17, 32);
-        public static readonly Color CardBg = Color.FromRgb(16, 23, 43);
-        public static readonly Color CardAltBg = Color.FromRgb(21, 30, 56);
-        public static readonly Color InputBg = Color.FromRgb(8, 12, 24);
-        public static readonly Color BorderSubtle = Color.FromArgb(46, 148, 163, 210);
-        public static readonly Color TextPrimary = Color.FromRgb(238, 243, 255);
-        public static readonly Color TextMuted = Color.FromRgb(147, 164, 204);
-        public static readonly Color AccentCyan = Color.FromRgb(56, 189, 248);
-        public static readonly Color AccentIndigo = Color.FromRgb(129, 140, 248);
-        public static readonly Color AccentTeal = Color.FromRgb(45, 212, 191);
-        public static readonly Color AccentGreen = Color.FromRgb(74, 222, 128);
-        public static readonly Color AccentAmber = Color.FromRgb(251, 191, 36);
-        public static readonly Color AccentRose = Color.FromRgb(251, 113, 133);
-
-        public static SolidColorBrush BrushOf(Color c)
-        {
-            SolidColorBrush b = new SolidColorBrush(c);
-            b.Freeze();
-            return b;
-        }
-    }
-
-    public sealed class MainWindow : Window
+    public sealed partial class MainWindow : Window
     {
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
+        private static readonly string[] TabOrder = new string[] { "overview", "qqlogin", "traces", "memory", "persona", "settings", "simulator" };
+
         private readonly BackendClient _client;
         private readonly DispatcherTimer _pollTimer;
+        private int _pollTick;
         private Forms.NotifyIcon _trayIcon;
         private Forms.ToolStripMenuItem _trayQqLine;
         private Forms.ToolStripMenuItem _trayModelLine;
         private Forms.ToolStripMenuItem _trayMuteBtn;
         private Forms.ToolStripMenuItem _trayCuaBtn;
         private Forms.ToolStripMenuItem _trayKeepAwakeBtn;
+        private Forms.ToolStripMenuItem _trayUiModeBtn;
+        private Forms.ToolStripMenuItem _trayThemeBtn;
         private bool _allowRealExit;
 
-        private string _activeTab = "qqlogin";
+        // Simple / Detailed (简洁 / 详细) one-click UI mode state & registries
+        private bool _isSimpleMode = true;
+        private sealed class DualTextEntry
+        {
+            public TextBlock Block;
+            public string Simple;
+            public string Pro;
+        }
+        private readonly List<UIElement> _proOnlyViews = new List<UIElement>();
+        private readonly List<UIElement> _simpleOnlyViews = new List<UIElement>();
+        private readonly List<DualTextEntry> _dualTexts = new List<DualTextEntry>();
+        private Button _uiModeBtn;
+        private Image _uiModeIcon;
+        private TextBlock _uiModeLabel;
+        private ColumnDefinition _overviewGapCol;
+        private ColumnDefinition _overviewDiagCol;
+        private ColumnDefinition _personaGapCol;
+        private ColumnDefinition _personaRightCol;
+        private int _anonQuoteIdx;
+        private static readonly string[] AnonQuotes = new string[]
+        {
+            "★ ANON TOKYO 运营中！今天也是 MyGO!!!!! 的 C 位吉他手千早爱音 ♪",
+            "正在演奏《迷星叫》♪ 我的浅薄荷绿 ESP ULTRATONE Anon 超帅吧 ☆",
+            "觉得参数太多看不懂的话，点右上角「简洁模式 / 详细模式」就能一键切换哦 ☆",
+            "扫码登录再把群加进白名单，在群里 @我 就能随时聊天、看图、听语音啦 ♪",
+            "有什么问题尽管交给爱音酱吧 ♪"
+        };
+
+        private string _activeTab = "overview";
         private readonly Dictionary<string, Button> _navButtons = new Dictionary<string, Button>();
+        private readonly Dictionary<string, TextBlock> _navLabels = new Dictionary<string, TextBlock>();
+        private readonly Dictionary<string, Path> _navStars = new Dictionary<string, Path>();
         private readonly Dictionary<string, UIElement> _tabViews = new Dictionary<string, UIElement>();
 
-        // Topbar & Sidebar status widgets
+        // Topbar & sidebar status widgets
         private ComboBox _chatKeyBox;
         private bool _suppressChatKeyChange;
-        private Border _dotQq;
+        private Ellipse _dotQq;
         private TextBlock _lblQq;
-        private Border _dotWs;
+        private Ellipse _dotWs;
         private TextBlock _lblWs;
-        private Border _dotModel;
+        private Ellipse _dotModel;
         private TextBlock _lblModel;
+        private Button _themeBtn;
+        private Button _topMuteBtn;
         private Border _toastBanner;
         private TextBlock _toastText;
         private DispatcherTimer _toastTimer;
 
-        // Tab 1: QQ Login widgets
-        private TextBlock _qrStateBadge;
-        private Image _qrImage;
-        private TextBlock _qrPlaceholder;
-        private TextBlock _qrHintText;
-        private TextBox _ntqqLogsBox;
-        private TextBlock _qqAccountSummary;
+        // Confirm modal
+        private Grid _modalLayer;
+        private TextBlock _modalTitle;
+        private TextBlock _modalMsg;
+        private Button _modalOk;
+        private TaskCompletionSource<bool> _modalTcs;
 
-        // Tab 2: Overview widgets
-        private readonly TextBlock[] _kpiValues = new TextBlock[6];
-        private TextBox _selfCheckBox;
-        private TextBox _liveEventsBox;
-        private TextBox _diagJsonBox;
-        private Button _muteToggleBtn;
-
-        // Tab 3: Traces widgets
-        private ListBox _traceListBox;
-        private CheckBox _traceAllChatsChk;
-        private ArrayList _loadedTraces = new ArrayList();
-        private string _selectedTraceId = "";
-        private TextBox _traceThinkingBox;
-        private TextBox _tracePromptBox;
-
-        // Tab 4: Memory widgets
-        private TextBox _coreGroupBox;
-        private TextBox _coreNotesBox;
-        private TextBox _factsListBox;
-        private TextBox _newFactBox;
-        private TextBox _recallQueryBox;
-        private TextBox _recallResultBox;
-
-        // Tab 5: Persona widgets
-        private TextBox _personaEditorBox;
-        private ComboBox _personaBackupCombo;
-
-        // Tab 6: Settings widgets
-        private TextBox _cfgOwnerBox;
-        private TextBox _cfgGroupsBox;
-        private TextBox _cfgPrivateBox;
-        private TextBox _cfgDenyUsersBox;
-        private TextBox _cfgBotNamesBox;
-        private TextBox _cfgModelBox;
-        private TextBox _cfgConsModelBox;
-        private ComboBox _cfgTransportCombo;
-        private TextBox _cfgRevPortBox;
-        private CheckBox _cfgPersonaDrivenChk;
-        private CheckBox _cfgProactiveChk;
-        private TextBox _cfgActiveProbBox;
-        private TextBox _cfgAmbientProbBox;
-        private TextBox _cfgMaxWakesHrBox;
-        private TextBox _cfgMaxSendsMinBox;
-        private CheckBox _cfgWebSearchChk;
-        private CheckBox _cfgBrowserChk;
-        private CheckBox _cfgCuaChk;
-        private CheckBox _cfgCuaGroupChk;
-        private CheckBox _cfgKeepAwakeChk;
-        private TextBlock _cuaHealthLabel;
-
-        // Tab 7: Simulator widgets
-        private TextBox _simSenderBox;
-        private TextBox _simInputBox;
-        private TextBox _simOutputBox;
+        // Animated pixel sprites & stage lights
+        private readonly DispatcherTimer _spriteTimer;
+        private int _spriteFrame;
+        private Image _chibiSpriteImg;
+        private Border _stageSkylineLayer;
+        private Border _stageLightsLayer;
+        private readonly Dictionary<string, TextBlock> _navArrows = new Dictionary<string, TextBlock>();
 
         // Cached state flags for tray
         private bool _isGlobalMuted;
         private bool _isCuaEnabled;
         private bool _isKeepAwakeEnabled;
         private bool _wasQqOnlineOnce;
+        private bool _autoLoginSwitchDone;
         private long _lastOfflineAlertMs;
 
         public MainWindow(BackendClient client, bool startMinimized)
         {
             _client = client;
-            Title = "Antigravity QQ Agent Studio (Windows Native)";
-            Width = 1200;
-            Height = 800;
-            MinWidth = 980;
-            MinHeight = 640;
+            _isSimpleMode = ThemeManager.LoadSavedSimpleMode();
+            ThemeManager.Install(ThemeManager.LoadSavedMode());
+
+            Title = "Antigravity QQ Agent · Kira Kira Live Studio";
+            Width = 1320;
+            Height = 860;
+            MinWidth = 1120;
+            MinHeight = 680;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
-            Background = AuroraPalette.BrushOf(AuroraPalette.BgDark);
-            Foreground = AuroraPalette.BrushOf(AuroraPalette.TextPrimary);
+            SetResourceReference(BackgroundProperty, "Bd.Bg");
+            SetResourceReference(ForegroundProperty, "Bd.Text");
             FontFamily = new FontFamily("Microsoft YaHei UI, Segoe UI");
             FontSize = 13;
+            UseLayoutRounding = true;
+            SnapsToDevicePixels = true;
 
             TryLoadWindowIcon();
             Content = BuildRootShell();
@@ -169,14 +149,17 @@ namespace AntigravityQQStudio
 
             SourceInitialized += OnWindowSourceInitialized;
             Closing += OnWindowClosing;
+            ThemeManager.ThemeChanged += OnThemeChanged;
+            Microsoft.Win32.SystemEvents.UserPreferenceChanged += OnSystemPreferenceChanged;
 
             _pollTimer = new DispatcherTimer();
             _pollTimer.Interval = TimeSpan.FromSeconds(4);
             _pollTimer.Tick += async delegate
             {
+                _pollTick++;
                 await RefreshLiveStatusAsync(false);
-                if (_activeTab == "traces") await LoadTracesAsync();
-                else if (_activeTab == "memory") await LoadMemoryOverviewAsync();
+                if (_activeTab == "traces" && _pollTick % 2 == 0) await LoadTracesAsync();
+                else if (_activeTab == "memory" && _pollTick % 5 == 0) await LoadMemoryOverviewAsync(true);
             };
 
             Loaded += async delegate
@@ -185,12 +168,34 @@ namespace AntigravityQQStudio
                 {
                     Hide();
                 }
+                _spriteTimer.Start();
                 ShowToast("正在连接本地 QQ Gateway 与无头内核...");
                 await _client.EnsureLocalServicesAsync();
                 await RefreshAllTabsAsync();
                 await AutoRecoverNtqqOnLaunchAsync();
                 _pollTimer.Start();
             };
+
+            _spriteTimer = new DispatcherTimer();
+            _spriteTimer.Interval = TimeSpan.FromMilliseconds(170);
+            _spriteTimer.Tick += delegate
+            {
+                _spriteFrame = (_spriteFrame + 1) % PixelArt.ChibiFrames.Length;
+                if (_chibiSpriteImg != null)
+                {
+                    _chibiSpriteImg.Source = PixelArt.Decode(PixelArt.ChibiFrames[_spriteFrame]);
+                }
+                if (_stageLightsLayer != null && ThemeManager.Current.IsDark)
+                {
+                    double[] tw = new double[] { 0.30, 0.55, 0.92, 0.65, 0.38, 0.85, 0.50, 0.72 };
+                    _stageLightsLayer.Opacity = tw[_spriteFrame % tw.Length];
+                }
+            };
+        }
+
+        private static void Fire(Task t)
+        {
+            // Fire-and-forget helper (each async action already catches its own exceptions).
         }
 
         private void TryLoadWindowIcon()
@@ -198,7 +203,7 @@ namespace AntigravityQQStudio
             try
             {
                 string exePath = Process.GetCurrentProcess().MainModule.FileName;
-                string icoPath = Path.Combine(Path.GetDirectoryName(exePath), "AppIcon.ico");
+                string icoPath = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(exePath), "AppIcon.ico");
                 if (File.Exists(icoPath))
                 {
                     BitmapImage bi = new BitmapImage();
@@ -215,14 +220,320 @@ namespace AntigravityQQStudio
 
         private void OnWindowSourceInitialized(object sender, EventArgs e)
         {
+            ApplyDwmTheme();
+        }
+
+        private void ApplyDwmTheme()
+        {
             try
             {
                 IntPtr hwnd = new WindowInteropHelper(this).Handle;
-                int useDark = 1;
+                if (hwnd == IntPtr.Zero) return;
+                ThemeTokens t = ThemeManager.Current;
+                int useDark = t.IsDark ? 1 : 0;
                 DwmSetWindowAttribute(hwnd, 20, ref useDark, sizeof(int));
                 DwmSetWindowAttribute(hwnd, 19, ref useDark, sizeof(int));
+                // Windows 11: tint caption bar to match the sidebar (COLORREF 0x00BBGGRR).
+                int caption = t.Sidebar.R | (t.Sidebar.G << 8) | (t.Sidebar.B << 16);
+                DwmSetWindowAttribute(hwnd, 35, ref caption, sizeof(int));
+                int captionText = t.Text.R | (t.Text.G << 8) | (t.Text.B << 16);
+                DwmSetWindowAttribute(hwnd, 36, ref captionText, sizeof(int));
             }
             catch { }
+        }
+
+        private void OnThemeChanged(object sender, EventArgs e)
+        {
+            RebuildShellPreservingState();
+        }
+
+        private void RebuildShellPreservingState()
+        {
+            string prevTab = string.IsNullOrEmpty(_activeTab) ? "overview" : _activeTab;
+            string prevChatKey = GetSelectedChatKey();
+
+            _proOnlyViews.Clear();
+            _simpleOnlyViews.Clear();
+            _dualTexts.Clear();
+            _navButtons.Clear();
+            _navLabels.Clear();
+            _navArrows.Clear();
+            _navStars.Clear();
+            _tabViews.Clear();
+            _memPanes.Clear();
+            _memTabs.Clear();
+            _skinSwatchBtns.Clear();
+            _lastGroupsSig = "";
+            _lastQuickSig = "";
+            _lastOnlineSig = "";
+            _lastFeedSignature = "";
+            _traceListSig = "";
+            _detailShownId = "";
+
+            FontFamily = ThemeManager.Current.UseMonospaceUi ? Ui.MonoFont : Ui.SansFont;
+            Content = BuildRootShell();
+            if (!string.IsNullOrEmpty(prevChatKey)) SetSelectedChatKey(prevChatKey);
+            ApplyDwmTheme();
+            UpdateThemeButton();
+            UpdateUiModeButtonVisual();
+            SwitchTab(prevTab);
+            Fire(RefreshAllTabsAsync());
+            Fire(RefreshNtqqAsync());
+        }
+
+        // ==================== SIMPLE / DETAILED (简洁 / 详细) MODE ====================
+        private T ProOnly<T>(T el) where T : UIElement
+        {
+            if (el != null) _proOnlyViews.Add(el);
+            return el;
+        }
+
+        private T SimpleOnly<T>(T el) where T : UIElement
+        {
+            if (el != null) _simpleOnlyViews.Add(el);
+            return el;
+        }
+
+        private void RegisterDualText(TextBlock tb, string simpleText, string proText)
+        {
+            if (tb == null) return;
+            DualTextEntry d = new DualTextEntry();
+            d.Block = tb;
+            d.Simple = simpleText ?? "";
+            d.Pro = proText ?? "";
+            _dualTexts.Add(d);
+            tb.Text = _isSimpleMode ? d.Simple : d.Pro;
+        }
+
+        private FrameworkElement DualPageTitle(string simpleTitle, string proTitle, string sub, Color band, string iconKey)
+        {
+            TextBlock tb;
+            FrameworkElement el = Ui.PageTitleOut(out tb, _isSimpleMode ? simpleTitle : proTitle, sub, band, iconKey);
+            RegisterDualText(tb, simpleTitle, proTitle);
+            return el;
+        }
+
+        private FrameworkElement DualCard(string simpleTitle, string proTitle, Color band, UIElement body, UIElement headerRight)
+        {
+            TextBlock tb;
+            FrameworkElement el = Ui.CardOut(out tb, _isSimpleMode ? simpleTitle : proTitle, band, body, headerRight);
+            RegisterDualText(tb, simpleTitle, proTitle);
+            return el;
+        }
+
+        private FrameworkElement DualField(string simpleLabel, string proLabel, UIElement input)
+        {
+            TextBlock tb;
+            FrameworkElement el = Ui.FieldOut(out tb, _isSimpleMode ? simpleLabel : proLabel, input);
+            RegisterDualText(tb, simpleLabel, proLabel);
+            return el;
+        }
+
+        private Button DualBtn(string simpleText, string proText, string kind)
+        {
+            TextBlock tb = new TextBlock { Text = _isSimpleMode ? simpleText : proText, VerticalAlignment = VerticalAlignment.Center };
+            RegisterDualText(tb, simpleText, proText);
+            Button b = Ui.Btn("", kind);
+            b.Content = tb;
+            return b;
+        }
+
+        private Button DualIconBtn(string iconKey, string simpleText, string proText, string kind)
+        {
+            StackPanel sp = new StackPanel { Orientation = Orientation.Horizontal };
+            if (Ui.CurrentKind == SkinStyleKind.PixelStage)
+            {
+                Image ico = PixelArt.Icon(iconKey, 14, 14);
+                ico.Margin = new Thickness(0, 0, 6, 0);
+                ico.VerticalAlignment = VerticalAlignment.Center;
+                sp.Children.Add(ico);
+            }
+            else
+            {
+                sp.Children.Add(new TextBlock
+                {
+                    Text = Ui.GlyphForIcon(iconKey),
+                    FontSize = 12,
+                    Margin = new Thickness(0, 0, 5, 0),
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+            }
+            TextBlock tb = new TextBlock { Text = _isSimpleMode ? simpleText : proText, VerticalAlignment = VerticalAlignment.Center };
+            RegisterDualText(tb, simpleText, proText);
+            sp.Children.Add(tb);
+            Button b = Ui.Btn("", kind);
+            b.Content = sp;
+            return b;
+        }
+
+        private void PokeAnon()
+        {
+            ShowToast(AnonQuotes[_anonQuoteIdx % AnonQuotes.Length]);
+            _anonQuoteIdx++;
+        }
+
+        private void ToggleUiMode()
+        {
+            _isSimpleMode = !_isSimpleMode;
+            ThemeManager.SaveSimpleMode(_isSimpleMode);
+            ApplyUiMode(false);
+            ShowToast(_isSimpleMode
+                ? "✦ 已切换为「简洁模式」：隐藏复杂底层参数，日常操作更清爽"
+                : "⚙ 已切换为「详细模式」：已展开思考轨迹、沙盒调试与全部高级参数");
+        }
+
+        private void UpdateUiModeButtonVisual()
+        {
+            if (_uiModeBtn == null) return;
+            bool dark = ThemeManager.Current.IsDark;
+            if (_isSimpleMode)
+            {
+                if (_uiModeIcon != null) _uiModeIcon.Source = PixelArt.Get("modeSimple");
+                if (_uiModeLabel != null) _uiModeLabel.Text = "简洁模式";
+                _uiModeBtn.Background = ThemeManager.Brush(BandColors.Hex(dark ? "#1F3D3A" : "#DFF7EE"));
+                _uiModeBtn.Foreground = ThemeManager.Brush(BandColors.Hex(dark ? "#83E9BD" : "#0F7A58"));
+                _uiModeBtn.ToolTip = "当前：简洁模式（适合日常使用，点击一键切换到详细开发者模式）";
+            }
+            else
+            {
+                if (_uiModeIcon != null) _uiModeIcon.Source = PixelArt.Get("modePro");
+                if (_uiModeLabel != null) _uiModeLabel.Text = "详细模式";
+                _uiModeBtn.Background = ThemeManager.Brush(BandColors.Hex(dark ? "#282B54" : "#E3E6FA"));
+                _uiModeBtn.Foreground = ThemeManager.Brush(BandColors.Hex(dark ? "#9FB0FF" : "#3D4CB8"));
+                _uiModeBtn.ToolTip = "当前：详细模式（已展开全部高级调试与底层参数，点击切回简洁模式）";
+            }
+            if (_trayUiModeBtn != null)
+            {
+                _trayUiModeBtn.Text = "切换界面模式（当前：" + (_isSimpleMode ? "✦ 简洁模式" : "⚙ 详细模式") + "）";
+            }
+        }
+
+        private void ApplyUiMode(bool initial)
+        {
+            for (int i = 0; i < _proOnlyViews.Count; i++)
+            {
+                _proOnlyViews[i].Visibility = _isSimpleMode ? Visibility.Collapsed : Visibility.Visible;
+            }
+            for (int i = 0; i < _simpleOnlyViews.Count; i++)
+            {
+                _simpleOnlyViews[i].Visibility = _isSimpleMode ? Visibility.Visible : Visibility.Collapsed;
+            }
+            for (int i = 0; i < _dualTexts.Count; i++)
+            {
+                DualTextEntry d = _dualTexts[i];
+                d.Block.Text = _isSimpleMode ? d.Simple : d.Pro;
+            }
+            if (_overviewGapCol != null && _overviewDiagCol != null)
+            {
+                _overviewGapCol.Width = _isSimpleMode ? new GridLength(0) : new GridLength(16);
+                _overviewDiagCol.Width = _isSimpleMode ? new GridLength(0) : new GridLength(1, GridUnitType.Star);
+            }
+            if (_personaGapCol != null && _personaRightCol != null)
+            {
+                _personaGapCol.Width = _isSimpleMode ? new GridLength(0) : new GridLength(16);
+                _personaRightCol.Width = _isSimpleMode ? new GridLength(0) : new GridLength(1, GridUnitType.Star);
+            }
+            UpdateUiModeButtonVisual();
+
+            if (_isSimpleMode)
+            {
+                if (!initial && (_activeTab == "traces" || _activeTab == "simulator"))
+                {
+                    SwitchTab("overview");
+                }
+                if (_memPanes.ContainsKey("recall") && _memPanes["recall"].Visibility == Visibility.Visible)
+                {
+                    SetSubTabActive(_memTabs, "core", BandColors.ForTab("memory"));
+                    foreach (KeyValuePair<string, UIElement> kv in _memPanes)
+                    {
+                        kv.Value.Visibility = kv.Key == "core" ? Visibility.Visible : Visibility.Collapsed;
+                    }
+                }
+            }
+            if (!initial)
+            {
+                if (_lastSelfCheckData != null) RenderSelfCheck(_lastSelfCheckData);
+                if (_lastFactsData != null) RenderFacts(_lastFactsData);
+            }
+        }
+
+        private void OnSystemPreferenceChanged(object sender, Microsoft.Win32.UserPreferenceChangedEventArgs e)
+        {
+            if (ThemeManager.SkinId != "auto") return;
+            Dispatcher.BeginInvoke(new Action(delegate
+            {
+                bool wantDark = ThemeManager.SystemPrefersDark();
+                if (wantDark != ThemeManager.Current.IsDark) ThemeManager.SetSkin("auto");
+            }));
+        }
+
+        private void CycleTheme()
+        {
+            string next = ThemeManager.NextSkinId(ThemeManager.SkinId);
+            ApplySkinChoice(next);
+        }
+
+        private void ApplySkinChoice(string skinId)
+        {
+            ThemeManager.SetSkin(skinId);
+            ShowToast("🎨 皮肤已切换为：" + ThemeManager.CurrentSkinFullName());
+        }
+
+        private void OpenSkinPickerMenu()
+        {
+            if (_themeBtn == null) return;
+            ContextMenu cm = new ContextMenu();
+            cm.Background = ThemeManager.Brush(ThemeManager.Current.Popover);
+            cm.Foreground = ThemeManager.Brush(ThemeManager.Current.Text);
+            cm.BorderBrush = ThemeManager.Brush(ThemeManager.Current.CardEdge);
+            cm.BorderThickness = new Thickness(2);
+            for (int i = 0; i < ThemeManager.Skins.Length; i++)
+            {
+                SkinSpec sp = ThemeManager.Skins[i];
+                bool active = sp.Id == ThemeManager.SkinId;
+                MenuItem mi = new MenuItem();
+                mi.Header = (active ? "● " : "   ") + sp.FullName;
+                mi.FontWeight = active ? FontWeights.Black : FontWeights.SemiBold;
+                mi.Foreground = ThemeManager.Brush(active ? ThemeManager.Current.Primary : ThemeManager.Current.Text);
+                Border dot = new Border
+                {
+                    Width = 10,
+                    Height = 10,
+                    Background = ThemeManager.Brush(sp.Swatch),
+                    BorderBrush = ThemeManager.Brush(ThemeManager.Current.Ink),
+                    BorderThickness = new Thickness(1)
+                };
+                mi.Icon = dot;
+                string capturedId = sp.Id;
+                mi.Click += delegate { ApplySkinChoice(capturedId); };
+                cm.Items.Add(mi);
+            }
+            cm.PlacementTarget = _themeBtn;
+            cm.Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom;
+            cm.IsOpen = true;
+        }
+
+        private void UpdateThemeButton()
+        {
+            string label = "🎨 " + ThemeManager.CurrentSkinLabel() + " ▾";
+            if (_themeBtn != null)
+            {
+                _themeBtn.Content = label;
+                _themeBtn.ToolTip = "当前皮肤：" + ThemeManager.CurrentSkinFullName() + "（左键打开皮肤菜单，右键快速切换下一款）";
+            }
+            if (_trayThemeBtn != null)
+            {
+                _trayThemeBtn.Text = "切换皮肤（当前：" + ThemeManager.CurrentSkinLabel() + "）";
+                foreach (Forms.ToolStripItem sub in _trayThemeBtn.DropDownItems)
+                {
+                    Forms.ToolStripMenuItem tmi = sub as Forms.ToolStripMenuItem;
+                    if (tmi != null && tmi.Tag is string)
+                    {
+                        tmi.Checked = ((string)tmi.Tag) == ThemeManager.SkinId;
+                    }
+                }
+            }
+            RefreshSkinSwatchesVisual();
         }
 
         private void OnWindowClosing(object sender, System.ComponentModel.CancelEventArgs e)
@@ -239,6 +550,8 @@ namespace AntigravityQQStudio
             else
             {
                 _pollTimer.Stop();
+                _spriteTimer.Stop();
+                try { Microsoft.Win32.SystemEvents.UserPreferenceChanged -= OnSystemPreferenceChanged; } catch { }
                 if (_trayIcon != null)
                 {
                     _trayIcon.Visible = false;
@@ -265,10 +578,11 @@ namespace AntigravityQQStudio
             Activate();
         }
 
+        // ==================== SYSTEM TRAY ====================
         private void InitSystemTray()
         {
             _trayIcon = new Forms.NotifyIcon();
-            _trayIcon.Text = "Antigravity QQ Agent Studio";
+            _trayIcon.Text = "Antigravity QQ Agent · Live Studio";
             try
             {
                 string exePath = Process.GetCurrentProcess().MainModule.FileName;
@@ -281,22 +595,22 @@ namespace AntigravityQQStudio
             }
 
             Forms.ContextMenuStrip menu = new Forms.ContextMenuStrip();
-            _trayQqLine = new Forms.ToolStripMenuItem("🟡 QQ: 检查中...") { Enabled = false };
+            _trayQqLine = new Forms.ToolStripMenuItem("● QQ: 检查中...") { Enabled = false };
             _trayModelLine = new Forms.ToolStripMenuItem("模型: gemini-helium-low") { Enabled = false };
             menu.Items.Add(_trayQqLine);
             menu.Items.Add(_trayModelLine);
             menu.Items.Add(new Forms.ToolStripSeparator());
 
-            menu.Items.Add("打开桌面主控台", null, delegate { RestoreMainWindow(); });
+            menu.Items.Add("★ 打开桌面主控台", null, delegate { BringToFront(); });
             menu.Items.Add("一键全链路自检与修复", null, async delegate
             {
-                RestoreMainWindow();
+                BringToFront();
                 await RunManualSelfCheckAsync();
             });
             menu.Items.Add("在浏览器打开完整 WebUI", null, delegate { OpenBrowserWebUi(); });
             menu.Items.Add("刷新 QQ 登录二维码", null, async delegate
             {
-                RestoreMainWindow();
+                BringToFront();
                 SwitchTab("qqlogin");
                 await RequestQrCodeAsync();
             });
@@ -305,9 +619,22 @@ namespace AntigravityQQStudio
             _trayMuteBtn = new Forms.ToolStripMenuItem("一键全局静音 30 分钟", null, async delegate { await ToggleGlobalMuteAsync(); });
             _trayCuaBtn = new Forms.ToolStripMenuItem("开启桌面操控 (CUA)", null, async delegate { await QuickToggleCuaAsync(); });
             _trayKeepAwakeBtn = new Forms.ToolStripMenuItem("开启防息屏保活", null, async delegate { await QuickToggleKeepAwakeAsync(); });
+            _trayUiModeBtn = new Forms.ToolStripMenuItem("切换简洁 / 详细模式", null, delegate { ToggleUiMode(); });
+            _trayThemeBtn = new Forms.ToolStripMenuItem("切换皮肤");
+            for (int si = 0; si < ThemeManager.Skins.Length; si++)
+            {
+                SkinSpec sp = ThemeManager.Skins[si];
+                string capSkin = sp.Id;
+                Forms.ToolStripMenuItem smi = new Forms.ToolStripMenuItem(sp.FullName, null, delegate { ApplySkinChoice(capSkin); });
+                smi.Tag = capSkin;
+                smi.Checked = capSkin == ThemeManager.SkinId;
+                _trayThemeBtn.DropDownItems.Add(smi);
+            }
             menu.Items.Add(_trayMuteBtn);
             menu.Items.Add(_trayCuaBtn);
             menu.Items.Add(_trayKeepAwakeBtn);
+            menu.Items.Add(_trayUiModeBtn);
+            menu.Items.Add(_trayThemeBtn);
             menu.Items.Add(new Forms.ToolStripSeparator());
 
             menu.Items.Add("退出 QQ Agent Studio", null, delegate
@@ -318,22 +645,21 @@ namespace AntigravityQQStudio
             });
 
             _trayIcon.ContextMenuStrip = menu;
-            _trayIcon.DoubleClick += delegate { RestoreMainWindow(); };
+            _trayIcon.DoubleClick += delegate { BringToFront(); };
             _trayIcon.Visible = true;
-        }
-
-        private void RestoreMainWindow()
-        {
-            Show();
-            if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
-            Activate();
+            UpdateThemeButton();
         }
 
         private void OpenBrowserWebUi()
         {
             try
             {
-                Process.Start(new ProcessStartInfo(_client.BuildWebUiUrl()) { UseShellExecute = true });
+                string url = _client.BuildWebUiUrl();
+                url += (url.IndexOf('?') >= 0 ? "&" : "?")
+                    + "skin=" + ThemeManager.SkinId
+                    + "&theme=" + ThemeManager.ModeKey(ThemeManager.Mode)
+                    + "&uimode=" + (_isSimpleMode ? "simple" : "pro");
+                Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
             }
             catch (Exception ex)
             {
@@ -341,6 +667,7 @@ namespace AntigravityQQStudio
             }
         }
 
+        // ==================== TOAST & CONFIRM ====================
         private void ShowToast(string message)
         {
             if (_toastText == null || _toastBanner == null) return;
@@ -349,7 +676,7 @@ namespace AntigravityQQStudio
             if (_toastTimer == null)
             {
                 _toastTimer = new DispatcherTimer();
-                _toastTimer.Interval = TimeSpan.FromSeconds(3);
+                _toastTimer.Interval = TimeSpan.FromSeconds(3.2);
                 _toastTimer.Tick += delegate
                 {
                     _toastBanner.Visibility = Visibility.Collapsed;
@@ -360,67 +687,155 @@ namespace AntigravityQQStudio
             _toastTimer.Start();
         }
 
+        private Task<bool> ConfirmAsync(string title, string message, string okText)
+        {
+            if (_modalTcs != null) _modalTcs.TrySetResult(false);
+            _modalTcs = new TaskCompletionSource<bool>();
+            _modalTitle.Text = title;
+            _modalMsg.Text = message;
+            _modalOk.Content = okText;
+            _modalLayer.Visibility = Visibility.Visible;
+            _modalOk.Focus();
+            return _modalTcs.Task;
+        }
+
+        private void CloseModal(bool result)
+        {
+            _modalLayer.Visibility = Visibility.Collapsed;
+            if (_modalTcs != null)
+            {
+                TaskCompletionSource<bool> tcs = _modalTcs;
+                _modalTcs = null;
+                tcs.TrySetResult(result);
+            }
+        }
+
+        // ==================== ROOT SHELL ====================
+        private ImageBrush MakeTiledStageBrush(string artKey)
+        {
+            ImageBrush ib = new ImageBrush(PixelArt.Get(artKey));
+            ib.TileMode = TileMode.Tile;
+            ib.Viewport = new Rect(0, 0, 768, 176);
+            ib.ViewportUnits = BrushMappingMode.Absolute;
+            ib.AlignmentX = AlignmentX.Center;
+            ib.AlignmentY = AlignmentY.Bottom;
+            ib.Stretch = Stretch.Fill;
+            RenderOptions.SetBitmapScalingMode(ib, BitmapScalingMode.NearestNeighbor);
+            return ib;
+        }
+
         private UIElement BuildRootShell()
         {
             Grid root = new Grid();
+            root.SetResourceReference(Panel.BackgroundProperty, "Bd.StarfieldBrush");
 
             Grid shell = new Grid();
-            shell.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(236) });
+            shell.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(258) });
             shell.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-            Border sidebar = BuildSidebar();
+            FrameworkElement sidebar = BuildSidebar();
             Grid.SetColumn(sidebar, 0);
             shell.Children.Add(sidebar);
 
+            SkinStyleKind sk = Ui.CurrentKind;
             Grid mainCol = new Grid();
+            mainCol.RowDefinitions.Add(new RowDefinition { Height = new GridLength(sk == SkinStyleKind.ModernGlass ? 0 : (sk == SkinStyleKind.CyberTerminal ? 2 : (sk == SkinStyleKind.AnimeDiary ? 3 : 4))) });
             mainCol.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             mainCol.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
+            // Panoramic Pixel-Art Harbor & Stage Skyline ONLY in 16-Bit Pixel Stage skin!
+            _stageSkylineLayer = null;
+            _stageLightsLayer = null;
+            if (sk == SkinStyleKind.PixelStage)
+            {
+                Grid stageBackdrop = new Grid
+                {
+                    Height = 176,
+                    VerticalAlignment = VerticalAlignment.Bottom,
+                    IsHitTestVisible = false
+                };
+                Grid.SetRow(stageBackdrop, 2);
+                _stageSkylineLayer = new Border
+                {
+                    Background = MakeTiledStageBrush("stageScene"),
+                    Opacity = 0.92
+                };
+                _stageLightsLayer = new Border
+                {
+                    Background = MakeTiledStageBrush("stageLights"),
+                    Opacity = 0.75
+                };
+                stageBackdrop.Children.Add(_stageSkylineLayer);
+                stageBackdrop.Children.Add(_stageLightsLayer);
+                mainCol.Children.Add(stageBackdrop);
+            }
+            else if (sk == SkinStyleKind.ModernGlass)
+            {
+                // Soft modern ambient top-right radial glow!
+                RadialGradientBrush aura = new RadialGradientBrush(
+                    ThemeManager.WithAlpha(ThemeManager.Current.Primary, (byte)(ThemeManager.Current.IsDark ? 34 : 18)),
+                    Colors.Transparent);
+                aura.RadiusX = 0.65;
+                aura.RadiusY = 0.55;
+                aura.Center = new Point(0.85, 0.08);
+                aura.GradientOrigin = new Point(0.85, 0.08);
+                Border auraLayer = new Border { Background = aura, IsHitTestVisible = false };
+                Grid.SetRow(auraLayer, 2);
+                mainCol.Children.Add(auraLayer);
+            }
+
+            Border strip = new Border();
+            strip.SetResourceReference(Border.BackgroundProperty, "Bd.BandStrip");
+            Grid.SetRow(strip, 0);
+            mainCol.Children.Add(strip);
+
             Border topbar = BuildTopBar();
-            Grid.SetRow(topbar, 0);
+            Grid.SetRow(topbar, 1);
             mainCol.Children.Add(topbar);
 
             Grid contentHost = new Grid();
-            contentHost.Margin = new Thickness(20, 16, 20, 20);
-            RegisterTabView(contentHost, "qqlogin", BuildQqLoginTab());
+            contentHost.Margin = new Thickness(20, 16, 14, 10);
             RegisterTabView(contentHost, "overview", BuildOverviewTab());
+            RegisterTabView(contentHost, "qqlogin", BuildQqLoginTab());
             RegisterTabView(contentHost, "traces", BuildTracesTab());
             RegisterTabView(contentHost, "memory", BuildMemoryTab());
             RegisterTabView(contentHost, "persona", BuildPersonaTab());
             RegisterTabView(contentHost, "settings", BuildSettingsTab());
             RegisterTabView(contentHost, "simulator", BuildSimulatorTab());
-
-            Grid.SetRow(contentHost, 1);
+            Grid.SetRow(contentHost, 2);
             mainCol.Children.Add(contentHost);
 
             Grid.SetColumn(mainCol, 1);
             shell.Children.Add(mainCol);
             root.Children.Add(shell);
 
-            // Floating bottom-right toast notification
-            _toastText = new TextBlock
-            {
-                Foreground = Brushes.White,
-                FontWeight = FontWeights.SemiBold,
-                FontSize = 12.5
-            };
-            _toastBanner = new Border
-            {
-                Background = AuroraPalette.BrushOf(Color.FromRgb(20, 34, 61)),
-                BorderBrush = AuroraPalette.BrushOf(AuroraPalette.AccentCyan),
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(10),
-                Padding = new Thickness(16, 10, 16, 10),
-                Margin = new Thickness(24),
-                HorizontalAlignment = HorizontalAlignment.Right,
-                VerticalAlignment = VerticalAlignment.Bottom,
-                Visibility = Visibility.Collapsed,
-                Child = _toastText
-            };
-            root.Children.Add(_toastBanner);
+            root.Children.Add(BuildToast());
+            root.Children.Add(BuildModal());
 
-            SwitchTab("qqlogin");
+            ApplyUiMode(true);
+            SwitchTab("overview");
             return root;
+        }
+
+        private UIElement BuildStarfield()
+        {
+            Canvas c = new Canvas();
+            c.IsHitTestVisible = false;
+            double[,] stars = new double[,]
+            {
+                { 300, 120, 16 }, { 620, 60, 10 }, { 980, 150, 18 }, { 1180, 420, 12 },
+                { 420, 560, 11 }, { 820, 700, 15 }, { 1100, 760, 10 }, { 560, 330, 8 }
+            };
+            Color[] cols = new Color[] { BandColors.Popipa, BandColors.Hhw, BandColors.Morfonica, BandColors.Pasupare };
+            for (int i = 0; i < stars.GetLength(0); i++)
+            {
+                Path p = Ui.Star(stars[i, 2], ThemeManager.Brush(cols[i % cols.Length]));
+                p.Opacity = 0.16;
+                Canvas.SetLeft(p, stars[i, 0]);
+                Canvas.SetTop(p, stars[i, 1]);
+                c.Children.Add(p);
+            }
+            return c;
         }
 
         private void RegisterTabView(Grid host, string key, UIElement view)
@@ -430,120 +845,331 @@ namespace AntigravityQQStudio
             host.Children.Add(view);
         }
 
-        private Border BuildSidebar()
+        private FrameworkElement BuildSidebar()
         {
+            SkinStyleKind sk = Ui.CurrentKind;
+            Grid wrap = new Grid();
             Border side = new Border
             {
-                Background = AuroraPalette.BrushOf(AuroraPalette.SidebarBg),
-                BorderBrush = AuroraPalette.BrushOf(AuroraPalette.BorderSubtle),
-                BorderThickness = new Thickness(0, 0, 1, 0),
-                Padding = new Thickness(12, 16, 12, 14)
+                Padding = new Thickness(14, 15, 14, 12),
+                BorderThickness = new Thickness(0, 0, sk == SkinStyleKind.PixelStage ? 2 : 1, 0)
             };
+            side.SetResourceReference(Border.BackgroundProperty, "Bd.Sidebar");
+            side.SetResourceReference(Border.BorderBrushProperty, "Bd.Border");
+            wrap.Children.Add(side);
 
             DockPanel dock = new DockPanel { LastChildFill = false };
 
-            // Brand Header
-            StackPanel brandRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(6, 0, 6, 14) };
-            LinearGradientBrush logoGrad = new LinearGradientBrush(AuroraPalette.AccentCyan, AuroraPalette.AccentIndigo, 45.0);
+            // Adaptive Brand Header (distinct across all 4 skin architectures!)
+            StackPanel brandBlock = new StackPanel { Margin = new Thickness(2, 0, 2, 10) };
+            StackPanel brandRow = new StackPanel { Orientation = Orientation.Horizontal };
             Border logoBox = new Border
             {
-                Width = 34,
-                Height = 34,
-                CornerRadius = new CornerRadius(9),
-                Background = logoGrad,
-                Margin = new Thickness(0, 0, 10, 0),
-                Child = new TextBlock
+                Width = 38,
+                Height = 38,
+                CornerRadius = new CornerRadius(sk == SkinStyleKind.AnimeDiary ? 13 : (sk == SkinStyleKind.ModernGlass ? 10 : 0)),
+                BorderThickness = new Thickness(sk == SkinStyleKind.ModernGlass ? 0 : (sk == SkinStyleKind.CyberTerminal ? 1 : 2)),
+                Margin = new Thickness(0, 0, 10, 0)
+            };
+            if (sk == SkinStyleKind.ModernGlass)
+            {
+                logoBox.SetResourceReference(Border.BackgroundProperty, "Bd.PrimaryGrad");
+                logoBox.Child = new TextBlock
                 {
-                    Text = "QQ",
+                    Text = "AQ",
                     Foreground = Brushes.White,
                     FontWeight = FontWeights.Black,
-                    FontSize = 13,
+                    FontSize = 14.5,
                     HorizontalAlignment = HorizontalAlignment.Center,
                     VerticalAlignment = VerticalAlignment.Center
-                }
-            };
+                };
+            }
+            else if (sk == SkinStyleKind.AnimeDiary)
+            {
+                logoBox.Background = ThemeManager.Brush(BandColors.Hex("#FFE0EC"));
+                logoBox.BorderBrush = ThemeManager.Brush(BandColors.Hex("#FF8EB8"));
+                logoBox.Child = new TextBlock
+                {
+                    Text = "♪",
+                    Foreground = ThemeManager.Brush(BandColors.Hex("#FF4D8D")),
+                    FontWeight = FontWeights.Black,
+                    FontSize = 18,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+            }
+            else if (sk == SkinStyleKind.CyberTerminal)
+            {
+                logoBox.SetResourceReference(Border.BackgroundProperty, "Bd.Sidebar2");
+                logoBox.SetResourceReference(Border.BorderBrushProperty, "Bd.Primary");
+                logoBox.Child = new TextBlock
+                {
+                    Text = ">_",
+                    FontFamily = Ui.MonoFont,
+                    Foreground = ThemeManager.Brush(ThemeManager.Current.Primary),
+                    FontWeight = FontWeights.Black,
+                    FontSize = 14,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+            }
+            else
+            {
+                logoBox.SetResourceReference(Border.BackgroundProperty, "Bd.Sidebar2");
+                logoBox.SetResourceReference(Border.BorderBrushProperty, "Bd.Ink");
+                logoBox.Child = PixelArt.Icon("crest", 26, 26);
+            }
             brandRow.Children.Add(logoBox);
 
             StackPanel brandTxt = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-            brandTxt.Children.Add(new TextBlock { Text = "Antigravity QQ", FontWeight = FontWeights.Bold, FontSize = 14, Foreground = Brushes.White });
-            brandTxt.Children.Add(new TextBlock { Text = "Native Windows · Aurora", FontSize = 11, Foreground = AuroraPalette.BrushOf(AuroraPalette.TextMuted) });
+            if (sk == SkinStyleKind.ModernGlass)
+            {
+                brandTxt.Children.Add(Ui.Text("Antigravity QQ", 15, FontWeights.Bold, "Bd.Text"));
+                brandTxt.Children.Add(Ui.Text("Modern Agent Studio", 11, FontWeights.Normal, "Bd.Muted"));
+            }
+            else if (sk == SkinStyleKind.AnimeDiary)
+            {
+                brandTxt.Children.Add(Ui.Text("Anon's QQ Diary", 14.5, FontWeights.Black, "Bd.Primary"));
+                brandTxt.Children.Add(Ui.Text("♡ 千早爱音的元气手账屋", 11, FontWeights.SemiBold, "Bd.Muted"));
+            }
+            else if (sk == SkinStyleKind.CyberTerminal)
+            {
+                brandTxt.Children.Add(Ui.Text("AGY // QQ-NODE", 13.5, FontWeights.Black, "Bd.Primary"));
+                brandTxt.Children.Add(Ui.Text("SYS.MATRIX :: ONLINE", 10, FontWeights.Bold, "Bd.Muted"));
+            }
+            else
+            {
+                TextBlock title = new TextBlock { FontFamily = Ui.MonoFont, FontWeight = FontWeights.Black, FontSize = 14 };
+                System.Windows.Documents.Run r1 = new System.Windows.Documents.Run("ANTIGRAVITY ");
+                r1.SetResourceReference(System.Windows.Documents.TextElement.ForegroundProperty, "Bd.Text");
+                System.Windows.Documents.Run r2 = new System.Windows.Documents.Run("QQ");
+                r2.SetResourceReference(System.Windows.Documents.TextElement.ForegroundProperty, "Bd.Primary");
+                title.Inlines.Add(r1);
+                title.Inlines.Add(r2);
+                brandTxt.Children.Add(title);
+                TextBlock sub = Ui.Text("Starport × MyGO Studio", 10.5, FontWeights.Bold, "Bd.Muted");
+                sub.FontFamily = Ui.MonoFont;
+                brandTxt.Children.Add(sub);
+            }
             brandRow.Children.Add(brandTxt);
-            DockPanel.SetDock(brandRow, Dock.Top);
-            dock.Children.Add(brandRow);
+            brandBlock.Children.Add(brandRow);
 
-            // Nav Items
-            StackPanel navStack = new StackPanel { Margin = new Thickness(0, 4, 0, 0) };
-            AddNavButton(navStack, "qqlogin", "🐧  QQ 账号与登录");
-            AddNavButton(navStack, "overview", "📊  总览与实时事件");
-            AddNavButton(navStack, "traces", "🧠  思考过程与上下文");
-            AddNavButton(navStack, "memory", "🗂️  四层记忆管理");
-            AddNavButton(navStack, "persona", "✨  人格设定工作室");
-            AddNavButton(navStack, "settings", "⚙️  模型与系统配置");
-            AddNavButton(navStack, "simulator", "🧪  上下文沙盒调试");
+            if (sk == SkinStyleKind.PixelStage)
+            {
+                DockPanel metaRow = new DockPanel { Margin = new Thickness(0, 8, 0, 8) };
+                Image lvPlate = PixelArt.Icon("badgeLv999", 84, 15);
+                DockPanel.SetDock(lvPlate, Dock.Right);
+                metaRow.Children.Add(lvPlate);
+                TextBlock stageLbl = Ui.Text("★ KIRA-KIRA STAGE", 10, FontWeights.Bold, "Bd.Muted");
+                stageLbl.FontFamily = Ui.MonoFont;
+                metaRow.Children.Add(stageLbl);
+                brandBlock.Children.Add(metaRow);
+            }
+            else
+            {
+                brandRow.Margin = new Thickness(0, 0, 0, 10);
+            }
+            brandBlock.Children.Add(Ui.DitherDivider(new Thickness(0)));
+            DockPanel.SetDock(brandBlock, Dock.Top);
+            dock.Children.Add(brandBlock);
+
+            // 5-band pixel penlight bar ONLY in 16-Bit Pixel Stage skin!
+            if (sk == SkinStyleKind.PixelStage)
+            {
+                UniformGridCompat pen = new UniformGridCompat(5);
+                pen.Margin = new Thickness(2, 0, 2, 8);
+                Color[] penCols = new Color[] { BandColors.Popipa, BandColors.Hhw, BandColors.Pasupare, BandColors.Morfonica, BandColors.Roselia };
+                for (int i = 0; i < penCols.Length; i++)
+                {
+                    Border pl = new Border
+                    {
+                        Height = 6,
+                        Margin = new Thickness(0, 0, i == 4 ? 0 : 4, 0),
+                        Background = ThemeManager.Brush(penCols[i]),
+                        BorderThickness = new Thickness(1)
+                    };
+                    pl.SetResourceReference(Border.BorderBrushProperty, "Bd.Ink");
+                    pen.AddChild(pl);
+                }
+                DockPanel.SetDock(pen, Dock.Top);
+                dock.Children.Add(pen);
+            }
+
+            // Nav items with crisp 16x16 pixel-art icons & Simple/Detailed dual labels
+            StackPanel navStack = new StackPanel();
+            AddNavButton(navStack, "overview", "运行总览", "总览与实时事件", false);
+            AddNavButton(navStack, "qqlogin", "QQ 扫码与群开关", "QQ 账号与登录", false);
+            AddNavButton(navStack, "traces", "思考过程与上下文", "思考过程与上下文", true);
+            AddNavButton(navStack, "memory", "记忆与好感度", "四层记忆管理", false);
+            AddNavButton(navStack, "persona", "人设与性格", "人格设定工作室", false);
+            AddNavButton(navStack, "settings", "常用设置", "QQ 与系统配置", false);
+            AddNavButton(navStack, "simulator", "上下文沙盒调试", "上下文沙盒调试", true);
             DockPanel.SetDock(navStack, Dock.Top);
             dock.Children.Add(navStack);
 
-            // Footer Status Pills
-            StackPanel footer = new StackPanel { Margin = new Thickness(2, 12, 2, 0) };
+            // Footer: Bayer Dither + Live Animated 8-Frame Chihaya Anon (千早爱音) Pixel Mascot + Status Gauges!
+            StackPanel footer = new StackPanel { Margin = new Thickness(0, 10, 0, 0) };
+            footer.Children.Add(Ui.DitherDivider(new Thickness(0, 0, 0, 6)));
+
+            DockPanel mascotStage = new DockPanel { Margin = new Thickness(2, 0, 2, 4) };
+            _chibiSpriteImg = new Image
+            {
+                Width = 64,
+                Height = 64,
+                Stretch = Stretch.Uniform,
+                SnapsToDevicePixels = true,
+                Source = PixelArt.Decode(PixelArt.ChibiFrames[0])
+            };
+            RenderOptions.SetBitmapScalingMode(_chibiSpriteImg, BitmapScalingMode.NearestNeighbor);
+            DockPanel.SetDock(_chibiSpriteImg, Dock.Right);
+            mascotStage.Children.Add(_chibiSpriteImg);
+
+            StackPanel cap = new StackPanel { VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(2, 0, 0, 4) };
+            if (sk == SkinStyleKind.PixelStage)
+            {
+                Image anonPlate = PixelArt.Icon("badgeAnon", 82, 14);
+                anonPlate.HorizontalAlignment = HorizontalAlignment.Left;
+                anonPlate.Margin = new Thickness(0, 0, 0, 3);
+                cap.Children.Add(anonPlate);
+            }
+            else if (sk == SkinStyleKind.AnimeDiary)
+            {
+                Border tag = Ui.Chip("♡ ANON TOKYO", ThemeManager.Current.Primary);
+                tag.HorizontalAlignment = HorizontalAlignment.Left;
+                cap.Children.Add(tag);
+            }
+            else if (sk == SkinStyleKind.CyberTerminal)
+            {
+                cap.Children.Add(Ui.Text("[UNIT::ANON-01]", 9.5, FontWeights.Bold, "Bd.Info"));
+            }
+            TextBlock cap1 = Ui.Text("千早爱音 · Gt.", 11.5, FontWeights.Bold, "Bd.Primary");
+            cap.Children.Add(cap1);
+            TextBlock cap2 = Ui.Text("MyGO!!!!! · 点我互动", 9.5, FontWeights.SemiBold, "Bd.Muted");
+            if (sk == SkinStyleKind.PixelStage || sk == SkinStyleKind.CyberTerminal) cap2.FontFamily = Ui.MonoFont;
+            cap.Children.Add(cap2);
+            mascotStage.Children.Add(cap);
+
+            Border mascotHit = new Border
+            {
+                Background = Brushes.Transparent,
+                Cursor = Cursors.Hand,
+                ToolTip = "千早爱音 (Chihaya Anon) · 点击互动 ♪",
+                Child = mascotStage
+            };
+            mascotHit.MouseLeftButtonUp += delegate { PokeAnon(); };
+            footer.Children.Add(mascotHit);
+
             footer.Children.Add(MakeStatusPill(out _dotQq, out _lblQq, "QQ 待检测"));
             footer.Children.Add(MakeStatusPill(out _dotWs, out _lblWs, "OneBot 等待连接"));
-            footer.Children.Add(MakeStatusPill(out _dotModel, out _lblModel, "gemini-helium-low"));
+            footer.Children.Add(ProOnly(MakeStatusPill(out _dotModel, out _lblModel, "gemini-helium-low")));
             DockPanel.SetDock(footer, Dock.Bottom);
             dock.Children.Add(footer);
 
             side.Child = dock;
-            return side;
+            return wrap;
         }
 
-        private Border MakeStatusPill(out Border dot, out TextBlock label, string text)
+        private Border MakeStatusPill(out Ellipse dot, out TextBlock label, string text)
         {
-            dot = new Border
-            {
-                Width = 8,
-                Height = 8,
-                CornerRadius = new CornerRadius(4),
-                Background = AuroraPalette.BrushOf(AuroraPalette.AccentAmber),
-                Margin = new Thickness(0, 0, 7, 0),
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            label = new TextBlock
-            {
-                Text = text,
-                FontSize = 11.5,
-                Foreground = AuroraPalette.BrushOf(AuroraPalette.TextMuted),
-                VerticalAlignment = VerticalAlignment.Center,
-                TextTrimming = TextTrimming.CharacterEllipsis
-            };
+            SkinStyleKind sk = Ui.CurrentKind;
+            dot = Ui.Dot(ThemeManager.Current.Warn, 8);
+            dot.Margin = new Thickness(0, 0, 8, 0);
+            label = Ui.Text(text, 11, FontWeights.SemiBold, "Bd.Text");
+            if (sk == SkinStyleKind.PixelStage || sk == SkinStyleKind.CyberTerminal) label.FontFamily = Ui.MonoFont;
+            label.TextWrapping = TextWrapping.NoWrap;
+            label.TextTrimming = TextTrimming.CharacterEllipsis;
             StackPanel sp = new StackPanel { Orientation = Orientation.Horizontal };
             sp.Children.Add(dot);
             sp.Children.Add(label);
-
-            return new Border
+            Border b = new Border
             {
-                Background = AuroraPalette.BrushOf(AuroraPalette.CardAltBg),
-                BorderBrush = AuroraPalette.BrushOf(AuroraPalette.BorderSubtle),
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(12),
+                CornerRadius = new CornerRadius(sk == SkinStyleKind.AnimeDiary ? 12 : (sk == SkinStyleKind.ModernGlass ? 8 : 0)),
                 Padding = new Thickness(10, 5, 10, 5),
                 Margin = new Thickness(0, 5, 0, 0),
+                SnapsToDevicePixels = true,
                 Child = sp
             };
+            b.SetResourceReference(Border.BackgroundProperty, sk == SkinStyleKind.ModernGlass ? "Bd.Sidebar2" : "Bd.BarTrack");
+            b.SetResourceReference(Border.BorderBrushProperty, "Bd.Border");
+            return b;
         }
 
-        private void AddNavButton(StackPanel parent, string key, string title)
+        private static void SetDot(Ellipse dot, string tone)
         {
-            Button btn = new Button
+            if (dot == null) return;
+            Color c = Ui.Tone(tone);
+            dot.Fill = ThemeManager.Brush(c);
+            dot.Effect = tone == "good" ? new DropShadowEffect { BlurRadius = 8, ShadowDepth = 0, Color = c, Opacity = 0.9 } : null;
+        }
+
+        private void AddNavButton(StackPanel parent, string key, string simpleTitle, string proTitle, bool proOnly)
+        {
+            SkinStyleKind sk = Ui.CurrentKind;
+            Button btn = new Button();
+            btn.Style = Ui.StyleOf("Bd.NavButton");
+            Grid content = new Grid();
+            content.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            content.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            content.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            Border bandBar = new Border
             {
-                Content = title,
-                HorizontalContentAlignment = HorizontalAlignment.Left,
-                Padding = new Thickness(12, 9, 12, 9),
-                Margin = new Thickness(0, 2, 0, 2),
-                BorderThickness = new Thickness(1),
-                Cursor = System.Windows.Input.Cursors.Hand,
-                FontSize = 13
+                Width = sk == SkinStyleKind.ModernGlass ? 3 : 4,
+                Height = sk == SkinStyleKind.ModernGlass ? 16 : 20,
+                CornerRadius = new CornerRadius(sk == SkinStyleKind.ModernGlass || sk == SkinStyleKind.AnimeDiary ? 2 : 0),
+                Margin = new Thickness(-4, -2, 8, -2),
+                Background = ThemeManager.Brush(BandColors.ForTab(key))
             };
+            content.Children.Add(bandBar);
+
+            if (sk == SkinStyleKind.PixelStage)
+            {
+                Image ico = PixelArt.Icon(BandColors.IconForTab(key), 16, 16);
+                ico.Margin = new Thickness(0, 0, 9, 0);
+                Grid.SetColumn(ico, 1);
+                content.Children.Add(ico);
+            }
+            else
+            {
+                TextBlock gl = new TextBlock
+                {
+                    Text = Ui.GlyphForIcon(BandColors.IconForTab(key)),
+                    FontFamily = sk == SkinStyleKind.CyberTerminal ? Ui.MonoFont : Ui.SansFont,
+                    FontSize = sk == SkinStyleKind.CyberTerminal ? 11.5 : 13,
+                    Foreground = ThemeManager.Brush(BandColors.ForTab(key)),
+                    Margin = new Thickness(0, 0, 9, 0),
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                Grid.SetColumn(gl, 1);
+                content.Children.Add(gl);
+            }
+
+            TextBlock lbl = Ui.Text(_isSimpleMode ? simpleTitle : proTitle, 12.5, sk == SkinStyleKind.ModernGlass ? FontWeights.SemiBold : FontWeights.Bold, "Bd.Text");
+            lbl.TextWrapping = TextWrapping.NoWrap;
+            RegisterDualText(lbl, simpleTitle, proTitle);
+            Grid.SetColumn(lbl, 2);
+            content.Children.Add(lbl);
+
+            TextBlock arr = new TextBlock
+            {
+                Text = sk == SkinStyleKind.ModernGlass ? "•" : (sk == SkinStyleKind.AnimeDiary ? "♡" : "▶"),
+                FontFamily = Ui.MonoFont,
+                FontSize = 10,
+                Foreground = ThemeManager.Brush(BandColors.ForTab(key)),
+                VerticalAlignment = VerticalAlignment.Center,
+                Visibility = Visibility.Collapsed
+            };
+            Grid.SetColumn(arr, 3);
+            content.Children.Add(arr);
+
+            btn.Content = content;
             btn.Click += delegate { SwitchTab(key); };
+            if (proOnly) ProOnly(btn);
             _navButtons[key] = btn;
+            _navLabels[key] = lbl;
+            _navArrows[key] = arr;
             parent.Children.Add(btn);
         }
 
@@ -557,22 +1183,29 @@ namespace AntigravityQQStudio
             foreach (KeyValuePair<string, Button> kv in _navButtons)
             {
                 bool active = (kv.Key == key);
-                kv.Value.Background = active
-                    ? AuroraPalette.BrushOf(Color.FromArgb(38, 56, 189, 248))
-                    : Brushes.Transparent;
-                kv.Value.BorderBrush = active
-                    ? AuroraPalette.BrushOf(Color.FromArgb(95, 56, 189, 248))
-                    : Brushes.Transparent;
-                kv.Value.Foreground = active
-                    ? AuroraPalette.BrushOf(AuroraPalette.AccentCyan)
-                    : AuroraPalette.BrushOf(AuroraPalette.TextMuted);
-                kv.Value.FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal;
+                if (active)
+                {
+                    kv.Value.SetResourceReference(Control.BackgroundProperty, "Bd.Popover");
+                    kv.Value.Tag = "active";
+                    _navLabels[kv.Key].SetResourceReference(TextBlock.ForegroundProperty, "Bd.Text");
+                }
+                else
+                {
+                    kv.Value.Background = Ui.CurrentKind == SkinStyleKind.PixelStage ? (Brush)FindResource("Bd.Sidebar2") : Brushes.Transparent;
+                    kv.Value.Tag = "idle";
+                    _navLabels[kv.Key].SetResourceReference(TextBlock.ForegroundProperty, "Bd.Text");
+                }
+                if (_navArrows.ContainsKey(kv.Key))
+                {
+                    _navArrows[kv.Key].Visibility = active ? Visibility.Visible : Visibility.Collapsed;
+                }
             }
-            if (key == "overview") { var _ = RefreshLiveStatusAsync(false); }
-            else if (key == "traces") { var _ = LoadTracesAsync(); }
-            else if (key == "memory") { var _ = LoadMemoryOverviewAsync(); }
-            else if (key == "persona") { var _ = LoadPersonaAsync(); }
-            else if (key == "settings") { var _ = LoadConfigAsync(); }
+            if (key == "overview") Fire(RefreshLiveStatusAsync(false));
+            else if (key == "qqlogin") Fire(RefreshNtqqAsync());
+            else if (key == "traces") Fire(LoadTracesAsync());
+            else if (key == "memory") Fire(LoadMemoryOverviewAsync(false));
+            else if (key == "persona") Fire(LoadPersonaAsync());
+            else if (key == "settings") Fire(LoadConfigAsync());
         }
 
         private string GetSelectedChatKey()
@@ -600,30 +1233,26 @@ namespace AntigravityQQStudio
         {
             Border bar = new Border
             {
-                Background = AuroraPalette.BrushOf(AuroraPalette.TopbarBg),
-                BorderBrush = AuroraPalette.BrushOf(AuroraPalette.BorderSubtle),
-                BorderThickness = new Thickness(0, 0, 0, 1),
-                Padding = new Thickness(20, 11, 20, 11)
+                BorderThickness = new Thickness(0, 0, 0, 2),
+                Padding = new Thickness(18, 9, 16, 9)
             };
+            bar.SetResourceReference(Border.BackgroundProperty, "Bd.Sidebar");
+            bar.SetResourceReference(Border.BorderBrushProperty, "Bd.Border");
 
-            DockPanel dock = new DockPanel();
+            Grid g = new Grid();
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            StackPanel left = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            left.Children.Add(new TextBlock
-            {
-                Text = "当前会话：",
-                Foreground = AuroraPalette.BrushOf(AuroraPalette.TextMuted),
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(0, 0, 6, 0)
-            });
-            _chatKeyBox = new ComboBox
-            {
-                Width = 215,
-                IsEditable = true,
-                Text = "group:123456789",
-                FontSize = 12.5,
-                Padding = new Thickness(7, 4, 7, 4)
-            };
+            WrapPanel left = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
+            TextBlock ckLbl = Ui.Text(_isSimpleMode ? "当前会话" : "SESSION", 11.5, FontWeights.Black, "Bd.Muted");
+            ckLbl.FontFamily = Ui.MonoFont;
+            ckLbl.Margin = new Thickness(0, 0, 7, 0);
+            RegisterDualText(ckLbl, "当前会话", "SESSION");
+            left.Children.Add(ckLbl);
+            _chatKeyBox = Ui.Combo(178, true, null);
+            _chatKeyBox.FontFamily = Ui.MonoFont;
+            _chatKeyBox.Text = "group:123456789";
+            _chatKeyBox.Margin = new Thickness(0, 2, 6, 2);
             _chatKeyBox.SelectionChanged += async delegate
             {
                 if (_suppressChatKeyChange || _chatKeyBox.SelectedItem == null) return;
@@ -632,1501 +1261,168 @@ namespace AntigravityQQStudio
                 _suppressChatKeyChange = false;
                 await RefreshAllTabsAsync();
             };
+            _chatKeyBox.KeyUp += async delegate(object s, KeyEventArgs e)
+            {
+                if (e.Key == Key.Enter) await RefreshAllTabsAsync();
+            };
             left.Children.Add(_chatKeyBox);
 
-            Button refreshBtn = MakeButton("刷新数据", false);
-            refreshBtn.Margin = new Thickness(8, 0, 0, 0);
+            Button refreshBtn = Ui.IconBtn("refresh", "刷新", null);
+            refreshBtn.Padding = new Thickness(10, 5, 10, 5);
+            refreshBtn.Margin = new Thickness(0, 2, 6, 2);
+            refreshBtn.ToolTip = "刷新所有面板状态与记忆数据";
             refreshBtn.Click += async delegate { await RefreshAllTabsAsync(); };
             left.Children.Add(refreshBtn);
 
-            Button checkBtn = MakeButton("🩺 一键自检", false);
-            checkBtn.Margin = new Thickness(8, 0, 0, 0);
+            Button checkBtn = DualIconBtn("shield", "体检修复", "自检", null);
+            checkBtn.Padding = new Thickness(10, 5, 10, 5);
+            checkBtn.Margin = new Thickness(0, 2, 6, 2);
+            checkBtn.ToolTip = "执行全链路主动体检并自动修复离线服务";
             checkBtn.Click += async delegate { await RunManualSelfCheckAsync(); };
             left.Children.Add(checkBtn);
-            DockPanel.SetDock(left, Dock.Left);
-            dock.Children.Add(left);
 
-            StackPanel right = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
-            Button webBtn = MakeButton("🌐 浏览器 WebUI", false);
-            webBtn.Margin = new Thickness(0, 0, 8, 0);
+            _topMuteBtn = Ui.IconBtn("mute", "静音", null);
+            _topMuteBtn.Padding = new Thickness(10, 5, 10, 5);
+            _topMuteBtn.Margin = new Thickness(0, 2, 6, 2);
+            _topMuteBtn.ToolTip = "一键切换全局聊天静音 (30 分钟)";
+            _topMuteBtn.Click += async delegate { await ToggleGlobalMuteAsync(); };
+            left.Children.Add(_topMuteBtn);
+            g.Children.Add(left);
+
+            StackPanel right = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+
+            // One-click Simple / Detailed (简洁 / 详细) UI Mode Toggle Button!
+            StackPanel modeContent = new StackPanel { Orientation = Orientation.Horizontal };
+            _uiModeIcon = PixelArt.Icon(_isSimpleMode ? "modeSimple" : "modePro", 14, 14);
+            _uiModeIcon.Margin = new Thickness(0, 0, 6, 0);
+            _uiModeIcon.VerticalAlignment = VerticalAlignment.Center;
+            modeContent.Children.Add(_uiModeIcon);
+            _uiModeLabel = new TextBlock { Text = _isSimpleMode ? "简洁模式" : "详细模式", VerticalAlignment = VerticalAlignment.Center };
+            modeContent.Children.Add(_uiModeLabel);
+            _uiModeBtn = Ui.Btn("", null);
+            _uiModeBtn.Content = modeContent;
+            _uiModeBtn.Padding = new Thickness(10, 5, 10, 5);
+            _uiModeBtn.Margin = new Thickness(0, 0, 6, 0);
+            _uiModeBtn.Click += delegate { ToggleUiMode(); };
+            right.Children.Add(_uiModeBtn);
+
+            Button sleepBtn = Ui.IconBtn("moon", "睡眠整理", null);
+            sleepBtn.Padding = new Thickness(10, 5, 10, 5);
+            sleepBtn.Margin = new Thickness(0, 0, 6, 0);
+            sleepBtn.ToolTip = "立即触发后台睡眠时间记忆整理与事实提炼";
+            sleepBtn.Click += async delegate { await TriggerConsolidateAsync(); };
+            right.Children.Add(ProOnly(sleepBtn));
+
+            _themeBtn = Ui.Btn("🎨 " + ThemeManager.CurrentSkinLabel() + " ▾", null);
+            _themeBtn.Padding = new Thickness(10, 5, 10, 5);
+            _themeBtn.Margin = new Thickness(0, 0, 6, 0);
+            _themeBtn.Click += delegate { OpenSkinPickerMenu(); };
+            _themeBtn.MouseRightButtonUp += delegate { CycleTheme(); };
+            right.Children.Add(_themeBtn);
+
+            Button webBtn = Ui.IconBtn("globe", "WebUI", null);
+            webBtn.Padding = new Thickness(10, 5, 10, 5);
+            webBtn.Margin = new Thickness(0, 0, 6, 0);
+            webBtn.ToolTip = "在浏览器打开完整管理控台 WebUI";
             webBtn.Click += delegate { OpenBrowserWebUi(); };
             right.Children.Add(webBtn);
 
-            Button sleepBtn = MakeButton("🌙 立即睡眠整理", false);
-            sleepBtn.Margin = new Thickness(0, 0, 8, 0);
-            sleepBtn.Click += async delegate { await TriggerConsolidateAsync(); };
-            right.Children.Add(sleepBtn);
-
-            Button personaBtn = MakeButton("✨ 编辑人格", true);
+            Button personaBtn = DualIconBtn("pen", "修改人设", "编辑人格", "primary");
+            personaBtn.Padding = new Thickness(11, 5, 11, 5);
+            personaBtn.Margin = new Thickness(0);
             personaBtn.Click += delegate { SwitchTab("persona"); };
             right.Children.Add(personaBtn);
+            Grid.SetColumn(right, 1);
+            g.Children.Add(right);
 
-            DockPanel.SetDock(right, Dock.Right);
-            dock.Children.Add(right);
-
-            bar.Child = dock;
+            bar.Child = g;
+            UpdateThemeButton();
+            UpdateUiModeButtonVisual();
             return bar;
         }
 
-        private Border MakeCard(string title, UIElement body)
+        private UIElement BuildToast()
         {
-            StackPanel sp = new StackPanel();
-            if (!string.IsNullOrEmpty(title))
+            _toastText = Ui.Text("", 12.5, FontWeights.Bold, "Bd.Text");
+            _toastText.MaxWidth = 460;
+            StackPanel sp = new StackPanel { Orientation = Orientation.Horizontal };
+            Image star = PixelArt.Icon("star", 15, 15);
+            star.Margin = new Thickness(0, 0, 8, 0);
+            sp.Children.Add(star);
+            sp.Children.Add(_toastText);
+
+            Grid framed = Ui.PixelFrame(sp, BandColors.Popipa, BandColors.Hhw, "Bd.Popover", new Thickness(12, 9, 14, 9));
+            _toastBanner = new Border
             {
-                sp.Children.Add(new TextBlock
-                {
-                    Text = title,
-                    Foreground = AuroraPalette.BrushOf(AuroraPalette.AccentTeal),
-                    FontWeight = FontWeights.Bold,
-                    FontSize = 13.5,
-                    Margin = new Thickness(0, 0, 0, 10)
-                });
-            }
-            sp.Children.Add(body);
-            return new Border
-            {
-                Background = AuroraPalette.BrushOf(AuroraPalette.CardBg),
-                BorderBrush = AuroraPalette.BrushOf(AuroraPalette.BorderSubtle),
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(13),
-                Padding = new Thickness(16),
-                Margin = new Thickness(0, 0, 0, 14),
-                Child = sp
+                Margin = new Thickness(24),
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Visibility = Visibility.Collapsed,
+                Child = framed
             };
+            return _toastBanner;
         }
 
-        private TextBox MakeInputBox(string initial, double width)
+        private UIElement BuildModal()
         {
-            TextBox tb = new TextBox
+            _modalLayer = new Grid { Visibility = Visibility.Collapsed, Background = new SolidColorBrush(Color.FromArgb(165, 6, 7, 18)) };
+            _modalLayer.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
             {
-                Text = initial ?? "",
-                Background = AuroraPalette.BrushOf(AuroraPalette.InputBg),
-                Foreground = AuroraPalette.BrushOf(AuroraPalette.TextPrimary),
-                CaretBrush = Brushes.White,
-                BorderBrush = AuroraPalette.BrushOf(AuroraPalette.BorderSubtle),
-                BorderThickness = new Thickness(1),
-                Padding = new Thickness(9, 6, 9, 6),
-                FontSize = 12.5
+                if (e.OriginalSource == _modalLayer) CloseModal(false);
             };
-            if (width > 0) tb.Width = width;
-            return tb;
+            _modalLayer.KeyUp += delegate(object s, KeyEventArgs e)
+            {
+                if (e.Key == Key.Escape) CloseModal(false);
+            };
+
+            StackPanel body = new StackPanel { Width = 380 };
+            _modalTitle = Ui.Text("确认操作", 15, FontWeights.Black, "Bd.Text");
+            _modalTitle.HorizontalAlignment = HorizontalAlignment.Center;
+            _modalTitle.TextAlignment = TextAlignment.Center;
+            _modalTitle.Margin = new Thickness(0, 2, 0, 8);
+            body.Children.Add(_modalTitle);
+            body.Children.Add(Ui.DitherDivider(new Thickness(0, 0, 0, 10)));
+            _modalMsg = Ui.Text("", 12.5, FontWeights.SemiBold, "Bd.Muted");
+            _modalMsg.TextAlignment = TextAlignment.Center;
+            _modalMsg.Margin = new Thickness(0, 0, 0, 16);
+            body.Children.Add(_modalMsg);
+            StackPanel btns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center };
+            Button cancel = Ui.Btn("再想想", null);
+            cancel.Click += delegate { CloseModal(false); };
+            btns.Children.Add(cancel);
+            _modalOk = Ui.Btn("确定", "primary");
+            _modalOk.Margin = new Thickness(0);
+            _modalOk.Click += delegate { CloseModal(true); };
+            btns.Children.Add(_modalOk);
+            body.Children.Add(btns);
+
+            Grid holder = Ui.PixelFrame(body, BandColors.Roselia, BandColors.Popipa, "Bd.Card", new Thickness(20, 16, 20, 16));
+            holder.HorizontalAlignment = HorizontalAlignment.Center;
+            holder.VerticalAlignment = VerticalAlignment.Center;
+            _modalLayer.Children.Add(holder);
+            return _modalLayer;
         }
 
-        private TextBox MakeMultilineBox(double minHeight, bool readOnly)
-        {
-            return new TextBox
-            {
-                MinHeight = minHeight,
-                AcceptsReturn = true,
-                TextWrapping = TextWrapping.Wrap,
-                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                IsReadOnly = readOnly,
-                FontFamily = new FontFamily("Consolas, Microsoft YaHei UI"),
-                FontSize = 12,
-                Background = AuroraPalette.BrushOf(AuroraPalette.InputBg),
-                Foreground = AuroraPalette.BrushOf(AuroraPalette.TextPrimary),
-                CaretBrush = Brushes.White,
-                BorderBrush = AuroraPalette.BrushOf(AuroraPalette.BorderSubtle),
-                BorderThickness = new Thickness(1),
-                Padding = new Thickness(10, 8, 10, 8)
-            };
-        }
-
-        private Button MakeButton(string text, bool primary)
-        {
-            Brush bg = primary
-                ? (Brush)new LinearGradientBrush(Color.FromRgb(14, 165, 233), Color.FromRgb(99, 102, 241), 0.0)
-                : AuroraPalette.BrushOf(AuroraPalette.CardAltBg);
-            return new Button
-            {
-                Content = text,
-                Background = bg,
-                Foreground = Brushes.White,
-                BorderBrush = primary ? Brushes.Transparent : AuroraPalette.BrushOf(AuroraPalette.BorderSubtle),
-                BorderThickness = new Thickness(1),
-                Padding = new Thickness(13, 7, 13, 7),
-                FontWeight = FontWeights.SemiBold,
-                FontSize = 12.5,
-                Cursor = System.Windows.Input.Cursors.Hand
-            };
-        }
-
-        // ==================== TAB 1: QQ LOGIN ====================
-        private UIElement BuildQqLoginTab()
-        {
-            ScrollViewer sv = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
-            Grid grid = new Grid();
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(390) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-            // Left QR Hero Card
-            StackPanel leftStack = new StackPanel();
-            DockPanel hdr = new DockPanel { Margin = new Thickness(0, 0, 0, 12) };
-            _qrStateBadge = new TextBlock
-            {
-                Text = "检测中",
-                Foreground = AuroraPalette.BrushOf(AuroraPalette.AccentAmber),
-                FontWeight = FontWeights.Bold,
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            DockPanel.SetDock(_qrStateBadge, Dock.Right);
-            hdr.Children.Add(_qrStateBadge);
-            hdr.Children.Add(new TextBlock
-            {
-                Text = "Windows 原生无头 QQ 扫码登录",
-                FontSize = 15,
-                FontWeight = FontWeights.Bold,
-                Foreground = Brushes.White
-            });
-            leftStack.Children.Add(hdr);
-
-            leftStack.Children.Add(new TextBlock
-            {
-                Text = "直连官方 Windows QQNT wrapper.node · 零 Docker · 免云端签名服",
-                FontSize = 11.5,
-                TextWrapping = TextWrapping.Wrap,
-                Foreground = AuroraPalette.BrushOf(AuroraPalette.TextMuted),
-                Margin = new Thickness(0, 0, 0, 14)
-            });
-
-            Grid qrBoxGrid = new Grid { Width = 236, Height = 236 };
-            _qrImage = new Image { Width = 216, Height = 216, Stretch = Stretch.Uniform };
-            RenderOptions.SetBitmapScalingMode(_qrImage, BitmapScalingMode.NearestNeighbor);
-            _qrPlaceholder = new TextBlock
-            {
-                Text = "点击下方「获取 / 刷新二维码」\n启动 Windows 无头 QQ 内核",
-                Foreground = AuroraPalette.BrushOf(Color.FromRgb(65, 75, 95)),
-                TextAlignment = TextAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                FontSize = 12.5
-            };
-            qrBoxGrid.Children.Add(_qrPlaceholder);
-            qrBoxGrid.Children.Add(_qrImage);
-
-            Border qrWhiteFrame = new Border
-            {
-                Width = 244,
-                Height = 244,
-                CornerRadius = new CornerRadius(16),
-                Background = Brushes.White,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                Margin = new Thickness(0, 4, 0, 12),
-                Child = qrBoxGrid
-            };
-            leftStack.Children.Add(qrWhiteFrame);
-
-            _qrHintText = new TextBlock
-            {
-                Text = "正在检测本地 127.0.0.1:3191 守护进程...",
-                Foreground = AuroraPalette.BrushOf(AuroraPalette.TextMuted),
-                TextAlignment = TextAlignment.Center,
-                TextWrapping = TextWrapping.Wrap,
-                FontSize = 12,
-                Margin = new Thickness(0, 0, 0, 14)
-            };
-            leftStack.Children.Add(_qrHintText);
-
-            WrapPanel btnRow = new WrapPanel { HorizontalAlignment = HorizontalAlignment.Center };
-            Button qrBtn = MakeButton("获取 / 刷新二维码", true);
-            qrBtn.Margin = new Thickness(4);
-            qrBtn.Click += async delegate { await RequestQrCodeAsync(); };
-            btnRow.Children.Add(qrBtn);
-
-            Button restartBtn = MakeButton("重启内核", false);
-            restartBtn.Margin = new Thickness(4);
-            restartBtn.Click += async delegate { await PostNtqqActionAsync("/api/ntqq/restart", "正在重启无头 QQ 内核..."); };
-            btnRow.Children.Add(restartBtn);
-
-            Button stopBtn = MakeButton("停止", false);
-            stopBtn.Margin = new Thickness(4);
-            stopBtn.Click += async delegate { await PostNtqqActionAsync("/api/ntqq/stop", "已停止无头 QQ 内核"); };
-            btnRow.Children.Add(stopBtn);
-            leftStack.Children.Add(btnRow);
-
-            Border leftCard = MakeCard(null, leftStack);
-            Grid.SetColumn(leftCard, 0);
-            grid.Children.Add(leftCard);
-
-            // Right Account & Logs Card
-            StackPanel rightStack = new StackPanel();
-            _qqAccountSummary = new TextBlock
-            {
-                Text = "当前连接摘要：等待读取...",
-                Foreground = AuroraPalette.BrushOf(AuroraPalette.TextPrimary),
-                TextWrapping = TextWrapping.Wrap,
-                LineHeight = 20
-            };
-            WrapPanel setupActions = new WrapPanel { Margin = new Thickness(0, 10, 0, 0) };
-            Button refreshNtBtn = MakeButton("刷新协议连接状态", false);
-            refreshNtBtn.Margin = new Thickness(0, 0, 8, 0);
-            refreshNtBtn.Click += async delegate
-            {
-                await RefreshLiveStatusAsync(true);
-            };
-            setupActions.Children.Add(refreshNtBtn);
-
-            Button startGwBtn = MakeButton("检查 / 启动本地 Gateway", false);
-            startGwBtn.Click += async delegate
-            {
-                bool gwOk = await _client.CheckHealthAsync(_client.GatewayBase);
-                if (gwOk)
-                {
-                    await RefreshLiveStatusAsync(true);
-                    ShowToast("本地 Gateway 已在线且运行正常 (" + _client.GatewayBase + ")");
-                    return;
-                }
-                if (_client.ReadConfiguredRuntimeMode() == "antigravity")
-                {
-                    ShowToast("Antigravity 模式下 Gateway 需在 Antigravity 内运行（请保持 Antigravity 开启并启用 QQ Agent 插件）");
-                    return;
-                }
-                _client.SpawnDetachedNode("src/gateway/cli.mjs", "start");
-                await Task.Delay(900);
-                await RefreshLiveStatusAsync(true);
-            };
-            setupActions.Children.Add(startGwBtn);
-
-            StackPanel acctBody = new StackPanel();
-            acctBody.Children.Add(_qqAccountSummary);
-            acctBody.Children.Add(setupActions);
-            rightStack.Children.Add(MakeCard("Windows 原生自研无头 NTQQ 协议内核 (win-ntqq · 自研反向 WS)", acctBody));
-
-            _ntqqLogsBox = MakeMultilineBox(280, true);
-            rightStack.Children.Add(MakeCard("无头 QQ 内核实时日志", _ntqqLogsBox));
-
-            Grid.SetColumn(rightStack, 2);
-            grid.Children.Add(rightStack);
-
-            sv.Content = grid;
-            return sv;
-        }
-
-        // ==================== TAB 2: OVERVIEW ====================
-        private UIElement BuildOverviewTab()
-        {
-            ScrollViewer sv = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
-            StackPanel sp = new StackPanel();
-
-            string[] kpiLabels = new string[]
-            {
-                "有效长期记忆 (Tier-2/3)",
-                "历史替代事实 (Graphiti)",
-                "已画像活跃成员",
-                "累计消息 / 待睡眠整理",
-                "平均每轮 Prompt Tokens",
-                "前缀缓存命中率"
-            };
-            UniformGridCompat kpiGrid = new UniformGridCompat(3);
-            for (int i = 0; i < 6; i++)
-            {
-                TextBlock valBlock = new TextBlock
-                {
-                    Text = "-",
-                    FontSize = 22,
-                    FontWeight = FontWeights.Bold,
-                    Foreground = Brushes.White
-                };
-                _kpiValues[i] = valBlock;
-                StackPanel cell = new StackPanel();
-                cell.Children.Add(valBlock);
-                cell.Children.Add(new TextBlock
-                {
-                    Text = kpiLabels[i],
-                    FontSize = 11.5,
-                    Foreground = AuroraPalette.BrushOf(AuroraPalette.TextMuted),
-                    Margin = new Thickness(0, 4, 0, 0)
-                });
-                Border card = new Border
-                {
-                    Background = AuroraPalette.BrushOf(AuroraPalette.CardBg),
-                    BorderBrush = AuroraPalette.BrushOf(AuroraPalette.BorderSubtle),
-                    BorderThickness = new Thickness(1),
-                    CornerRadius = new CornerRadius(12),
-                    Padding = new Thickness(14, 12, 14, 12),
-                    Margin = new Thickness(0, 0, 10, 10),
-                    Child = cell
-                };
-                kpiGrid.AddChild(card);
-            }
-            sp.Children.Add(kpiGrid);
-
-            WrapPanel opsBar = new WrapPanel { Margin = new Thickness(0, 2, 0, 12) };
-            Button selfCheckBtn = MakeButton("🩺 立即全链路自检并自动修复", true);
-            selfCheckBtn.Margin = new Thickness(0, 0, 8, 0);
-            selfCheckBtn.Click += async delegate { await RunManualSelfCheckAsync(); };
-            opsBar.Children.Add(selfCheckBtn);
-
-            _muteToggleBtn = MakeButton("🔇 一键全局静音 30 分钟", false);
-            _muteToggleBtn.Margin = new Thickness(0, 0, 8, 0);
-            _muteToggleBtn.Click += async delegate { await ToggleGlobalMuteAsync(); };
-            opsBar.Children.Add(_muteToggleBtn);
-
-            Button reloadBtn = MakeButton("🔄 刷新诊断快照", false);
-            reloadBtn.Click += async delegate { await RefreshAllTabsAsync(); };
-            opsBar.Children.Add(reloadBtn);
-            sp.Children.Add(opsBar);
-
-            _selfCheckBox = MakeMultilineBox(150, true);
-            _selfCheckBox.Text = "(每 60 秒后台自动巡检 0 Token · 点击上方「🩺 一键自检」可立即探活并自动修复)";
-            sp.Children.Add(MakeCard("🩺 全链路主动自检与自愈巡检 (QQ 协议 / MSF / 反向 WS / AI 引擎 / 白名单)", _selfCheckBox));
-
-            _liveEventsBox = MakeMultilineBox(180, true);
-            sp.Children.Add(MakeCard("⚡ 实时消息收发与模型唤醒事件流", _liveEventsBox));
-
-            _diagJsonBox = MakeMultilineBox(260, true);
-            sp.Children.Add(MakeCard("Gateway 运行与记忆引擎实时快照 (/api/status)", _diagJsonBox));
-
-            sv.Content = sp;
-            return sv;
-        }
-
-        // ==================== TAB 3: TRACES ====================
-        private UIElement BuildTracesTab()
-        {
-            Grid g = new Grid();
-            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(320) });
-            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(14) });
-            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-            DockPanel leftDock = new DockPanel();
-            StackPanel leftTop = new StackPanel { Margin = new Thickness(0, 0, 0, 8) };
-            Button reloadTracesBtn = MakeButton("刷新回合列表", false);
-            reloadTracesBtn.Click += async delegate { await LoadTracesAsync(); };
-            leftTop.Children.Add(reloadTracesBtn);
-
-            _traceAllChatsChk = MakeCheck("显示全部会话轨迹");
-            _traceAllChatsChk.IsChecked = true;
-            _traceAllChatsChk.Checked += async delegate { await LoadTracesAsync(); };
-            _traceAllChatsChk.Unchecked += async delegate { await LoadTracesAsync(); };
-            leftTop.Children.Add(_traceAllChatsChk);
-            DockPanel.SetDock(leftTop, Dock.Top);
-            leftDock.Children.Add(leftTop);
-
-            _traceListBox = new ListBox
-            {
-                Background = AuroraPalette.BrushOf(AuroraPalette.CardBg),
-                Foreground = AuroraPalette.BrushOf(AuroraPalette.TextPrimary),
-                BorderBrush = AuroraPalette.BrushOf(AuroraPalette.BorderSubtle),
-                BorderThickness = new Thickness(1)
-            };
-            _traceListBox.SelectionChanged += async delegate { await LoadSelectedTraceDetailAsync(); };
-            leftDock.Children.Add(_traceListBox);
-            Grid.SetColumn(leftDock, 0);
-            g.Children.Add(leftDock);
-
-            ScrollViewer rightSv = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
-            StackPanel rightStack = new StackPanel();
-            _traceThinkingBox = MakeMultilineBox(220, true);
-            rightStack.Children.Add(MakeCard("Gemini 真实思考过程 (CoT) & 工具调用链", _traceThinkingBox));
-            _tracePromptBox = MakeMultilineBox(280, true);
-            rightStack.Children.Add(MakeCard("本轮发送给模型的完整 Prompt 上下文分段", _tracePromptBox));
-            rightSv.Content = rightStack;
-            Grid.SetColumn(rightSv, 2);
-            g.Children.Add(rightSv);
-
-            return g;
-        }
-
-        // ==================== TAB 4: MEMORY ====================
-        private UIElement BuildMemoryTab()
-        {
-            ScrollViewer sv = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
-            StackPanel sp = new StackPanel();
-
-            StackPanel coreStack = new StackPanel();
-            coreStack.Children.Add(new TextBlock { Text = "群核心记忆块 (group_core, 硬上限 1200 字)：", Foreground = AuroraPalette.BrushOf(AuroraPalette.TextMuted), Margin = new Thickness(0, 0, 0, 4) });
-            _coreGroupBox = MakeMultilineBox(90, false);
-            coreStack.Children.Add(_coreGroupBox);
-            coreStack.Children.Add(new TextBlock { Text = "近期工作便签 (working_notes, 硬上限 500 字)：", Foreground = AuroraPalette.BrushOf(AuroraPalette.TextMuted), Margin = new Thickness(0, 10, 0, 4) });
-            _coreNotesBox = MakeMultilineBox(70, false);
-            coreStack.Children.Add(_coreNotesBox);
-
-            Button saveCoreBtn = MakeButton("保存核心记忆块", true);
-            saveCoreBtn.HorizontalAlignment = HorizontalAlignment.Left;
-            saveCoreBtn.Margin = new Thickness(0, 10, 0, 0);
-            saveCoreBtn.Click += async delegate { await SaveCoreBlocksAsync(); };
-            coreStack.Children.Add(saveCoreBtn);
-            sp.Children.Add(MakeCard("Tier-1 核心热记忆 (Hermes Frozen Prefix)", coreStack));
-
-            StackPanel recallStack = new StackPanel();
-            DockPanel recallRow = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
-            Button recallBtn = MakeButton("执行 CJK FTS5 混合召回", true);
-            recallBtn.Margin = new Thickness(8, 0, 0, 0);
-            recallBtn.Click += async delegate { await RunMemoryRecallAsync(); };
-            DockPanel.SetDock(recallBtn, Dock.Right);
-            recallRow.Children.Add(recallBtn);
-            _recallQueryBox = MakeInputBox("", 0);
-            recallRow.Children.Add(_recallQueryBox);
-            recallStack.Children.Add(recallRow);
-            _recallResultBox = MakeMultilineBox(130, true);
-            recallStack.Children.Add(_recallResultBox);
-            sp.Children.Add(MakeCard("混合认知召回测试器 (FTS5 + 局部 N-Gram 向量 + 显著度)", recallStack));
-
-            StackPanel factStack = new StackPanel();
-            DockPanel addFactRow = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
-            Button addFactBtn = MakeButton("写入新事实", false);
-            addFactBtn.Margin = new Thickness(8, 0, 0, 0);
-            addFactBtn.Click += async delegate { await AddManualFactAsync(); };
-            DockPanel.SetDock(addFactBtn, Dock.Right);
-            addFactRow.Children.Add(addFactBtn);
-            _newFactBox = MakeInputBox("", 0);
-            addFactRow.Children.Add(_newFactBox);
-            factStack.Children.Add(addFactRow);
-            _factsListBox = MakeMultilineBox(200, true);
-            factStack.Children.Add(_factsListBox);
-            sp.Children.Add(MakeCard("Tier-2/3 双时态事实库 & 群成员画像 & 群黑话概览", factStack));
-
-            sv.Content = sp;
-            return sv;
-        }
-
-        // ==================== TAB 5: PERSONA ====================
-        private UIElement BuildPersonaTab()
-        {
-            ScrollViewer sv = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
-            StackPanel sp = new StackPanel();
-
-            StackPanel pBody = new StackPanel();
-            WrapPanel bar = new WrapPanel { Margin = new Thickness(0, 0, 0, 10) };
-            Button saveBtn = MakeButton("💾 保存并热生效 (自动归档旧会话)", true);
-            saveBtn.Margin = new Thickness(0, 0, 10, 0);
-            saveBtn.Click += async delegate { await SavePersonaAsync(); };
-            bar.Children.Add(saveBtn);
-
-            _personaBackupCombo = new ComboBox { Width = 260, Margin = new Thickness(0, 0, 8, 0) };
-            bar.Children.Add(_personaBackupCombo);
-
-            Button loadBkBtn = MakeButton("回滚选中备份", false);
-            loadBkBtn.Click += async delegate { await LoadSelectedPersonaBackupAsync(); };
-            bar.Children.Add(loadBkBtn);
-            pBody.Children.Add(bar);
-
-            _personaEditorBox = MakeMultilineBox(440, false);
-            pBody.Children.Add(_personaEditorBox);
-            sp.Children.Add(MakeCard("persona.md 人格设定工作室 (支持自动提取角色名与社交活跃度)", pBody));
-
-            sv.Content = sp;
-            return sv;
-        }
-
-        // ==================== TAB 6: SETTINGS ====================
-        private UIElement BuildSettingsTab()
-        {
-            ScrollViewer sv = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
-            StackPanel sp = new StackPanel();
-
-            Grid form = new Grid();
-            form.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(200) });
-            form.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-            _cfgOwnerBox = AddFormRow(form, 0, "管理员 QQ (ownerQQ)：");
-            _cfgGroupsBox = AddFormRow(form, 1, "群聊白名单 (逗号分隔)：");
-            _cfgPrivateBox = AddFormRow(form, 2, "私聊白名单 (逗号分隔)：");
-            _cfgDenyUsersBox = AddFormRow(form, 3, "群友黑名单 (屏蔽 QQ 号)：");
-            _cfgBotNamesBox = AddFormRow(form, 4, "机器人昵称触发词：");
-            _cfgModelBox = AddFormRow(form, 5, "主聊天推理模型：");
-            _cfgConsModelBox = AddFormRow(form, 6, "睡眠记忆整理模型：");
-
-            form.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            TextBlock trLbl = new TextBlock { Text = "OneBot 传输模式：", Foreground = AuroraPalette.BrushOf(AuroraPalette.TextMuted), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 6, 10, 6) };
-            Grid.SetRow(trLbl, 7); Grid.SetColumn(trLbl, 0); form.Children.Add(trLbl);
-            _cfgTransportCombo = new ComboBox { Width = 220, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 6, 0, 6) };
-            _cfgTransportCombo.Items.Add("auto");
-            _cfgTransportCombo.Items.Add("reverse-ws");
-            _cfgTransportCombo.Items.Add("forward-ws");
-            _cfgTransportCombo.Items.Add("both");
-            _cfgTransportCombo.SelectedIndex = 0;
-            Grid.SetRow(_cfgTransportCombo, 7); Grid.SetColumn(_cfgTransportCombo, 1); form.Children.Add(_cfgTransportCombo);
-
-            _cfgRevPortBox = AddFormRow(form, 8, "自研反向 WS 监听端口：");
-
-            sp.Children.Add(MakeCard("基础白名单、群友黑名单、模型与自研反向 WS 配置", form));
-
-            StackPanel socialStack = new StackPanel();
-            _cfgPersonaDrivenChk = MakeCheck("按人格设定自动调节群聊活跃度（取消勾选后，下方手动填写的两个概率立即生效）");
-            _cfgProactiveChk = MakeCheck("允许群里/私聊安静较久后主动搭话 (proactiveEnabled)");
-            socialStack.Children.Add(_cfgPersonaDrivenChk);
-            socialStack.Children.Add(_cfgProactiveChk);
-
-            Grid socialGrid = new Grid { Margin = new Thickness(0, 6, 0, 0) };
-            socialGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(240) });
-            socialGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            _cfgActiveProbBox = AddFormRow(socialGrid, 0, "活跃跟聊概率 (0 ~ 1)：");
-            _cfgAmbientProbBox = AddFormRow(socialGrid, 1, "群闲聊插话概率 (0 ~ 1，0=仅被叫才回)：");
-            _cfgMaxWakesHrBox = AddFormRow(socialGrid, 2, "每小时最大唤醒次数：");
-            _cfgMaxSendsMinBox = AddFormRow(socialGrid, 3, "每分钟最大发送条数 (防刷屏)：");
-            socialStack.Children.Add(socialGrid);
-            sp.Children.Add(MakeCard("群聊回复频率与防刷屏限流控制", socialStack));
-
-            StackPanel cuaStack = new StackPanel();
-            _cfgWebSearchChk = MakeCheck("允许联网搜索与读取网页链接 (allowWebSearch)");
-            _cfgBrowserChk = MakeCheck("允许调用内置浏览器子代理 (allowBrowser)");
-            _cfgCuaChk = MakeCheck("允许 Windows 原生桌面操控 Computer Use (仅限管理员私聊或群内 @ 授权)");
-            _cfgCuaGroupChk = MakeCheck("允许管理员在白名单群聊中 @机器人 触发单回合桌面操控");
-            _cfgKeepAwakeChk = MakeCheck("开启 Windows 防息屏保活 (SetThreadExecutionState 防止挂机休眠锁屏)");
-            cuaStack.Children.Add(_cfgWebSearchChk);
-            cuaStack.Children.Add(_cfgBrowserChk);
-            cuaStack.Children.Add(_cfgCuaChk);
-            cuaStack.Children.Add(_cfgCuaGroupChk);
-            cuaStack.Children.Add(_cfgKeepAwakeChk);
-
-            _cuaHealthLabel = new TextBlock
-            {
-                Text = "Windows CUA 助手状态：检测中...",
-                Foreground = AuroraPalette.BrushOf(AuroraPalette.AccentCyan),
-                Margin = new Thickness(0, 8, 0, 10),
-                FontSize = 12
-            };
-            cuaStack.Children.Add(_cuaHealthLabel);
-
-            Button saveCfgBtn = MakeButton("💾 保存系统配置并热重载", true);
-            saveCfgBtn.HorizontalAlignment = HorizontalAlignment.Left;
-            saveCfgBtn.Click += async delegate { await SaveSettingsAsync(); };
-            cuaStack.Children.Add(saveCfgBtn);
-
-            sp.Children.Add(MakeCard("工具沙箱与 Windows Computer Use (WinCuaHelper.exe) 权限中心", cuaStack));
-
-            sv.Content = sp;
-            return sv;
-        }
-
-        private TextBox AddFormRow(Grid g, int rowIdx, string label)
-        {
-            while (g.RowDefinitions.Count <= rowIdx)
-            {
-                g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            }
-            TextBlock lbl = new TextBlock
-            {
-                Text = label,
-                Foreground = AuroraPalette.BrushOf(AuroraPalette.TextMuted),
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(0, 6, 10, 6)
-            };
-            Grid.SetRow(lbl, rowIdx);
-            Grid.SetColumn(lbl, 0);
-            g.Children.Add(lbl);
-
-            TextBox tb = MakeInputBox("", 0);
-            tb.Margin = new Thickness(0, 5, 0, 5);
-            Grid.SetRow(tb, rowIdx);
-            Grid.SetColumn(tb, 1);
-            g.Children.Add(tb);
-            return tb;
-        }
-
-        private CheckBox MakeCheck(string text)
-        {
-            return new CheckBox
-            {
-                Content = text,
-                Foreground = AuroraPalette.BrushOf(AuroraPalette.TextPrimary),
-                Margin = new Thickness(0, 5, 0, 5)
-            };
-        }
-
-        // ==================== TAB 7: SIMULATOR ====================
-        private UIElement BuildSimulatorTab()
-        {
-            ScrollViewer sv = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
-            StackPanel sp = new StackPanel();
-
-            StackPanel simIn = new StackPanel();
-            StackPanel row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 8) };
-            row.Children.Add(new TextBlock { Text = "模拟发言人昵称：", Foreground = AuroraPalette.BrushOf(AuroraPalette.TextMuted), VerticalAlignment = VerticalAlignment.Center });
-            _simSenderBox = MakeInputBox("测试群友", 160);
-            _simSenderBox.Margin = new Thickness(6, 0, 12, 0);
-            row.Children.Add(_simSenderBox);
-
-            Button runSimBtn = MakeButton("🧪 0-Token 预览完整组装上下文", true);
-            runSimBtn.Click += async delegate { await RunSimulatorAsync(); };
-            row.Children.Add(runSimBtn);
-            simIn.Children.Add(row);
-
-            _simInputBox = MakeInputBox("周末去哪聚餐比较好？", 0);
-            simIn.Children.Add(_simInputBox);
-            sp.Children.Add(MakeCard("上下文沙盒输入 (不消耗任何大模型 Token)", simIn));
-
-            _simOutputBox = MakeMultilineBox(420, true);
-            sp.Children.Add(MakeCard("Episode Frame 分段组装结果与 Token 预算透视", _simOutputBox));
-
-            sv.Content = sp;
-            return sv;
-        }
-
-        // ==================== API ACTIONS ====================
+        // ==================== SHARED REFRESH ====================
         private async Task RefreshAllTabsAsync()
         {
             await RefreshLiveStatusAsync(true);
             await LoadConfigAsync();
-            await LoadMemoryOverviewAsync();
+            await LoadMemoryOverviewAsync(false);
             await LoadPersonaAsync();
             await LoadTracesAsync();
         }
 
-        private async Task RefreshLiveStatusAsync(bool verboseToast)
+        private static string FmtClock(double tsMs)
         {
-            string ck = GetSelectedChatKey();
-
-            // 1. Gateway /api/status
-            try
-            {
-                Dictionary<string, object> st = await _client.RequestJsonAsync(_client.GatewayBase, "/api/status?chatKey=" + Uri.EscapeDataString(ck), "GET", null, 4000);
-                if (BackendClient.GetBool(st, "ok", false))
-                {
-                    ArrayList known = BackendClient.GetList(st, "knownChats");
-                    if (_chatKeyBox != null && known.Count > 0)
-                    {
-                        _suppressChatKeyChange = true;
-                        try
-                        {
-                            for (int i = 0; i < known.Count; i++)
-                            {
-                                string k = known[i] != null ? known[i].ToString() : "";
-                                if (!string.IsNullOrEmpty(k) && !_chatKeyBox.Items.Contains(k))
-                                {
-                                    _chatKeyBox.Items.Add(k);
-                                }
-                            }
-                        }
-                        finally
-                        {
-                            _suppressChatKeyChange = false;
-                        }
-                        string activeCk = BackendClient.GetStr(st, "activeChatKey", "");
-                        if ((string.IsNullOrEmpty(ck) || ck == "group:123456789") && !known.Contains("group:123456789"))
-                        {
-                            string pick = !string.IsNullOrEmpty(activeCk) ? activeCk : known[0].ToString();
-                            SetSelectedChatKey(pick);
-                        }
-                    }
-
-                    if (_liveEventsBox != null)
-                    {
-                        ArrayList evs = BackendClient.GetList(st, "recentEvents");
-                        if (evs.Count == 0)
-                        {
-                            _liveEventsBox.Text = "(当前进程启动后暂无新事件；发送一条 QQ 消息即可在此实时看到收发与唤醒记录)";
-                        }
-                        else
-                        {
-                            StringBuilder evSb = new StringBuilder();
-                            for (int i = evs.Count - 1; i >= 0; i--)
-                            {
-                                Dictionary<string, object> ev = evs[i] as Dictionary<string, object>;
-                                if (ev == null) continue;
-                                double tsMs = BackendClient.GetDouble(ev, "tsMs", 0);
-                                string timeStr = tsMs > 0
-                                    ? new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(tsMs).ToLocalTime().ToString("HH:mm:ss")
-                                    : "--:--:--";
-                                evSb.Append("[").Append(timeStr).Append("] [")
-                                    .Append(BackendClient.GetStr(ev, "type", "event")).Append("] ")
-                                    .AppendLine(BackendClient.GetStr(ev, "summary", ""));
-                            }
-                            _liveEventsBox.Text = evSb.ToString();
-                        }
-                    }
-
-                    if (_diagJsonBox != null) _diagJsonBox.Text = BackendClient.PrettyJson(st);
-                    RenderSelfCheckBox(BackendClient.GetObj(st, "selfCheck"));
-
-                    Dictionary<string, object> ob = BackendClient.GetObj(st, "onebot");
-                    bool revConn = BackendClient.GetBool(ob, "reverseWsConnected", false);
-                    bool fwdConn = BackendClient.GetBool(ob, "forwardWsConnected", false);
-                    bool anyConn = revConn || fwdConn;
-                    string transport = BackendClient.GetStr(ob, "transport", "auto");
-
-                    _dotWs.Background = AuroraPalette.BrushOf(anyConn ? AuroraPalette.AccentGreen : AuroraPalette.AccentAmber);
-                    _lblWs.Text = anyConn ? ("OneBot 已连接 (" + transport + ")") : ("OneBot 等待 (" + transport + ")");
-
-                    Dictionary<string, object> rt = BackendClient.GetObj(st, "runtime");
-                    string model = BackendClient.GetStr(rt, "model", "gemini-helium-low");
-                    _dotModel.Background = AuroraPalette.BrushOf(AuroraPalette.AccentTeal);
-                    _lblModel.Text = model;
-                    if (_trayModelLine != null) _trayModelLine.Text = "模型: " + model;
-
-                    Dictionary<string, object> router = BackendClient.GetObj(st, "router");
-                    _isGlobalMuted = BackendClient.GetBool(router, "globalMuted", false);
-                    if (_muteToggleBtn != null)
-                    {
-                        _muteToggleBtn.Content = _isGlobalMuted ? "🔊 立即恢复聊天响应" : "🔇 一键全局静音 30 分钟";
-                    }
-                    if (_trayMuteBtn != null)
-                    {
-                        _trayMuteBtn.Text = _isGlobalMuted ? "立即恢复聊天响应" : "一键全局静音 30 分钟";
-                    }
-
-                    Dictionary<string, object> mem = BackendClient.GetObj(st, "memory");
-                    Dictionary<string, object> memCounts = BackendClient.GetObj(mem, "memories");
-                    Dictionary<string, object> msgCounts = BackendClient.GetObj(mem, "messages");
-                    Dictionary<string, object> mbrCounts = BackendClient.GetObj(mem, "members");
-                    Dictionary<string, object> tel = BackendClient.GetObj(mem, "telemetry");
-
-                    if (_kpiValues[0] != null) _kpiValues[0].Text = BackendClient.GetInt(memCounts, "valid", 0).ToString();
-                    if (_kpiValues[1] != null) _kpiValues[1].Text = BackendClient.GetInt(memCounts, "historical", 0).ToString();
-                    if (_kpiValues[2] != null) _kpiValues[2].Text = BackendClient.GetInt(mbrCounts, "profiled", 0).ToString();
-                    if (_kpiValues[3] != null) _kpiValues[3].Text = BackendClient.GetInt(msgCounts, "total", 0) + " / " + BackendClient.GetInt(msgCounts, "unconsolidated", 0);
-                    if (_kpiValues[4] != null) _kpiValues[4].Text = Math.Round(BackendClient.GetDouble(tel, "avgPromptTokensEst", 0)).ToString(CultureInfo.InvariantCulture);
-                    if (_kpiValues[5] != null) _kpiValues[5].Text = Math.Round(BackendClient.GetDouble(tel, "cacheHitRatePct", 0), 1).ToString(CultureInfo.InvariantCulture) + "%";
-                }
-            }
-            catch (Exception ex)
-            {
-                _dotModel.Background = AuroraPalette.BrushOf(AuroraPalette.AccentRose);
-                if (verboseToast) ShowToast("Gateway 未响应: " + ex.Message);
-            }
-
-            // 2. Headless QQ / Lagrange Daemon /api/ntqq/status
-            try
-            {
-                Dictionary<string, object> nt = await _client.RequestJsonAsync(_client.NtqqBase, "/api/ntqq/status", "GET", null, 4000);
-                UpdateNtqqUi(nt);
-            }
-            catch
-            {
-                if (_qrHintText != null) _qrHintText.Text = "本地 127.0.0.1:3191 自研无头 NTQQ 守护进程未启动";
-            }
-
-            // 3. CUA status
-            try
-            {
-                Dictionary<string, object> cua = await _client.RequestJsonAsync(_client.GatewayBase, "/api/cua/status", "GET", null, 4000);
-                bool helperOk = BackendClient.GetBool(cua, "helperInstalled", false);
-                _isCuaEnabled = BackendClient.GetBool(cua, "allowComputerUse", false);
-                _isKeepAwakeEnabled = BackendClient.GetBool(cua, "keepDisplayAwake", false);
-                bool awakeActive = BackendClient.GetBool(cua, "keepAwakeActive", false);
-                Dictionary<string, object> hs = BackendClient.GetObj(cua, "helperStatus");
-                Dictionary<string, object> disp = BackendClient.GetObj(hs, "display");
-                bool locked = BackendClient.GetBool(disp, "screenLocked", false);
-
-                if (_cuaHealthLabel != null)
-                {
-                    _cuaHealthLabel.Text = string.Format(
-                        "WinCuaHelper.exe: {0} | 屏幕锁屏: {1} | 防息屏保活: {2}",
-                        helperOk ? "🟢 已就绪 (UIAutomation)" : "🟡 未编译 (运行 build-win.ps1)",
-                        locked ? "🔴 已锁屏" : "🟢 已解锁",
-                        awakeActive ? "🟢 运行中" : "⚪ 未启用");
-                }
-                if (_trayCuaBtn != null) _trayCuaBtn.Text = _isCuaEnabled ? "关闭桌面操控 (CUA)" : "开启桌面操控 (CUA)";
-                if (_trayKeepAwakeBtn != null) _trayKeepAwakeBtn.Text = _isKeepAwakeEnabled ? "关闭防息屏保活" : "开启防息屏保活";
-            }
-            catch { }
+            if (tsMs <= 0) return "--:--:--";
+            return new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(tsMs).ToLocalTime().ToString("HH:mm:ss");
         }
 
-        private async Task AutoRecoverNtqqOnLaunchAsync()
+        private static string FmtDateTime(double tsMs)
         {
-            try
-            {
-                Dictionary<string, object> nt = await _client.RequestJsonAsync(_client.NtqqBase, "/api/ntqq/status", "GET", null, 4000);
-                string st = BackendClient.GetStr(nt, "state", "");
-                bool avail = BackendClient.GetBool(nt, "available", false);
-                if (!avail) return;
-                if (st == "qr_expired" || st == "kicked")
-                {
-                    ShowToast("检测到 QQ 登录态已过期或失效，正在自动获取新登录二维码...");
-                    await RequestQrCodeAsync();
-                }
-                else if (st == "stopped")
-                {
-                    ArrayList accts = BackendClient.GetList(nt, "quickLoginAccounts");
-                    if (accts.Count > 0)
-                    {
-                        await PostNtqqActionAsync("/api/ntqq/start", "正在自动唤醒无头 QQ 内核...");
-                    }
-                    else
-                    {
-                        await RequestQrCodeAsync();
-                    }
-                }
-            }
-            catch { }
-        }
-
-        private void UpdateNtqqUi(Dictionary<string, object> nt)
-        {
-            if (nt == null) return;
-            string state = BackendClient.GetStr(nt, "state", "stopped");
-            string stateText = BackendClient.GetStr(nt, "stateText", "");
-            string lastError = BackendClient.GetStr(nt, "lastError", "");
-            string uin = BackendClient.GetStr(nt, "selfUin", "");
-            string nick = BackendClient.GetStr(nt, "selfNick", "");
-            string engine = BackendClient.GetStr(nt, "engine", "win-ntqq");
-            bool wsConn = BackendClient.GetBool(nt, "reverseWsConnected", false);
-
-            bool online = (state == "online");
-            if (online)
-            {
-                _wasQqOnlineOnce = true;
-            }
-            else if (_wasQqOnlineOnce && (state == "kicked" || state == "qr_ready" || state == "qr_expired" || state == "error"))
-            {
-                long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                if (nowMs - _lastOfflineAlertMs > 180000 && _trayIcon != null)
-                {
-                    _lastOfflineAlertMs = nowMs;
-                    string reason = !string.IsNullOrEmpty(lastError) ? lastError : (string.IsNullOrEmpty(stateText) ? "QQ 登录态已掉线" : stateText);
-                    try
-                    {
-                        _trayIcon.ShowBalloonTip(5000, "⚠️ QQ 机器人掉线提醒", reason + "（打开主控台扫码即可恢复）", Forms.ToolTipIcon.Warning);
-                    }
-                    catch { }
-                }
-            }
-            bool isErrOrKick = (state == "kicked" || state == "error");
-            string shortPill = online
-                ? ("QQ " + uin)
-                : (state == "qr_ready" ? "QQ 等待扫码"
-                   : (state == "qr_scanned" ? "QQ 待手机确认"
-                      : (state == "qr_expired" ? "QQ 二维码已过期"
-                         : (state == "reconnecting" ? "QQ 断线重连中"
-                            : (state == "kicked" ? "QQ 登录已失效"
-                               : (state == "unavailable" ? "QQ 内核待检测" : "QQ 待登录"))))));
-            Color pillColor = online
-                ? AuroraPalette.AccentGreen
-                : (isErrOrKick ? AuroraPalette.AccentRose : AuroraPalette.AccentAmber);
-            _dotQq.Background = AuroraPalette.BrushOf(pillColor);
-            _lblQq.Text = shortPill;
-            if (_trayQqLine != null)
-            {
-                _trayQqLine.Text = online
-                    ? ("🟢 QQ 已在线: " + uin)
-                    : ((isErrOrKick ? "🔴 QQ: " : "🟡 QQ: ") + (string.IsNullOrEmpty(stateText) ? state : stateText));
-            }
-
-            if (_qrStateBadge != null)
-            {
-                _qrStateBadge.Text = online ? "已在线" : (state == "kicked" ? "登录已失效" : (state == "reconnecting" ? "重连中" : state));
-                _qrStateBadge.Foreground = AuroraPalette.BrushOf(pillColor);
-            }
-            if (_qrHintText != null)
-            {
-                if (online)
-                {
-                    _qrHintText.Text = "已登录 QQ " + uin + (string.IsNullOrEmpty(nick) ? "" : (" (" + nick + ")"));
-                }
-                else if (!string.IsNullOrEmpty(lastError) && stateText.IndexOf(lastError, StringComparison.Ordinal) < 0)
-                {
-                    _qrHintText.Text = stateText + "\n⚠️ " + lastError;
-                }
-                else
-                {
-                    _qrHintText.Text = stateText;
-                }
-            }
-
-            Dictionary<string, object> qr = BackendClient.GetObj(nt, "qr");
-            string dataUrl = BackendClient.GetStr(qr, "pngDataUrl", "");
-            if (!string.IsNullOrEmpty(dataUrl))
-            {
-                BitmapImage bmp = DecodeDataUrl(dataUrl);
-                if (bmp != null)
-                {
-                    _qrImage.Source = bmp;
-                    _qrPlaceholder.Visibility = Visibility.Collapsed;
-                }
-            }
-            else
-            {
-                _qrImage.Source = null;
-                _qrPlaceholder.Visibility = Visibility.Visible;
-                _qrPlaceholder.Text = online
-                    ? ("🟢 QQ " + uin + " 已在线\n无需重复扫码")
-                    : "点击下方「获取 / 刷新二维码」\n启动自研无头 NTQQ 内核";
-            }
-
-            if (_qqAccountSummary != null)
-            {
-                _qqAccountSummary.Text = string.Format(
-                    "工作目录: {0}\n协议内核: {1} ({2})\n自研反向 WS: {3} ({4})\n当前账号: {5}",
-                    _client.ProjectRoot,
-                    engine,
-                    BackendClient.GetBool(nt, "available", false) ? "已就绪 · 直连官方 QQNT wrapper.node" : "未检测到本机官方 QQNT",
-                    BackendClient.GetStr(nt, "reverseWsUrl", ""),
-                    wsConn ? "已连接" : "等待连接",
-                    string.IsNullOrEmpty(uin) ? "未登录" : (uin + " " + nick));
-            }
-
-            ArrayList logs = BackendClient.GetList(nt, "logs");
-            if (_ntqqLogsBox != null && logs.Count > 0)
-            {
-                StringBuilder sb = new StringBuilder();
-                int start = Math.Max(0, logs.Count - 40);
-                for (int i = start; i < logs.Count; i++)
-                {
-                    Dictionary<string, object> item = logs[i] as Dictionary<string, object>;
-                    if (item != null)
-                    {
-                        sb.Append("[").Append(BackendClient.GetStr(item, "level", "info")).Append("] ")
-                          .AppendLine(BackendClient.GetStr(item, "message", ""));
-                    }
-                }
-                _ntqqLogsBox.Text = sb.ToString();
-            }
-        }
-
-        private static BitmapImage DecodeDataUrl(string dataUrl)
-        {
-            try
-            {
-                int comma = dataUrl.IndexOf(',');
-                string b64 = comma >= 0 ? dataUrl.Substring(comma + 1) : dataUrl;
-                byte[] bytes = Convert.FromBase64String(b64);
-                using (MemoryStream ms = new MemoryStream(bytes))
-                {
-                    BitmapImage img = new BitmapImage();
-                    img.BeginInit();
-                    img.CacheOption = BitmapCacheOption.OnLoad;
-                    img.StreamSource = ms;
-                    img.EndInit();
-                    img.Freeze();
-                    return img;
-                }
-            }
-            catch
-            {
-                return null;
-            }
-        }
-
-        private void RenderSelfCheckBox(Dictionary<string, object> sc)
-        {
-            if (_selfCheckBox == null || sc == null) return;
-            ArrayList checks = BackendClient.GetList(sc, "checks");
-            if (checks.Count == 0) return;
-
-            string overall = BackendClient.GetStr(sc, "overall", "unknown");
-            string summary = BackendClient.GetStr(sc, "summary", "");
-            double tsMs = BackendClient.GetDouble(sc, "tsMs", 0);
-            string timeStr = tsMs > 0
-                ? new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(tsMs).ToLocalTime().ToString("HH:mm:ss")
-                : "--:--:--";
-
-            string badge = overall == "healthy"
-                ? "🟢 全链路正常 (HEALTHY)"
-                : (overall == "action_required" ? "🟡 需扫码确认 (ACTION REQUIRED)"
-                   : (overall == "warning" ? "🟡 注意事项 (WARNING)" : "🔴 链路异常 (ERROR)"));
-
-            StringBuilder sb = new StringBuilder();
-            sb.AppendFormat("巡检结果: {0}  |  最近巡检: {1}\n", badge, timeStr);
-            if (!string.IsNullOrEmpty(summary))
-            {
-                sb.AppendLine("结论摘要: " + summary);
-            }
-            ArrayList healed = BackendClient.GetList(sc, "healedActions");
-            if (healed.Count > 0)
-            {
-                sb.AppendLine("自动自愈: " + JoinList(healed));
-            }
-            sb.AppendLine("------------------------------------------------------------");
-            for (int i = 0; i < checks.Count; i++)
-            {
-                Dictionary<string, object> c = checks[i] as Dictionary<string, object>;
-                if (c == null) continue;
-                string st = BackendClient.GetStr(c, "status", "warn");
-                string icon = st == "ok" ? "[通过]" : (st == "action_required" ? "[待扫码]" : (st == "warn" ? "[提示]" : "[异常]"));
-                sb.Append(icon).Append(" ")
-                  .Append(BackendClient.GetStr(c, "title", "")).Append(": ")
-                  .AppendLine(BackendClient.GetStr(c, "detail", ""));
-            }
-            _selfCheckBox.Text = sb.ToString();
-        }
-
-        private async Task RunManualSelfCheckAsync()
-        {
-            ShowToast("正在执行 5 层全链路主动自检与自动自愈...");
-            try
-            {
-                Dictionary<string, object> body = new Dictionary<string, object>();
-                body["autoHeal"] = true;
-                Dictionary<string, object> report = await _client.RequestJsonAsync(_client.GatewayBase, "/api/selfcheck", "POST", body, 12000);
-                RenderSelfCheckBox(report);
-                string overall = BackendClient.GetStr(report, "overall", "");
-                await RefreshLiveStatusAsync(false);
-                if (overall == "action_required")
-                {
-                    SwitchTab("qqlogin");
-                    ShowToast("自检完成：QQ 需重新扫码登录，已为你切换到二维码页面");
-                }
-                else
-                {
-                    SwitchTab("overview");
-                    ShowToast(overall == "healthy"
-                        ? "全链路 5 项自检全部通过！"
-                        : ("自检完成: " + BackendClient.GetStr(report, "summary", overall)));
-                }
-            }
-            catch (Exception ex)
-            {
-                ShowToast("自检请求失败: " + ex.Message);
-            }
-        }
-
-        private async Task RequestQrCodeAsync()
-        {
-            ShowToast("正在向无头 QQ 内核请求登录二维码...");
-            try
-            {
-                Dictionary<string, object> snap = await _client.RequestJsonAsync(_client.NtqqBase, "/api/ntqq/qrcode", "POST", new Dictionary<string, object>(), 10000);
-                UpdateNtqqUi(snap);
-                if (!BackendClient.GetBool(snap, "ok", true))
-                {
-                    ShowToast(BackendClient.GetStr(snap, "error", "无法获取二维码"));
-                }
-            }
-            catch (Exception ex)
-            {
-                ShowToast("请求二维码失败: " + ex.Message);
-            }
-        }
-
-        private async Task PostNtqqActionAsync(string endpoint, string toastMsg)
-        {
-            ShowToast(toastMsg);
-            try
-            {
-                Dictionary<string, object> snap = await _client.RequestJsonAsync(_client.NtqqBase, endpoint, "POST", new Dictionary<string, object>(), 9000);
-                UpdateNtqqUi(snap);
-            }
-            catch (Exception ex)
-            {
-                ShowToast("操作失败: " + ex.Message);
-            }
-        }
-
-        private async Task ToggleGlobalMuteAsync()
-        {
-            try
-            {
-                Dictionary<string, object> body = new Dictionary<string, object>();
-                body["muteMinutes"] = _isGlobalMuted ? 0 : 30;
-                await _client.RequestJsonAsync(_client.GatewayBase, "/api/router/global-mute", "POST", body, 5000);
-                await RefreshLiveStatusAsync(false);
-                ShowToast(_isGlobalMuted ? "已开启全局静音 30 分钟" : "已恢复全局聊天响应");
-            }
-            catch (Exception ex)
-            {
-                ShowToast("切换静音失败: " + ex.Message);
-            }
-        }
-
-        private async Task QuickToggleCuaAsync()
-        {
-            try
-            {
-                Dictionary<string, object> rt = new Dictionary<string, object>();
-                rt["allowComputerUse"] = !_isCuaEnabled;
-                Dictionary<string, object> patch = new Dictionary<string, object>();
-                patch["runtime"] = rt;
-                await _client.RequestJsonAsync(_client.GatewayBase, "/api/config", "POST", patch, 5000);
-                await LoadConfigAsync();
-                await RefreshLiveStatusAsync(false);
-                ShowToast(_isCuaEnabled ? "已开启 Windows 桌面操控 (CUA)" : "已关闭桌面操控 (CUA)");
-            }
-            catch (Exception ex)
-            {
-                ShowToast("切换 CUA 失败: " + ex.Message);
-            }
-        }
-
-        private async Task QuickToggleKeepAwakeAsync()
-        {
-            try
-            {
-                Dictionary<string, object> body = new Dictionary<string, object>();
-                body["enabled"] = !_isKeepAwakeEnabled;
-                await _client.RequestJsonAsync(_client.GatewayBase, "/api/cua/keep-awake", "POST", body, 5000);
-                await LoadConfigAsync();
-                await RefreshLiveStatusAsync(false);
-                ShowToast(_isKeepAwakeEnabled ? "已开启 Windows 防息屏保活" : "已关闭防息屏保活");
-            }
-            catch (Exception ex)
-            {
-                ShowToast("切换防息屏失败: " + ex.Message);
-            }
-        }
-
-        private async Task TriggerConsolidateAsync()
-        {
-            ShowToast("正在执行后台睡眠时间记忆整理...");
-            try
-            {
-                Dictionary<string, object> body = new Dictionary<string, object>();
-                body["chatKey"] = GetSelectedChatKey();
-                await _client.RequestJsonAsync(_client.GatewayBase, "/api/memory/consolidate", "POST", body, 60000);
-                await RefreshAllTabsAsync();
-                ShowToast("睡眠记忆整理已完成");
-            }
-            catch (Exception ex)
-            {
-                ShowToast("睡眠整理失败: " + ex.Message);
-            }
-        }
-
-        private async Task LoadTracesAsync()
-        {
-            try
-            {
-                bool allChats = (_traceAllChatsChk != null && _traceAllChatsChk.IsChecked == true);
-                string query = "/api/traces?limit=40" + (allChats ? "" : ("&chatKey=" + Uri.EscapeDataString(GetSelectedChatKey())));
-                Dictionary<string, object> res = await _client.RequestJsonAsync(_client.GatewayBase, query, "GET", null, 5000);
-                _loadedTraces = BackendClient.GetList(res, "traces");
-                _traceListBox.Items.Clear();
-                int restoreIdx = 0;
-                for (int i = 0; i < _loadedTraces.Count; i++)
-                {
-                    Dictionary<string, object> t = _loadedTraces[i] as Dictionary<string, object>;
-                    if (t == null) continue;
-                    string tid = BackendClient.GetStr(t, "id", "");
-                    if (!string.IsNullOrEmpty(_selectedTraceId) && tid == _selectedTraceId) restoreIdx = i;
-                    string label = string.Format(
-                        "#{0} [{1}] {2} · {3} ({4} tok)",
-                        BackendClient.GetInt(t, "turnIndex", 1),
-                        BackendClient.GetStr(t, "kind", "reply"),
-                        BackendClient.GetStr(t, "chatKey", ""),
-                        BackendClient.GetStr(t, "model", ""),
-                        BackendClient.GetInt(t, "actualInputTokens", BackendClient.GetInt(t, "estPromptTokens", 0)));
-                    _traceListBox.Items.Add(label);
-                }
-                if (_traceListBox.Items.Count > 0)
-                {
-                    _traceListBox.SelectedIndex = restoreIdx;
-                }
-                else
-                {
-                    _traceThinkingBox.Text = "(暂无回合轨迹，发送一条 QQ 消息触发回复后自动展示)";
-                    _tracePromptBox.Text = "";
-                }
-            }
-            catch { }
-        }
-
-        private async Task LoadSelectedTraceDetailAsync()
-        {
-            int idx = _traceListBox.SelectedIndex;
-            if (idx < 0 || idx >= _loadedTraces.Count) return;
-            Dictionary<string, object> summary = _loadedTraces[idx] as Dictionary<string, object>;
-            string id = BackendClient.GetStr(summary, "id", "");
-            if (string.IsNullOrEmpty(id)) return;
-            _selectedTraceId = id;
-
-            try
-            {
-                Dictionary<string, object> res = await _client.RequestJsonAsync(_client.GatewayBase, "/api/traces/" + Uri.EscapeDataString(id), "GET", null, 5000);
-                Dictionary<string, object> tr = BackendClient.GetObj(res, "trace");
-                if (tr == null) return;
-
-                StringBuilder tb = new StringBuilder();
-                tb.AppendFormat(
-                    "会话: {0}  |  模型: {1}  |  耗时: {2} ms  |  输入/缓存/输出 Tokens: {3} / {4} / {5}\n\n",
-                    BackendClient.GetStr(tr, "chatKey", ""),
-                    BackendClient.GetStr(tr, "model", ""),
-                    BackendClient.GetInt(tr, "latencyMs", 0),
-                    BackendClient.GetInt(tr, "actualInputTokens", BackendClient.GetInt(tr, "estPromptTokens", 0)),
-                    BackendClient.GetInt(tr, "actualCacheReadTokens", BackendClient.GetInt(tr, "estCachedTokens", 0)),
-                    BackendClient.GetInt(tr, "actualOutputTokens", 0));
-
-                ArrayList sent = BackendClient.GetList(tr, "sentMessages");
-                if (sent.Count > 0)
-                {
-                    tb.AppendLine("=== 已发往 QQ 的回复 ===");
-                    tb.AppendLine(BackendClient.PrettyJson(sent));
-                    tb.AppendLine();
-                }
-
-                ArrayList thoughts = BackendClient.GetList(tr, "thinking");
-                for (int i = 0; i < thoughts.Count; i++)
-                {
-                    Dictionary<string, object> s = thoughts[i] as Dictionary<string, object>;
-                    if (s != null)
-                    {
-                        tb.Append("--- 思考 Step #").Append(BackendClient.GetInt(s, "stepIndex", i + 1)).AppendLine(" ---");
-                        tb.AppendLine(BackendClient.GetStr(s, "thinking", ""));
-                        tb.AppendLine();
-                    }
-                }
-                ArrayList calls = BackendClient.GetList(tr, "toolCalls");
-                if (calls.Count > 0)
-                {
-                    tb.AppendLine("=== 工具调用链 (Tool Calls) ===");
-                    tb.AppendLine(BackendClient.PrettyJson(calls));
-                }
-                _traceThinkingBox.Text = tb.Length > 0 ? tb.ToString() : "(本轮无显式 CoT 记录)";
-                _tracePromptBox.Text = BackendClient.GetStr(tr, "promptSent", "");
-            }
-            catch { }
-        }
-
-        private async Task LoadMemoryOverviewAsync()
-        {
-            try
-            {
-                string ck = Uri.EscapeDataString(GetSelectedChatKey());
-                Dictionary<string, object> res = await _client.RequestJsonAsync(_client.GatewayBase, "/api/memory/overview?chatKey=" + ck, "GET", null, 5000);
-                string resolvedCk = BackendClient.GetStr(res, "chatKey", "");
-                if (!string.IsNullOrEmpty(resolvedCk) && GetSelectedChatKey() == "group:123456789" && resolvedCk != "group:123456789")
-                {
-                    SetSelectedChatKey(resolvedCk);
-                }
-
-                Dictionary<string, object> cb = BackendClient.GetObj(res, "coreBlocks");
-                _coreGroupBox.Text = BackendClient.GetStr(BackendClient.GetObj(cb, "group_core"), "content", "");
-                _coreNotesBox.Text = BackendClient.GetStr(BackendClient.GetObj(cb, "working_notes"), "content", "");
-
-                StringBuilder sb = new StringBuilder();
-                ArrayList facts = BackendClient.GetList(res, "facts");
-                sb.AppendLine("=== Tier-2 双时态事实库 (" + facts.Count + ") ===");
-                if (facts.Count == 0)
-                {
-                    sb.AppendLine("  (点击右上角「🌙 立即睡眠整理」或满 16 条消息闲置后自动提炼长期事实)");
-                }
-                for (int i = 0; i < facts.Count; i++)
-                {
-                    Dictionary<string, object> f = facts[i] as Dictionary<string, object>;
-                    if (f == null) continue;
-                    bool hist = f.ContainsKey("validUntilMs") && f["validUntilMs"] != null;
-                    sb.Append(hist ? "[历史] " : "[有效] ")
-                      .Append("[").Append(BackendClient.GetStr(f, "kind", "fact")).Append("] ")
-                      .AppendLine(BackendClient.GetStr(f, "content", ""));
-                }
-
-                ArrayList affinities = BackendClient.GetList(res, "affinities");
-                sb.AppendLine().AppendLine("=== Tier-3 好感度与情感关系 (" + affinities.Count + ") ===");
-                for (int i = 0; i < affinities.Count; i++)
-                {
-                    Dictionary<string, object> a = affinities[i] as Dictionary<string, object>;
-                    if (a == null) continue;
-                    sb.AppendFormat(
-                        "{0} (u{1}): {2}/100 [{3}] 情绪:{4} · 互动 {5} 次\n",
-                        BackendClient.GetStr(a, "displayName", "成员"),
-                        BackendClient.GetStr(a, "userId", ""),
-                        Math.Round(BackendClient.GetDouble(a, "score", 50)),
-                        BackendClient.GetStr(a, "stage", "亲近"),
-                        BackendClient.GetStr(a, "mood", "平静"),
-                        BackendClient.GetInt(a, "interactionCount", 0));
-                }
-
-                ArrayList members = BackendClient.GetList(res, "members");
-                sb.AppendLine().AppendLine("=== Tier-3 活跃成员画像 (" + members.Count + ") ===");
-                for (int i = 0; i < members.Count; i++)
-                {
-                    Dictionary<string, object> m = members[i] as Dictionary<string, object>;
-                    if (m == null) continue;
-                    string cardTxt = BackendClient.GetStr(m, "cardText", "");
-                    sb.AppendFormat(
-                        "{0} (u{1}, 消息 {2} 条): {3}\n",
-                        BackendClient.GetStr(m, "displayName", ""),
-                        BackendClient.GetStr(m, "userId", ""),
-                        BackendClient.GetInt(m, "msgCount", 0),
-                        string.IsNullOrEmpty(cardTxt) ? "(待睡眠整理生成画像)" : cardTxt);
-                }
-
-                ArrayList slang = BackendClient.GetList(res, "slang");
-                if (slang.Count > 0)
-                {
-                    sb.AppendLine().AppendLine("=== Tier-3 群黑话词典 (" + slang.Count + ") ===");
-                    for (int i = 0; i < slang.Count; i++)
-                    {
-                        Dictionary<string, object> s = slang[i] as Dictionary<string, object>;
-                        if (s == null) continue;
-                        sb.Append(BackendClient.GetStr(s, "term", "")).Append(" => ")
-                          .AppendLine(BackendClient.GetStr(s, "meaning", ""));
-                    }
-                }
-
-                ArrayList recentMsgs = BackendClient.GetList(res, "recentMessages");
-                sb.AppendLine().AppendLine("=== Tier-4 近期工作记忆对话归档 (" + recentMsgs.Count + ") ===");
-                for (int i = 0; i < recentMsgs.Count; i++)
-                {
-                    Dictionary<string, object> rm = recentMsgs[i] as Dictionary<string, object>;
-                    if (rm == null) continue;
-                    bool isSelf = BackendClient.GetBool(rm, "isSelf", false);
-                    string who = isSelf ? "爱音(ME)" : (BackendClient.GetStr(rm, "senderName", "") + "(u" + BackendClient.GetStr(rm, "userId", "") + ")");
-                    sb.Append("[#").Append(BackendClient.GetInt(rm, "seq", i + 1)).Append("] ")
-                      .Append(who).Append(": ")
-                      .AppendLine(BackendClient.GetStr(rm, "content", ""));
-                }
-
-                _factsListBox.Text = sb.ToString();
-            }
-            catch { }
-        }
-
-        private async Task SaveCoreBlocksAsync()
-        {
-            string ck = GetSelectedChatKey();
-            try
-            {
-                Dictionary<string, object> b1 = new Dictionary<string, object>();
-                b1["chat_key"] = ck; b1["action"] = "set_core_block"; b1["block"] = "group_core"; b1["content"] = _coreGroupBox.Text;
-                await _client.RequestJsonAsync(_client.GatewayBase, "/api/memory/mutate", "POST", b1, 5000);
-
-                Dictionary<string, object> b2 = new Dictionary<string, object>();
-                b2["chat_key"] = ck; b2["action"] = "set_core_block"; b2["block"] = "working_notes"; b2["content"] = _coreNotesBox.Text;
-                await _client.RequestJsonAsync(_client.GatewayBase, "/api/memory/mutate", "POST", b2, 5000);
-                ShowToast("核心记忆块已保存");
-            }
-            catch (Exception ex)
-            {
-                ShowToast("保存失败: " + ex.Message);
-            }
-        }
-
-        private async Task RunMemoryRecallAsync()
-        {
-            try
-            {
-                Dictionary<string, object> body = new Dictionary<string, object>();
-                body["chatKey"] = GetSelectedChatKey();
-                body["query"] = _recallQueryBox.Text.Trim();
-                body["includeRawMessages"] = true;
-                Dictionary<string, object> res = await _client.RequestJsonAsync(_client.GatewayBase, "/api/memory/recall", "POST", body, 6000);
-                _recallResultBox.Text = BackendClient.PrettyJson(res);
-            }
-            catch (Exception ex)
-            {
-                _recallResultBox.Text = "召回失败: " + ex.Message;
-            }
-        }
-
-        private async Task AddManualFactAsync()
-        {
-            string txt = _newFactBox.Text.Trim();
-            if (string.IsNullOrEmpty(txt)) return;
-            try
-            {
-                Dictionary<string, object> body = new Dictionary<string, object>();
-                body["chat_key"] = GetSelectedChatKey();
-                body["action"] = "upsert_fact";
-                body["kind"] = "fact";
-                body["content"] = txt;
-                body["salience"] = 0.85;
-                await _client.RequestJsonAsync(_client.GatewayBase, "/api/memory/mutate", "POST", body, 5000);
-                _newFactBox.Text = "";
-                await LoadMemoryOverviewAsync();
-                ShowToast("新事实已写入记忆库");
-            }
-            catch (Exception ex)
-            {
-                ShowToast("写入失败: " + ex.Message);
-            }
-        }
-
-        private async Task LoadPersonaAsync()
-        {
-            try
-            {
-                Dictionary<string, object> res = await _client.RequestJsonAsync(_client.GatewayBase, "/api/persona", "GET", null, 5000);
-                _personaEditorBox.Text = BackendClient.GetStr(res, "rawContent", BackendClient.GetStr(res, "content", ""));
-                _personaBackupCombo.Items.Clear();
-                ArrayList backups = BackendClient.GetList(res, "backups");
-                for (int i = 0; i < backups.Count; i++)
-                {
-                    Dictionary<string, object> b = backups[i] as Dictionary<string, object>;
-                    if (b != null) _personaBackupCombo.Items.Add(BackendClient.GetStr(b, "name", ""));
-                }
-                if (_personaBackupCombo.Items.Count > 0) _personaBackupCombo.SelectedIndex = 0;
-            }
-            catch { }
-        }
-
-        private async Task SavePersonaAsync()
-        {
-            try
-            {
-                Dictionary<string, object> body = new Dictionary<string, object>();
-                body["content"] = _personaEditorBox.Text;
-                await _client.RequestJsonAsync(_client.GatewayBase, "/api/persona", "POST", body, 5000);
-                await LoadPersonaAsync();
-                ShowToast("persona.md 已保存并立即热生效！");
-            }
-            catch (Exception ex)
-            {
-                ShowToast("保存人设失败: " + ex.Message);
-            }
-        }
-
-        private async Task LoadSelectedPersonaBackupAsync()
-        {
-            string name = _personaBackupCombo.SelectedItem as string;
-            if (string.IsNullOrEmpty(name)) return;
-            try
-            {
-                Dictionary<string, object> res = await _client.RequestJsonAsync(_client.GatewayBase, "/api/persona/backup?name=" + Uri.EscapeDataString(name), "GET", null, 5000);
-                string content = BackendClient.GetStr(res, "content", "");
-                if (!string.IsNullOrEmpty(content))
-                {
-                    _personaEditorBox.Text = content;
-                    ShowToast("已载入备份 " + name + "，点击保存即可生效");
-                }
-            }
-            catch (Exception ex)
-            {
-                ShowToast("载入备份失败: " + ex.Message);
-            }
-        }
-
-        private async Task LoadConfigAsync()
-        {
-            try
-            {
-                Dictionary<string, object> res = await _client.RequestJsonAsync(_client.GatewayBase, "/api/config", "GET", null, 5000);
-                Dictionary<string, object> cfg = BackendClient.GetObj(res, "config");
-                if (cfg == null) return;
-
-                _cfgOwnerBox.Text = BackendClient.GetStr(cfg, "ownerQQ", "");
-                Dictionary<string, object> allow = BackendClient.GetObj(cfg, "allow");
-                Dictionary<string, object> deny = BackendClient.GetObj(cfg, "deny");
-                ArrayList grps = BackendClient.GetList(allow, "groups");
-                _cfgGroupsBox.Text = JoinList(grps);
-                _cfgPrivateBox.Text = JoinList(BackendClient.GetList(allow, "private"));
-                _cfgDenyUsersBox.Text = JoinList(BackendClient.GetList(deny, "users"));
-                _cfgBotNamesBox.Text = JoinList(BackendClient.GetList(cfg, "botNames"));
-
-                string firstValidGroup = "";
-                for (int gi = 0; gi < grps.Count; gi++)
-                {
-                    string gCandidate = grps[gi] != null ? grps[gi].ToString().Trim() : "";
-                    if (gCandidate.Length >= 5) { firstValidGroup = gCandidate; break; }
-                }
-                if (!string.IsNullOrEmpty(firstValidGroup) && GetSelectedChatKey() == "group:123456789")
-                {
-                    SetSelectedChatKey("group:" + firstValidGroup);
-                }
-                else if (string.IsNullOrEmpty(firstValidGroup) && GetSelectedChatKey() == "group:123456789")
-                {
-                    string ownerVal = BackendClient.GetStr(cfg, "ownerQQ", "").Trim();
-                    ArrayList privs = BackendClient.GetList(allow, "private");
-                    if (!string.IsNullOrEmpty(ownerVal)) SetSelectedChatKey("private:" + ownerVal);
-                    else if (privs.Count > 0) SetSelectedChatKey("private:" + privs[0].ToString());
-                }
-
-                Dictionary<string, object> rt = BackendClient.GetObj(cfg, "runtime");
-                _cfgModelBox.Text = BackendClient.GetStr(rt, "model", "gemini-helium-low");
-                _cfgConsModelBox.Text = BackendClient.GetStr(rt, "consolidatorModel", "gemini-helium-medium");
-                _cfgWebSearchChk.IsChecked = BackendClient.GetBool(rt, "allowWebSearch", true);
-                _cfgBrowserChk.IsChecked = BackendClient.GetBool(rt, "allowBrowser", true);
-                _cfgCuaChk.IsChecked = BackendClient.GetBool(rt, "allowComputerUse", false);
-                _cfgCuaGroupChk.IsChecked = BackendClient.GetBool(rt, "computerUseAllowOwnerGroupAt", true);
-                _cfgKeepAwakeChk.IsChecked = BackendClient.GetBool(rt, "keepDisplayAwake", false);
-
-                Dictionary<string, object> ob = BackendClient.GetObj(cfg, "onebot");
-                string tr = BackendClient.GetStr(ob, "transport", "auto");
-                _cfgTransportCombo.SelectedItem = tr;
-                Dictionary<string, object> rev = BackendClient.GetObj(ob, "reverseWs");
-                _cfgRevPortBox.Text = BackendClient.GetInt(rev, "port", 3001).ToString(CultureInfo.InvariantCulture);
-
-                Dictionary<string, object> social = BackendClient.GetObj(cfg, "social");
-                Dictionary<string, object> rl = BackendClient.GetObj(social, "rateLimit");
-                _cfgPersonaDrivenChk.IsChecked = BackendClient.GetBool(social, "personaDrivenEngagement", true);
-                _cfgProactiveChk.IsChecked = BackendClient.GetBool(social, "proactiveEnabled", false);
-                _cfgActiveProbBox.Text = BackendClient.GetDouble(social, "activeReplyProbability", 0.35).ToString(CultureInfo.InvariantCulture);
-                _cfgAmbientProbBox.Text = BackendClient.GetDouble(social, "ambientReplyProbability", 0.0).ToString(CultureInfo.InvariantCulture);
-                _cfgMaxWakesHrBox.Text = BackendClient.GetInt(rl, "maxWakesPerHour", 12).ToString(CultureInfo.InvariantCulture);
-                _cfgMaxSendsMinBox.Text = BackendClient.GetInt(rl, "maxSendsPerMinute", 4).ToString(CultureInfo.InvariantCulture);
-            }
-            catch { }
+            if (tsMs <= 0) return "-";
+            return new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(tsMs).ToLocalTime().ToString("MM-dd HH:mm:ss");
         }
 
         private static string JoinList(ArrayList arr)
@@ -2142,132 +1438,13 @@ namespace AntigravityQQStudio
         private static string[] SplitCsv(string raw)
         {
             if (string.IsNullOrEmpty(raw)) return new string[0];
-            string[] tokens = raw.Split(new char[] { ',', ';', ' ', '\t', '\r', '\n', '，' }, StringSplitOptions.RemoveEmptyEntries);
-            return tokens;
+            return raw.Split(new char[] { ',', ';', ' ', '\t', '\r', '\n', '，' }, StringSplitOptions.RemoveEmptyEntries);
         }
 
-        private async Task SaveSettingsAsync()
+        private static int Pct(double part, double total)
         {
-            try
-            {
-                Dictionary<string, object> allow = new Dictionary<string, object>();
-                allow["groups"] = SplitCsv(_cfgGroupsBox.Text);
-                allow["private"] = SplitCsv(_cfgPrivateBox.Text);
-
-                Dictionary<string, object> deny = new Dictionary<string, object>();
-                deny["users"] = SplitCsv(_cfgDenyUsersBox.Text);
-
-                int revPort = 3001;
-                int.TryParse(_cfgRevPortBox.Text.Trim(), out revPort);
-
-                Dictionary<string, object> rev = new Dictionary<string, object>();
-                rev["port"] = revPort > 0 ? revPort : 3001;
-
-                Dictionary<string, object> ob = new Dictionary<string, object>();
-                ob["transport"] = (_cfgTransportCombo.SelectedItem != null) ? _cfgTransportCombo.SelectedItem.ToString() : "auto";
-                ob["reverseWs"] = rev;
-
-                Dictionary<string, object> rt = new Dictionary<string, object>();
-                rt["model"] = _cfgModelBox.Text.Trim();
-                rt["consolidatorModel"] = _cfgConsModelBox.Text.Trim();
-                rt["allowWebSearch"] = (_cfgWebSearchChk.IsChecked == true);
-                rt["allowBrowser"] = (_cfgBrowserChk.IsChecked == true);
-                rt["allowComputerUse"] = (_cfgCuaChk.IsChecked == true);
-                rt["computerUseAllowOwnerGroupAt"] = (_cfgCuaGroupChk.IsChecked == true);
-                rt["keepDisplayAwake"] = (_cfgKeepAwakeChk.IsChecked == true);
-
-                double activeProb = 0.35;
-                double.TryParse(_cfgActiveProbBox.Text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out activeProb);
-                double ambientProb = 0.0;
-                double.TryParse(_cfgAmbientProbBox.Text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out ambientProb);
-                int maxWakesHr = 12;
-                int.TryParse(_cfgMaxWakesHrBox.Text.Trim(), out maxWakesHr);
-                int maxSendsMin = 4;
-                int.TryParse(_cfgMaxSendsMinBox.Text.Trim(), out maxSendsMin);
-
-                Dictionary<string, object> rl = new Dictionary<string, object>();
-                rl["maxWakesPerHour"] = Math.Max(1, maxWakesHr);
-                rl["maxSendsPerMinute"] = Math.Max(1, maxSendsMin);
-
-                Dictionary<string, object> social = new Dictionary<string, object>();
-                social["personaDrivenEngagement"] = (_cfgPersonaDrivenChk.IsChecked == true);
-                social["proactiveEnabled"] = (_cfgProactiveChk.IsChecked == true);
-                social["activeReplyProbability"] = Math.Max(0.0, Math.Min(1.0, activeProb));
-                social["ambientReplyProbability"] = Math.Max(0.0, Math.Min(1.0, ambientProb));
-                social["rateLimit"] = rl;
-
-                Dictionary<string, object> patch = new Dictionary<string, object>();
-                patch["ownerQQ"] = _cfgOwnerBox.Text.Trim();
-                patch["allow"] = allow;
-                patch["deny"] = deny;
-                patch["botNames"] = SplitCsv(_cfgBotNamesBox.Text);
-                patch["onebot"] = ob;
-                patch["runtime"] = rt;
-                patch["social"] = social;
-
-                await _client.RequestJsonAsync(_client.GatewayBase, "/api/config", "POST", patch, 6000);
-                await RefreshLiveStatusAsync(false);
-                ShowToast("系统配置已保存并热生效！");
-            }
-            catch (Exception ex)
-            {
-                ShowToast("保存配置失败: " + ex.Message);
-            }
-        }
-
-        private async Task RunSimulatorAsync()
-        {
-            try
-            {
-                Dictionary<string, object> body = new Dictionary<string, object>();
-                body["chatKey"] = GetSelectedChatKey();
-                body["senderName"] = _simSenderBox.Text.Trim();
-                body["content"] = _simInputBox.Text.Trim();
-                body["persist"] = false;
-
-                Dictionary<string, object> res = await _client.RequestJsonAsync(_client.GatewayBase, "/api/simulator/preview", "POST", body, 6000);
-                Dictionary<string, object> frame = BackendClient.GetObj(res, "frame");
-                StringBuilder sb = new StringBuilder();
-                sb.Append("预估 Frame Tokens: ").Append(BackendClient.GetInt(frame, "tokensEst", 0))
-                  .Append("  |  MCP 工具 Schema Tokens: ").AppendLine(BackendClient.GetInt(res, "toolSchemaTokensEst", 0).ToString());
-                sb.AppendLine("=========================================================");
-                sb.AppendLine(BackendClient.GetStr(frame, "text", ""));
-                _simOutputBox.Text = sb.ToString();
-            }
-            catch (Exception ex)
-            {
-                _simOutputBox.Text = "沙盒预览失败: " + ex.Message;
-            }
-        }
-    }
-
-    // Simple 3-column grid helper compatible with all .NET 4.x WPF profiles
-    internal sealed class UniformGridCompat : Grid
-    {
-        private readonly int _cols;
-        private int _count;
-
-        public UniformGridCompat(int cols)
-        {
-            _cols = Math.Max(1, cols);
-            for (int i = 0; i < _cols; i++)
-            {
-                ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            }
-        }
-
-        public void AddChild(UIElement el)
-        {
-            int row = _count / _cols;
-            int col = _count % _cols;
-            while (RowDefinitions.Count <= row)
-            {
-                RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            }
-            SetRow(el, row);
-            SetColumn(el, col);
-            Children.Add(el);
-            _count++;
+            if (total <= 0) return 0;
+            return (int)Math.Max(0, Math.Min(100, Math.Round(part / total * 100.0)));
         }
     }
 }

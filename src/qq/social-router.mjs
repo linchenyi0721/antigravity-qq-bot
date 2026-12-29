@@ -3,7 +3,7 @@
 // with instant local debouncing, unfinished-utterance detection, active thread windows,
 // whitelist enforcement, and rate limiting.
 
-import { isChatAllowed, isUserDenied } from './onebot-http.mjs';
+import { isChatAllowed, isChatSpeakAllowed, isUserDenied } from './onebot-http.mjs';
 import { looksLikeUnfinished } from './text-utils.mjs';
 
 const DIRECT_QUESTION_RE = /[？?]$|(?:怎么看|觉得呢|知不知道|是不是|对不对|真的假的|怎么回事|为啥|为什么)/;
@@ -62,11 +62,17 @@ export class SocialRouter {
       };
     }
 
+    const explicitAmbient = Number(social.ambientReplyProbability);
+    const explicitActive = Number(social.activeReplyProbability);
     return {
       botNames: mergedNames,
       activeWindowMs: p.activeWindowMs,
-      activeReplyProbability: p.activeReplyProbability,
-      ambientReplyProbability: p.ambientReplyProbability,
+      activeReplyProbability: (!p.hasExplicitOverride && Number.isFinite(explicitActive) && explicitActive === 0)
+        ? 0
+        : p.activeReplyProbability,
+      ambientReplyProbability: (!p.hasExplicitOverride && Number.isFinite(explicitAmbient) && explicitAmbient === 0)
+        ? 0
+        : p.ambientReplyProbability,
       questionTrigger: p.hasExplicitOverride ? p.questionTrigger : (triggers.question === true || p.questionTrigger),
       chatterBoostThreshold: p.chatterBoostThreshold,
       proactiveIdleMinutes: p.proactiveIdleMinutes,
@@ -83,6 +89,7 @@ export class SocialRouter {
         watchUserIds: new Set(),
         lastBotReplyMs: 0,
         lastWakeMs: 0,
+        lastChimeInMs: 0,
         lastPeerMsgMs: 0,
         consecutivePeerMsgs: 0,
         lastProactiveMs: 0,
@@ -136,6 +143,9 @@ export class SocialRouter {
     const chatKey = evt.chatKey;
     if (!isChatAllowed(this.config, chatKey)) {
       return { shouldWake: false, reason: 'not_whitelisted', priority: 0 };
+    }
+    if (!isChatSpeakAllowed(this.config, chatKey)) {
+      return { shouldWake: false, reason: 'group_speak_unselected', priority: 0 };
     }
     if (evt.isSelf) {
       return { shouldWake: false, reason: 'self_message', priority: 0 };
@@ -225,9 +235,22 @@ export class SocialRouter {
       return { shouldWake: true, reason: 'direct_question', priority: 4 };
     }
 
+    // Check ambient headroom before queuing optional background chatter so ambient chime-ins
+    // never flood `onThrottled` logs or eat 100% of the hourly wake budget reserved for @mentions.
+    const maxHrCfg = Number(this.config.social?.rateLimit?.maxWakesPerHour) || 120;
+    if (maxHrCfg >= 8) {
+      const recentWakes = this.wakeTimestamps.filter((t) => nowMs - t < 3_600_000).length;
+      const ambientCap = Math.max(4, Math.floor(maxHrCfg * 0.75));
+      if (recentWakes >= ambientCap) {
+        return { shouldWake: false, reason: 'ambient_budget_reserved', priority: 0 };
+      }
+    }
+
     // Lively peer chatter boost (when others chat back-and-forth without including the bot)
+    const chatterCooldownMs = Number(this.config.social?.chatterCooldownMs) || 45_000;
     const chatterRecent = st.lastPeerMsgMs > 0 && nowMs - st.lastPeerMsgMs <= 180_000;
-    if (eff.ambientReplyProbability > 0 && chatterRecent && st.consecutivePeerMsgs >= eff.chatterBoostThreshold) {
+    const chimeCooldownOk = st.lastChimeInMs === 0 || (nowMs - st.lastChimeInMs >= chatterCooldownMs);
+    if (eff.ambientReplyProbability > 0 && chatterRecent && chimeCooldownOk && st.consecutivePeerMsgs >= eff.chatterBoostThreshold) {
       const boostedProb = Math.min(0.85, eff.ambientReplyProbability * 1.8);
       if (this.rng() < boostedProb) {
         return { shouldWake: true, reason: 'peer_chatter_chimein', priority: 3 };
@@ -337,11 +360,11 @@ export class SocialRouter {
     });
   }
 
-  _canWakeNow(chatKey, nowMs, { isExplicitDirect = false } = {}) {
+  _canWakeNow(chatKey, nowMs, { isExplicitDirect = false, isOwnerDirect = false } = {}) {
     const rl = this.config.social?.rateLimit ?? {};
-    const maxHr = Number(rl.maxWakesPerHour) || 60;
-    const effectiveMaxHr = isExplicitDirect ? Math.max(maxHr + 10, Math.ceil(maxHr * 1.5)) : maxHr;
-    const minInterval = Number(rl.minWakeIntervalMs) || 2500;
+    const maxHr = Number(rl.maxWakesPerHour) || 120;
+    const effectiveMaxHr = isExplicitDirect ? Math.max(maxHr + 20, Math.ceil(maxHr * 1.5)) : maxHr;
+    const minInterval = Number(rl.minWakeIntervalMs) || 2000;
     const st = this._getState(chatKey);
 
     if (this.inFlightChats.has(chatKey)) {
@@ -351,7 +374,8 @@ export class SocialRouter {
       return { ok: false, reason: 'min_interval_cooldown' };
     }
     this.wakeTimestamps = this.wakeTimestamps.filter((t) => nowMs - t < 3_600_000);
-    if (this.wakeTimestamps.length >= effectiveMaxHr) {
+    // Owner DM / Owner explicit @mention is never locked out by background group hourly caps
+    if (!isOwnerDirect && this.wakeTimestamps.length >= effectiveMaxHr) {
       return { ok: false, reason: 'hourly_wake_limit', limit: effectiveMaxHr };
     }
     return { ok: true };
@@ -360,13 +384,24 @@ export class SocialRouter {
   async _flushWake(chatKey) {
     const st = this._getState(chatKey);
     if (st.pendingBuffer.length === 0) return;
+    if (!isChatSpeakAllowed(this.config, chatKey)) {
+      st.pendingBuffer = [];
+      st.pendingReasons.clear();
+      return;
+    }
 
     const nowMs = this.now();
     const reasons = [...st.pendingReasons];
+    const hasChimeIn = reasons.includes('peer_chatter_chimein');
     const isExplicitDirect = reasons.some(
       (r) => r === 'at_mention' || r === 'reply_to_bot' || r === 'poke_self' || r === 'private_message' || r.startsWith('name:')
     );
-    const gate = this._canWakeNow(chatKey, nowMs, { isExplicitDirect });
+    const ownerQQ = String(this.config.ownerQQ || '').trim();
+    const isOwnerDirect = Boolean(ownerQQ) && (
+      chatKey === `private:${ownerQQ}`
+      || (isExplicitDirect && st.pendingBuffer.some((m) => !m.isSelf && String(m.userId) === ownerQQ))
+    );
+    const gate = this._canWakeNow(chatKey, nowMs, { isExplicitDirect, isOwnerDirect });
     if (!gate.ok) {
       // If another turn is currently running, retry once after short backoff
       if (gate.reason === 'already_in_flight') {
@@ -376,6 +411,10 @@ export class SocialRouter {
         }, 2000);
         st.debounceTimer.unref?.();
         return;
+      }
+      if (hasChimeIn) {
+        st.consecutivePeerMsgs = 0;
+        st.lastChimeInMs = nowMs;
       }
       const droppedCount = st.pendingBuffer.length;
       st.pendingBuffer = [];
@@ -388,6 +427,10 @@ export class SocialRouter {
     st.pendingReasons.clear();
     st.firstPendingMs = 0;
     st.lastWakeMs = nowMs;
+    if (hasChimeIn) {
+      st.consecutivePeerMsgs = 0;
+      st.lastChimeInMs = nowMs;
+    }
     this.wakeTimestamps.push(nowMs);
     this.inFlightChats.add(chatKey);
 
@@ -442,7 +485,7 @@ export class SocialRouter {
     const d = new Date(nowMs);
     const dayKey = `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
     const targets = [
-      ...(this.config.allow?.groups || []).map((g) => `group:${g}`),
+      ...(this.config.allow?.groups || []).map((g) => `group:${g}`).filter((ck) => isChatSpeakAllowed(this.config, ck)),
       ...(this.config.allow?.private || []).map((p) => `private:${p}`),
     ];
 

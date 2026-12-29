@@ -1,0 +1,747 @@
+// Settings tab: whitelist / owner / names, social sliders, model presets, reverse-WS transport,
+// tool sandbox & Windows Computer Use toggles with live CUA health chips. C# 5 only.
+
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+
+namespace AntigravityQQStudio
+{
+    public sealed partial class MainWindow
+    {
+        private static readonly string[] TransportValues = new string[] { "reverse-ws", "auto", "forward-ws", "both" };
+        private static readonly string[] ChatModels = new string[] { "gemini-helium-low", "gemini-helium-medium", "gemini-helium-high", "gemini-helium-xhigh", "gemini-4-carbon-high", "gemini-4-neon-high", "flash" };
+        private static readonly string[] ConsModels = new string[] { "gemini-helium-medium", "gemini-helium-high", "gemini-helium-low", "flash_lite" };
+        private static readonly string[] TtsTriggerValues = new string[] { "on-demand", "auto" };
+        private static readonly string[] TtsProviderValues = new string[] { "edge-neural", "gpt-sovits", "windows-sapi" };
+        private static readonly string[] TtsEdgeVoiceIds = new string[] { "zh-CN-XiaoyiNeural", "zh-CN-XiaoxiaoNeural", "zh-CN-XiaoshuangNeural", "ja-JP-NanamiNeural" };
+        private static readonly string[] TtsLangValues = new string[] { "zh", "ja", "auto" };
+
+        private TextBox _cfgOwnerBox, _cfgGroupsBox, _cfgPrivateBox, _cfgDenyUsersBox, _cfgBotNamesBox;
+        private ComboBox _cfgModelBox, _cfgConsModelBox, _cfgTransportCombo;
+        private TextBox _cfgRevPortBox, _cfgRevPathBox, _cfgMaxEpTurnsBox, _cfgMaxWakesHrBox, _cfgMaxSendsMinBox;
+        private Slider _cfgActiveProb, _cfgAmbientProb;
+        private TextBlock _cfgActiveProbLbl, _cfgAmbientProbLbl;
+        private CheckBox _cfgPersonaDrivenChk, _cfgProactiveChk, _cfgWebSearchChk, _cfgBrowserChk, _cfgCuaChk, _cfgCuaGroupChk, _cfgKeepAwakeChk;
+        private CheckBox _cfgTtsEnabledChk, _cfgTtsFallbackChk;
+        private ComboBox _cfgTtsTriggerCombo, _cfgTtsProviderCombo, _cfgTtsEdgeVoiceCombo, _cfgSovitsLangCombo;
+        private TextBox _cfgTtsRateBox, _cfgTtsPitchBox, _cfgSovitsUrlBox, _cfgSovitsRefBox, _cfgSovitsPromptBox, _ttsPreviewBox;
+        private StackPanel _boxTtsEdge, _boxTtsSovits;
+        private TextBlock _ttsPreviewStatus;
+        private MediaPlayer _ttsMediaPlayer;
+        private WrapPanel _cuaChips;
+        private TextBlock _cuaHint;
+        private StackPanel _settingsSpeakPanel;
+        private readonly List<string> _draftSpeakGroups = new List<string>();
+        private readonly Dictionary<string, Button> _skinSwatchBtns = new Dictionary<string, Button>();
+
+        private UIElement BuildSettingsTab()
+        {
+            Color band = BandColors.ForTab("settings");
+            StackPanel page = new StackPanel();
+            page.Children.Add(DualPageTitle("常用设置（皮肤、管理员、群名单与说话频率）", "QQ 与系统配置", "MIXING CONSOLE", band, "settings"));
+
+            // ----- Visual 1-Click Architectural Skin Switcher Card -----
+            UniformGridCompat skinWrap = new UniformGridCompat(3);
+            _skinSwatchBtns.Clear();
+            for (int si = 0; si < ThemeManager.Skins.Length; si++)
+            {
+                SkinSpec sp = ThemeManager.Skins[si];
+                StackPanel cardCol = new StackPanel();
+                StackPanel topRow = new StackPanel { Orientation = Orientation.Horizontal };
+                Border dot = new Border
+                {
+                    Width = 10,
+                    Height = 10,
+                    CornerRadius = new CornerRadius(Ui.CurrentKind == SkinStyleKind.ModernGlass || Ui.CurrentKind == SkinStyleKind.AnimeDiary ? 5 : 0),
+                    Background = ThemeManager.Brush(sp.Swatch),
+                    Margin = new Thickness(0, 0, 7, 0),
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                topRow.Children.Add(dot);
+                topRow.Children.Add(Ui.Text(sp.FullName, 12.5, FontWeights.Bold, "Bd.Text"));
+                cardCol.Children.Add(topRow);
+                TextBlock desc = Ui.Muted(sp.StyleSummary);
+                desc.FontSize = 11;
+                desc.Margin = new Thickness(17, 3, 0, 0);
+                cardCol.Children.Add(desc);
+
+                Button sb = Ui.Btn("", null);
+                sb.HorizontalContentAlignment = HorizontalAlignment.Left;
+                sb.Content = cardCol;
+                sb.Padding = new Thickness(12, 8, 12, 8);
+                sb.Margin = new Thickness(0, 0, 8, 8);
+                string capId = sp.Id;
+                sb.Click += delegate { ApplySkinChoice(capId); };
+                _skinSwatchBtns[sp.Id] = sb;
+                skinWrap.AddChild(sb);
+            }
+            RefreshSkinSwatchesVisual();
+            page.Children.Add(DualCard(
+                "🎨 界面视觉皮肤切换（4 大独立 UI 风格：圆角毛玻璃 / 二次元手账 / 赛博终端 / 像素舞台）",
+                "🎨 界面视觉皮肤架构引擎 (圆角、材质、按钮、阴影、背景与排版整体变形)",
+                BandColors.Mujica, skinWrap, null));
+
+            // ----- Engine & CUA health (Pro Only) -----
+            StackPanel engL = new StackPanel();
+            WrapPanel tr = Ui.Row();
+            _cfgTransportCombo = Ui.Combo(320, false, new string[]
+            {
+                "reverse-ws（推荐 · 内置自研无头 NTQQ 引擎）",
+                "auto（默认 · 自动启用自研反向 WS 直连）",
+                "forward-ws（外部正向 WS+HTTP 兼容模式）",
+                "both（同时启用）"
+            });
+            _cfgTransportCombo.SelectedIndex = 0;
+            tr.Children.Add(Ui.Field("自研反向 WS 传输模式", _cfgTransportCombo));
+            _cfgRevPortBox = Ui.Input("", 110);
+            tr.Children.Add(Ui.Field("反向 WS 端口", _cfgRevPortBox));
+            engL.Children.Add(tr);
+            _cfgRevPathBox = Ui.Input("/onebot/v11/ws", 0);
+            engL.Children.Add(Ui.Field("反向 WS 路径", _cfgRevPathBox));
+            WrapPanel engBtns = Ui.Row();
+            Button goLogin = Ui.SmallBtn("前往「QQ 扫码登录」面板", null);
+            goLogin.Click += delegate { SwitchTab("qqlogin"); };
+            engBtns.Children.Add(goLogin);
+            Button restart = Ui.SmallBtn("重启 NTQQ 内核", null);
+            restart.Click += async delegate { await PostNtqqActionAsync("/api/ntqq/restart", "正在重启无头 QQ 内核..."); };
+            engBtns.Children.Add(restart);
+            engL.Children.Add(engBtns);
+
+            StackPanel engR = new StackPanel();
+            engR.Children.Add(Ui.Text("桌面操控权限 & 息屏防休眠状态", 12.5, FontWeights.Black, "Bd.Muted"));
+            _cuaChips = Ui.Row();
+            _cuaChips.Margin = new Thickness(0, 8, 0, 8);
+            _cuaChips.Children.Add(Ui.ToneChip("WinCuaHelper: 检测中...", "warn"));
+            engR.Children.Add(_cuaChips);
+            _cuaHint = Ui.Muted("内置原生 NTQQ 引擎直连本机反向 WS，无需第三方签名服或 Docker。开启防息屏保活后，物理屏幕亮度调至 0 也可保持会话活跃以执行桌面操控。");
+            _cuaHint.LineHeight = 19;
+            engR.Children.Add(_cuaHint);
+
+            Button reCheck = Ui.SmallBtn("重新自检", null);
+            reCheck.Click += async delegate { await RefreshLiveStatusAsync(true); };
+            page.Children.Add(ProOnly(Ui.Card("原生 NTQQ 协议引擎 & 桌面操控 (Computer Use) 实时自检", BandColors.Morfonica, Ui.Columns(engL, engR, 1, 1), reCheck)));
+
+            // ----- Whitelist & social -----
+            StackPanel wl = new StackPanel();
+            _cfgOwnerBox = Ui.Input("", 0);
+            _cfgBotNamesBox = Ui.Input("", 0);
+            wl.Children.Add(Ui.Columns(
+                DualField("主人 / 管理员 QQ 号", "管理员 QQ (ownerQQ)", _cfgOwnerBox),
+                DualField("机器人的名字（被叫名字触发回复）", "机器人称呼关键词（逗号分隔）", _cfgBotNamesBox), 1, 1));
+            _cfgGroupsBox = Ui.Input("", 0);
+            _cfgGroupsBox.TextChanged += delegate { RenderSettingsSpeakGroups(SplitQqIdCsv(_cfgGroupsBox.Text)); };
+            wl.Children.Add(DualField("白名单 QQ 群号（多个群用逗号隔开，加进白名单后还需在下方勾选才会说话）", "允许群白名单 allow.groups（英文逗号分隔，留空拒绝所有群）", _cfgGroupsBox));
+
+            StackPanel speakCardInner = new StackPanel();
+            DockPanel speakHdrRow = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
+            StackPanel speakMiniBtns = new StackPanel { Orientation = Orientation.Horizontal };
+            Button sAllOn = Ui.SmallBtn("全选", null);
+            sAllOn.Padding = new Thickness(7, 2, 7, 2);
+            sAllOn.Click += delegate
+            {
+                string[] ids = SplitQqIdCsv(_cfgGroupsBox.Text);
+                _draftSpeakGroups.Clear();
+                for (int i = 0; i < ids.Length; i++) if (!_draftSpeakGroups.Contains(ids[i])) _draftSpeakGroups.Add(ids[i]);
+                RenderSettingsSpeakGroups(ids);
+            };
+            speakMiniBtns.Children.Add(sAllOn);
+            Button sAllOff = Ui.SmallBtn("全不选", null);
+            sAllOff.Padding = new Thickness(7, 2, 7, 2);
+            sAllOff.Margin = new Thickness(0);
+            sAllOff.Click += delegate
+            {
+                _draftSpeakGroups.Clear();
+                RenderSettingsSpeakGroups(SplitQqIdCsv(_cfgGroupsBox.Text));
+            };
+            speakMiniBtns.Children.Add(sAllOff);
+            DockPanel.SetDock(speakMiniBtns, Dock.Right);
+            speakHdrRow.Children.Add(speakMiniBtns);
+            TextBlock speakLbl = Ui.Text("白名单群聊发言勾选（勾选后才允许在群里说话，未勾选仅静默旁听）：", 12, FontWeights.Black, "Bd.Primary");
+            speakLbl.VerticalAlignment = VerticalAlignment.Center;
+            speakHdrRow.Children.Add(speakLbl);
+            speakCardInner.Children.Add(speakHdrRow);
+            _settingsSpeakPanel = new StackPanel();
+            speakCardInner.Children.Add(_settingsSpeakPanel);
+            Border speakWell = Ui.Well(speakCardInner);
+            speakWell.Margin = new Thickness(0, 0, 12, 10);
+            wl.Children.Add(speakWell);
+            _cfgPrivateBox = Ui.Input("", 0);
+            wl.Children.Add(DualField("允许私聊的好友 QQ 号（留空则只有管理员能私聊）", "允许私聊白名单（英文逗号分隔，留空则仅允许管理员私聊）", _cfgPrivateBox));
+            _cfgDenyUsersBox = Ui.Input("", 0);
+            wl.Children.Add(DualField("不理睬的群友黑名单（填不想让她搭理的 QQ 号）", "群友黑名单（不回复指定 QQ 号消息，即使群内 @ 也不理会）", _cfgDenyUsersBox));
+
+            _cfgMaxWakesHrBox = Ui.Input("", 0);
+            _cfgMaxSendsMinBox = Ui.Input("", 0);
+            wl.Children.Add(ProOnly(Ui.Columns(Ui.Field("每小时最大唤醒次数", _cfgMaxWakesHrBox), Ui.Field("每分钟最大发送条数 (防刷屏)", _cfgMaxSendsMinBox), 1, 1)));
+
+            // One-Click Reply Frequency Preset Bar!
+            WrapPanel freqBar = Ui.Row();
+            TextBlock freqLbl = Ui.Muted("群里说话频率一键预设：");
+            freqLbl.VerticalAlignment = VerticalAlignment.Center;
+            freqLbl.Margin = new Thickness(0, 0, 8, 0);
+            freqBar.Children.Add(freqLbl);
+            Button pQuiet = Ui.SmallBtn("安静高冷 (仅被@才回)", null);
+            pQuiet.Click += delegate { ApplyTalkPreset("quiet"); };
+            freqBar.Children.Add(pQuiet);
+            Button pBal = Ui.SmallBtn("自然适中 (推荐)", null);
+            pBal.Click += delegate { ApplyTalkPreset("balanced"); };
+            freqBar.Children.Add(pBal);
+            Button pLive = Ui.SmallBtn("元气话痨 (爱接话)", null);
+            pLive.Margin = new Thickness(0);
+            pLive.Click += delegate { ApplyTalkPreset("lively"); };
+            freqBar.Children.Add(pLive);
+            Border freqWell = Ui.Well(freqBar);
+            freqWell.Margin = new Thickness(0, 4, 12, 10);
+            wl.Children.Add(freqWell);
+
+            wl.Children.Add(Ui.Columns(
+                BuildSliderField("大家聊嗨时的接话积极度 (0~1)", out _cfgActiveProb, out _cfgActiveProbLbl),
+                BuildSliderField("平时随便插话概率 (0=仅被叫才回)", out _cfgAmbientProb, out _cfgAmbientProbLbl), 1, 1));
+            _cfgPersonaDrivenChk = new CheckBox { Content = "按人设性格自动调节群聊活跃度" };
+            _cfgProactiveChk = new CheckBox { Content = "群里冷场较久时允许主动找话题" };
+            wl.Children.Add(_cfgPersonaDrivenChk);
+            wl.Children.Add(_cfgProactiveChk);
+            FrameworkElement wlCard = DualCard("基础资料、群白名单与黑名单", "QQ 白名单、称呼与安全限流", BandColors.Popipa, wl, null);
+
+            // ----- Models & tools -----
+            StackPanel md = new StackPanel();
+            _cfgModelBox = Ui.Combo(0, true, ChatModels);
+            md.Children.Add(DualField("回复模型档位（日常推荐默认 gemini-helium-low，回复最快）", "聊天主模型 (推荐 gemini-helium-low：极速回复 · 可手动输入其它模型名)", _cfgModelBox));
+            _cfgConsModelBox = Ui.Combo(0, true, ConsModels);
+            md.Children.Add(ProOnly(Ui.Field("睡眠记忆整理模型 (推荐 gemini-helium-medium：提炼精准且省配额)", _cfgConsModelBox)));
+            _cfgMaxEpTurnsBox = Ui.Input("", 120);
+            _cfgMaxEpTurnsBox.HorizontalAlignment = HorizontalAlignment.Left;
+            md.Children.Add(ProOnly(Ui.Field("单 Episode 最大复用轮数", _cfgMaxEpTurnsBox)));
+            _cfgWebSearchChk = new CheckBox { Content = "允许上网查资料（问新闻、百科、天气时可联网搜索）" };
+            _cfgBrowserChk = new CheckBox { Content = "允许打开群友发的网页链接看内容" };
+            _cfgKeepAwakeChk = new CheckBox { Content = "挂机防休眠（防止电脑自动睡眠锁屏导致机器人断线）" };
+            _cfgCuaChk = new CheckBox { Content = "允许 Windows 原生桌面操控 Computer Use (仅限管理员授权)" };
+            _cfgCuaGroupChk = new CheckBox { Content = "允许管理员在白名单群聊中 @机器人 触发单回合桌面操控" };
+            md.Children.Add(_cfgWebSearchChk);
+            md.Children.Add(_cfgBrowserChk);
+            md.Children.Add(_cfgKeepAwakeChk);
+            md.Children.Add(ProOnly(_cfgCuaChk));
+            md.Children.Add(ProOnly(_cfgCuaGroupChk));
+
+            TextBlock mmTip = Ui.Muted("提示：机器人已原生支持「看群聊图片/表情包」、「听 QQ 语音条 / MP3」与「发 QQ 语音条」♪");
+            mmTip.Margin = new Thickness(0, 10, 0, 0);
+            mmTip.LineHeight = 19;
+            md.Children.Add(SimpleOnly(mmTip));
+            FrameworkElement mdCard = DualCard("回复速度与实用能力开关", "模型与工具沙箱权限", BandColors.Roselia, md, null);
+
+            page.Children.Add(Ui.Columns(wlCard, mdCard, 1, 1));
+
+            // ----- QQ Native Voice (PTT) & Girl TTS / GPT-SoVITS Card -----
+            StackPanel ttsL = new StackPanel();
+            _cfgTtsTriggerCombo = Ui.Combo(0, false, new string[]
+            {
+                "仅按需触发（说「发个语音 / 说句话听听 / 唱一句」才发）",
+                "智能混合（被要求必发 + 平时短句也可发语音）"
+            });
+            _cfgTtsTriggerCombo.SelectedIndex = 0;
+            _cfgTtsProviderCombo = Ui.Combo(0, false, new string[]
+            {
+                "内置微软神经网络少女音（免配置开箱即用）",
+                "GPT-SoVITS 原声克隆（接入千早爱音语音模型）",
+                "本地系统离线语音 (Windows SAPI)"
+            });
+            _cfgTtsProviderCombo.SelectedIndex = 0;
+            _cfgTtsProviderCombo.SelectionChanged += delegate { SyncTtsProviderVisibility(); };
+            ttsL.Children.Add(Ui.Columns(
+                Ui.Field("什么时候发语音条", _cfgTtsTriggerCombo),
+                Ui.Field("语音合成引擎", _cfgTtsProviderCombo), 1, 1));
+
+            _boxTtsEdge = new StackPanel();
+            _cfgTtsEdgeVoiceCombo = Ui.Combo(0, false, new string[]
+            {
+                "晓伊 · 元气活泼少女音（推荐 · 高中女生感）",
+                "晓晓 · 清亮自然少女音",
+                "晓双 · 灵动甜美萌系音",
+                "七海 · 日系动漫少女音（适合日语台词）"
+            });
+            _cfgTtsEdgeVoiceCombo.SelectedIndex = 0;
+            _boxTtsEdge.Children.Add(Ui.Field("微软少女音色选择", _cfgTtsEdgeVoiceCombo));
+            _cfgTtsRateBox = Ui.Input("+4%", 0);
+            _cfgTtsPitchBox = Ui.Input("+5Hz", 0);
+            _boxTtsEdge.Children.Add(ProOnly(Ui.Columns(
+                Ui.Field("语速微调 (如 +4%)", _cfgTtsRateBox),
+                Ui.Field("音调微调 (如 +5Hz)", _cfgTtsPitchBox), 1, 1)));
+            ttsL.Children.Add(_boxTtsEdge);
+
+            _boxTtsSovits = new StackPanel { Visibility = Visibility.Collapsed };
+            _cfgSovitsUrlBox = Ui.Input("http://127.0.0.1:9880", 0);
+            _cfgSovitsLangCombo = Ui.Combo(0, false, new string[] { "中文 (zh)", "日语 (ja)", "自动 (auto)" });
+            _cfgSovitsLangCombo.SelectedIndex = 0;
+            _boxTtsSovits.Children.Add(Ui.Columns(
+                Ui.Field("GPT-SoVITS 服务地址", _cfgSovitsUrlBox),
+                Ui.Field("合成语种", _cfgSovitsLangCombo), 2, 1));
+            _cfgSovitsRefBox = Ui.Input("", 0);
+            _boxTtsSovits.Children.Add(Ui.Field("参考音频路径 (.wav，可选，填爱音 3~10 秒干声路径即可克隆)", _cfgSovitsRefBox));
+            _cfgSovitsPromptBox = Ui.Input("", 0);
+            _boxTtsSovits.Children.Add(Ui.Field("参考音频对应台词 (可选)", _cfgSovitsPromptBox));
+            _cfgTtsFallbackChk = new CheckBox { Content = "GPT-SoVITS 未启动时自动回退微软少女音（防止发不出消息）", IsChecked = true };
+            _boxTtsSovits.Children.Add(ProOnly(_cfgTtsFallbackChk));
+            ttsL.Children.Add(_boxTtsSovits);
+
+            StackPanel ttsR = new StackPanel();
+            _ttsPreviewBox = Ui.Input("你好呀！我是千早爱音，今天也要一起开心聊天哦！", 0);
+            ttsR.Children.Add(Ui.Field("快速试听 & 一键发测试语音条", _ttsPreviewBox));
+            WrapPanel ttsBtns = Ui.Row();
+            Button btnListen = Ui.Btn("▶ 本机试听音色", "primary");
+            btnListen.Click += async delegate { await TestTtsPreviewAsync(false); };
+            ttsBtns.Children.Add(btnListen);
+            Button btnSendOwner = Ui.Btn("★ 发测试语音到管理员 QQ", null);
+            btnSendOwner.Click += async delegate { await TestTtsPreviewAsync(true); };
+            ttsBtns.Children.Add(btnSendOwner);
+            ttsR.Children.Add(ttsBtns);
+            _ttsPreviewStatus = Ui.Muted("提示：在群里或私聊对她说「发个语音」「说句话听听」「唱一句」，她就会用带动态声波的原生 QQ 语音条回复你 ♪");
+            _ttsPreviewStatus.Margin = new Thickness(0, 10, 0, 0);
+            _ttsPreviewStatus.LineHeight = 19;
+            ttsR.Children.Add(_ttsPreviewStatus);
+
+            _cfgTtsEnabledChk = new CheckBox { Content = "启用发送 QQ 语音条", IsChecked = true, Margin = new Thickness(0) };
+            page.Children.Add(DualCard(
+                "QQ 语音条发送与少女音色（对她说「发个语音 / 说句话听听」即可触发）",
+                "TTS 原生 QQ 语音条引擎 (微软神经网络少女音 + GPT-SoVITS 爱音原声克隆接口)",
+                BandColors.Pasupare, Ui.Columns(ttsL, ttsR, 1.15, 1), _cfgTtsEnabledChk));
+
+            WrapPanel saveRow = Ui.Row();
+            saveRow.Margin = new Thickness(0, 0, 0, 20);
+            Button save = Ui.Btn("★ 保存设置并立即生效", "primary");
+            save.Click += async delegate { await SaveSettingsAsync(); };
+            saveRow.Children.Add(save);
+            TextBlock note = Ui.Muted("点击保存后无需重启，立即生效 ★");
+            RegisterDualText(note, "点击保存后无需重启，立即生效 ★", "白名单、管理员 QQ、模型、称呼、限流与防息屏保活立即热生效；修改反向 WS 端口或路径后需重启网关与 NTQQ 内核。");
+            note.VerticalAlignment = VerticalAlignment.Center;
+            saveRow.Children.Add(note);
+            page.Children.Add(saveRow);
+            return Ui.Scroll(page);
+        }
+
+        private void ApplyTalkPreset(string kind)
+        {
+            if (kind == "quiet")
+            {
+                _cfgPersonaDrivenChk.IsChecked = false;
+                _cfgProactiveChk.IsChecked = false;
+                _cfgActiveProb.Value = 0.35;
+                _cfgAmbientProb.Value = 0.0;
+                _cfgMaxWakesHrBox.Text = "80";
+                _cfgMaxSendsMinBox.Text = "10";
+                ShowToast("已选「安静高冷」预设（点下方保存设置生效）");
+            }
+            else if (kind == "lively")
+            {
+                _cfgPersonaDrivenChk.IsChecked = false;
+                _cfgProactiveChk.IsChecked = true;
+                _cfgActiveProb.Value = 0.95;
+                _cfgAmbientProb.Value = 0.60;
+                _cfgMaxWakesHrBox.Text = "180";
+                _cfgMaxSendsMinBox.Text = "16";
+                ShowToast("已选「元气话痨」预设（点下方保存设置生效）");
+            }
+            else
+            {
+                _cfgPersonaDrivenChk.IsChecked = true;
+                _cfgProactiveChk.IsChecked = false;
+                _cfgActiveProb.Value = 0.80;
+                _cfgAmbientProb.Value = 0.25;
+                _cfgMaxWakesHrBox.Text = "120";
+                _cfgMaxSendsMinBox.Text = "12";
+                ShowToast("已选「自然适中」推荐预设（点下方保存设置生效）");
+            }
+        }
+
+        private FrameworkElement BuildSliderField(string label, out Slider slider, out TextBlock valueLbl)
+        {
+            DockPanel row = new DockPanel();
+            TextBlock v = Ui.Text("0.00", 12.5, FontWeights.Black, "Bd.Primary");
+            v.TextWrapping = TextWrapping.NoWrap;
+            Border vb = new Border { CornerRadius = new CornerRadius(ThemeManager.Current.InputRadius), BorderThickness = new Thickness(1), Padding = new Thickness(8, 2, 8, 2), Margin = new Thickness(10, 0, 0, 0), Child = v, VerticalAlignment = VerticalAlignment.Center };
+            vb.SetResourceReference(Border.BackgroundProperty, "Bd.BarTrack");
+            vb.SetResourceReference(Border.BorderBrushProperty, "Bd.CardEdge");
+            DockPanel.SetDock(vb, Dock.Right);
+            row.Children.Add(vb);
+            Slider s = new Slider { Minimum = 0, Maximum = 1, SmallChange = 0.05, LargeChange = 0.1, TickFrequency = 0.05, IsSnapToTickEnabled = true };
+            TextBlock capturedV = v;
+            s.ValueChanged += delegate { capturedV.Text = s.Value.ToString("0.00", CultureInfo.InvariantCulture); };
+            row.Children.Add(s);
+            slider = s;
+            valueLbl = v;
+            return Ui.Field(label, row);
+        }
+
+        private void RenderCuaChips(bool helperOk, bool locked, bool awakeActive, int pid)
+        {
+            if (_cuaChips == null) return;
+            _cuaChips.Children.Clear();
+            _cuaChips.Children.Add(Ui.ToneChip("WinCuaHelper: " + (helperOk ? "已就绪 (UIAutomation)" : "未编译 (运行 build-win.ps1)"), helperOk ? "good" : "warn"));
+            _cuaChips.Children.Add(Ui.ToneChip("锁屏状态: " + (locked ? "已锁屏 (CUA 不可用)" : "桌面已解锁"), locked ? "bad" : "good"));
+            _cuaChips.Children.Add(Ui.ToneChip("防息屏保活: " + (awakeActive ? ("运行中" + (pid > 0 ? " PID " + pid : "")) : (_isKeepAwakeEnabled ? "待启动" : "未启用")), awakeActive ? "good" : (_isKeepAwakeEnabled ? "warn" : "muted")));
+            _cuaChips.Children.Add(Ui.ToneChip("桌面操控: " + (_isCuaEnabled ? "已开启" : "已关闭"), _isCuaEnabled ? "info" : "muted"));
+        }
+
+        private static void SelectComboValue(ComboBox cb, string value)
+        {
+            if (cb == null) return;
+            if (cb.IsEditable)
+            {
+                cb.Text = value ?? "";
+                return;
+            }
+            for (int i = 0; i < cb.Items.Count; i++)
+            {
+                if (cb.Items[i] != null && cb.Items[i].ToString() == value) { cb.SelectedIndex = i; return; }
+            }
+        }
+
+        private async Task LoadConfigAsync()
+        {
+            try
+            {
+                Dictionary<string, object> res = await _client.RequestJsonAsync(_client.GatewayBase, "/api/config", "GET", null, 5000);
+                Dictionary<string, object> cfg = BackendClient.GetObj(res, "config");
+                if (cfg == null) return;
+
+                Dictionary<string, object> allow = BackendClient.GetObj(cfg, "allow");
+                Dictionary<string, object> deny = BackendClient.GetObj(cfg, "deny");
+                ArrayList grps = BackendClient.GetList(allow, "groups");
+                _allowGroups.Clear();
+                for (int i = 0; i < grps.Count; i++) if (grps[i] != null) _allowGroups.Add(grps[i].ToString());
+                object rawSpeakObj = (allow != null && allow.ContainsKey("speakGroups")) ? allow["speakGroups"] : null;
+                _speakGroups.Clear();
+                if (rawSpeakObj is ArrayList)
+                {
+                    _speakGroupsConfigured = true;
+                    ArrayList spkArr = (ArrayList)rawSpeakObj;
+                    for (int i = 0; i < spkArr.Count; i++) if (spkArr[i] != null) _speakGroups.Add(spkArr[i].ToString());
+                }
+                else
+                {
+                    _speakGroupsConfigured = false;
+                }
+                RenderOverviewSpeakGroups();
+                RenderLoginWhitelistChecklist();
+
+                bool editing = _tabViews.ContainsKey("settings") && _tabViews["settings"].IsKeyboardFocusWithin;
+                if (!editing)
+                {
+                    _draftSpeakGroups.Clear();
+                    _draftSpeakGroups.AddRange(EffectiveSpeakGroupsList());
+                    _cfgOwnerBox.Text = BackendClient.GetStr(cfg, "ownerQQ", "");
+                    _cfgGroupsBox.Text = JoinList(grps);
+                    RenderSettingsSpeakGroups(SplitQqIdCsv(_cfgGroupsBox.Text));
+                    _cfgPrivateBox.Text = JoinList(BackendClient.GetList(allow, "private"));
+                    _cfgDenyUsersBox.Text = JoinList(BackendClient.GetList(deny, "users"));
+                    _cfgBotNamesBox.Text = JoinList(BackendClient.GetList(cfg, "botNames"));
+
+                    Dictionary<string, object> rt = BackendClient.GetObj(cfg, "runtime");
+                    SelectComboValue(_cfgModelBox, BackendClient.GetStr(rt, "model", "gemini-helium-low"));
+                    SelectComboValue(_cfgConsModelBox, BackendClient.GetStr(rt, "consolidatorModel", "gemini-helium-medium"));
+                    _cfgMaxEpTurnsBox.Text = BackendClient.GetInt(rt, "maxEpisodeTurns", 6).ToString(CultureInfo.InvariantCulture);
+                    _cfgWebSearchChk.IsChecked = BackendClient.GetBool(rt, "allowWebSearch", true);
+                    _cfgBrowserChk.IsChecked = BackendClient.GetBool(rt, "allowBrowser", true);
+                    _cfgCuaChk.IsChecked = BackendClient.GetBool(rt, "allowComputerUse", false);
+                    _cfgCuaGroupChk.IsChecked = BackendClient.GetBool(rt, "computerUseAllowOwnerGroupAt", true);
+                    _cfgKeepAwakeChk.IsChecked = BackendClient.GetBool(rt, "keepDisplayAwake", false);
+
+                    Dictionary<string, object> ob = BackendClient.GetObj(cfg, "onebot");
+                    string trn = BackendClient.GetStr(ob, "transport", "reverse-ws");
+                    int tIdx = Array.IndexOf(TransportValues, trn);
+                    _cfgTransportCombo.SelectedIndex = tIdx >= 0 ? tIdx : 0;
+                    Dictionary<string, object> rev = BackendClient.GetObj(ob, "reverseWs");
+                    _cfgRevPortBox.Text = BackendClient.GetInt(rev, "port", 3021).ToString(CultureInfo.InvariantCulture);
+                    _cfgRevPathBox.Text = BackendClient.GetStr(rev, "path", "/onebot/v11/ws");
+
+                    Dictionary<string, object> social = BackendClient.GetObj(cfg, "social");
+                    Dictionary<string, object> rl = BackendClient.GetObj(social, "rateLimit");
+                    _cfgPersonaDrivenChk.IsChecked = BackendClient.GetBool(social, "personaDrivenEngagement", true);
+                    _cfgProactiveChk.IsChecked = BackendClient.GetBool(social, "proactiveEnabled", false);
+                    _cfgActiveProb.Value = BackendClient.GetDouble(social, "activeReplyProbability", 0.85);
+                    _cfgAmbientProb.Value = BackendClient.GetDouble(social, "ambientReplyProbability", 0.38);
+                    _cfgActiveProbLbl.Text = _cfgActiveProb.Value.ToString("0.00", CultureInfo.InvariantCulture);
+                    _cfgAmbientProbLbl.Text = _cfgAmbientProb.Value.ToString("0.00", CultureInfo.InvariantCulture);
+                    _cfgMaxWakesHrBox.Text = BackendClient.GetInt(rl, "maxWakesPerHour", 120).ToString(CultureInfo.InvariantCulture);
+                    _cfgMaxSendsMinBox.Text = BackendClient.GetInt(rl, "maxSendsPerMinute", 12).ToString(CultureInfo.InvariantCulture);
+
+                    Dictionary<string, object> tts = BackendClient.GetObj(cfg, "tts");
+                    Dictionary<string, object> gs = BackendClient.GetObj(tts, "gptSovits");
+                    _cfgTtsEnabledChk.IsChecked = BackendClient.GetBool(tts, "enabled", true);
+                    int trigIdx = Array.IndexOf(TtsTriggerValues, BackendClient.GetStr(tts, "triggerMode", "on-demand"));
+                    _cfgTtsTriggerCombo.SelectedIndex = trigIdx >= 0 ? trigIdx : 0;
+                    int provIdx = Array.IndexOf(TtsProviderValues, BackendClient.GetStr(tts, "provider", "edge-neural"));
+                    _cfgTtsProviderCombo.SelectedIndex = provIdx >= 0 ? provIdx : 0;
+                    int voiceIdx = Array.IndexOf(TtsEdgeVoiceIds, BackendClient.GetStr(tts, "edgeVoice", "zh-CN-XiaoyiNeural"));
+                    _cfgTtsEdgeVoiceCombo.SelectedIndex = voiceIdx >= 0 ? voiceIdx : 0;
+                    _cfgTtsRateBox.Text = BackendClient.GetStr(tts, "rate", "+4%");
+                    _cfgTtsPitchBox.Text = BackendClient.GetStr(tts, "pitch", "+5Hz");
+                    _cfgTtsFallbackChk.IsChecked = BackendClient.GetBool(tts, "fallbackToEdge", true);
+                    _cfgSovitsUrlBox.Text = BackendClient.GetStr(gs, "endpoint", "http://127.0.0.1:9880");
+                    _cfgSovitsRefBox.Text = BackendClient.GetStr(gs, "refAudioPath", "");
+                    _cfgSovitsPromptBox.Text = BackendClient.GetStr(gs, "promptText", "");
+                    int langIdx = Array.IndexOf(TtsLangValues, BackendClient.GetStr(gs, "textLang", "zh"));
+                    _cfgSovitsLangCombo.SelectedIndex = langIdx >= 0 ? langIdx : 0;
+                    SyncTtsProviderVisibility();
+                }
+
+                // Pick a sensible default chat key on first launch.
+                if (GetSelectedChatKey() == "group:123456789")
+                {
+                    string firstValidGroup = "";
+                    for (int gi = 0; gi < grps.Count; gi++)
+                    {
+                        string cand = grps[gi] != null ? grps[gi].ToString().Trim() : "";
+                        if (cand.Length >= 5) { firstValidGroup = cand; break; }
+                    }
+                    if (!string.IsNullOrEmpty(firstValidGroup)) SetSelectedChatKey("group:" + firstValidGroup);
+                    else
+                    {
+                        string ownerVal = BackendClient.GetStr(cfg, "ownerQQ", "").Trim();
+                        ArrayList privs = BackendClient.GetList(allow, "private");
+                        if (!string.IsNullOrEmpty(ownerVal)) SetSelectedChatKey("private:" + ownerVal);
+                        else if (privs.Count > 0) SetSelectedChatKey("private:" + privs[0]);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static string[] SplitQqIdCsv(string raw)
+        {
+            string[] rawParts = SplitCsv(raw);
+            List<string> clean = new List<string>();
+            for (int i = 0; i < rawParts.Length; i++)
+            {
+                string s = rawParts[i] != null ? rawParts[i].Trim() : "";
+                if (!string.IsNullOrEmpty(s) && s != "0") clean.Add(s);
+            }
+            return clean.ToArray();
+        }
+
+        private void RefreshSkinSwatchesVisual()
+        {
+            foreach (KeyValuePair<string, Button> kv in _skinSwatchBtns)
+            {
+                bool active = kv.Key == ThemeManager.SkinId;
+                kv.Value.BorderThickness = new Thickness(2);
+                kv.Value.BorderBrush = ThemeManager.Brush(active ? ThemeManager.Current.Primary : ThemeManager.Current.Ink);
+                if (active) kv.Value.SetResourceReference(Control.BackgroundProperty, "Bd.Popover");
+                else kv.Value.SetResourceReference(Control.BackgroundProperty, "Bd.KeyBg");
+            }
+        }
+
+        private void OnDraftSettingsSpeakToggled(string gid, bool want)
+        {
+            if (want) { if (!_draftSpeakGroups.Contains(gid)) _draftSpeakGroups.Add(gid); }
+            else { _draftSpeakGroups.Remove(gid); }
+            RenderSettingsSpeakGroups(SplitQqIdCsv(_cfgGroupsBox != null ? _cfgGroupsBox.Text : ""));
+        }
+
+        private void RenderSettingsSpeakGroups(string[] explicitIds)
+        {
+            if (_settingsSpeakPanel == null) return;
+            string[] ids = explicitIds ?? (_cfgGroupsBox != null ? SplitQqIdCsv(_cfgGroupsBox.Text) : _allowGroups.ToArray());
+            _settingsSpeakPanel.Children.Clear();
+            if (ids.Length == 0)
+            {
+                _settingsSpeakPanel.Children.Add(Ui.Muted("先在上方输入框填写白名单群号（或在「QQ 扫码与群开关」点 + 加入白名单），此处会出现各群的「允许说话」勾选框。"));
+                return;
+            }
+            WrapPanel wp = Ui.Row();
+            for (int i = 0; i < ids.Length; i++)
+            {
+                string gid = ids[i];
+                bool speak = _draftSpeakGroups.Contains(gid);
+                wp.Children.Add(BuildSpeakTogglePill(gid, speak, false));
+            }
+            _settingsSpeakPanel.Children.Add(wp);
+        }
+
+        private async Task SaveSettingsAsync()
+        {
+            try
+            {
+                string[] nextGroups = SplitQqIdCsv(_cfgGroupsBox.Text);
+                List<string> validSpeak = new List<string>();
+                for (int i = 0; i < nextGroups.Length; i++)
+                {
+                    if (_draftSpeakGroups.Contains(nextGroups[i]) && !validSpeak.Contains(nextGroups[i]))
+                    {
+                        validSpeak.Add(nextGroups[i]);
+                    }
+                }
+                Dictionary<string, object> allow = new Dictionary<string, object>();
+                allow["groups"] = nextGroups;
+                allow["speakGroups"] = validSpeak.ToArray();
+                allow["private"] = SplitQqIdCsv(_cfgPrivateBox.Text);
+                Dictionary<string, object> deny = new Dictionary<string, object>();
+                deny["users"] = SplitQqIdCsv(_cfgDenyUsersBox.Text);
+
+                int revPort;
+                if (!int.TryParse(_cfgRevPortBox.Text.Trim(), out revPort) || revPort <= 0) revPort = 3021;
+                Dictionary<string, object> rev = new Dictionary<string, object>();
+                rev["port"] = revPort;
+                string revPath = (_cfgRevPathBox.Text ?? "").Trim();
+                rev["path"] = string.IsNullOrEmpty(revPath) ? "/onebot/v11/ws" : revPath;
+                Dictionary<string, object> ob = new Dictionary<string, object>();
+                int tIdx = _cfgTransportCombo.SelectedIndex;
+                ob["transport"] = TransportValues[tIdx >= 0 && tIdx < TransportValues.Length ? tIdx : 0];
+                ob["reverseWs"] = rev;
+
+                int maxEp;
+                if (!int.TryParse(_cfgMaxEpTurnsBox.Text.Trim(), out maxEp) || maxEp <= 0) maxEp = 6;
+                Dictionary<string, object> rt = new Dictionary<string, object>();
+                rt["model"] = string.IsNullOrEmpty((_cfgModelBox.Text ?? "").Trim()) ? "gemini-helium-low" : _cfgModelBox.Text.Trim();
+                rt["consolidatorModel"] = string.IsNullOrEmpty((_cfgConsModelBox.Text ?? "").Trim()) ? "gemini-helium-medium" : _cfgConsModelBox.Text.Trim();
+                rt["maxEpisodeTurns"] = maxEp;
+                rt["allowWebSearch"] = _cfgWebSearchChk.IsChecked == true;
+                rt["allowBrowser"] = _cfgBrowserChk.IsChecked == true;
+                rt["allowComputerUse"] = _cfgCuaChk.IsChecked == true;
+                rt["computerUseAllowOwnerGroupAt"] = _cfgCuaGroupChk.IsChecked == true;
+                rt["keepDisplayAwake"] = _cfgKeepAwakeChk.IsChecked == true;
+
+                int maxWakesHr;
+                if (!int.TryParse(_cfgMaxWakesHrBox.Text.Trim(), out maxWakesHr)) maxWakesHr = 120;
+                int maxSendsMin;
+                if (!int.TryParse(_cfgMaxSendsMinBox.Text.Trim(), out maxSendsMin)) maxSendsMin = 12;
+                Dictionary<string, object> rl = new Dictionary<string, object>();
+                rl["maxWakesPerHour"] = Math.Max(1, maxWakesHr);
+                rl["maxSendsPerMinute"] = Math.Max(1, maxSendsMin);
+
+                Dictionary<string, object> social = new Dictionary<string, object>();
+                social["personaDrivenEngagement"] = _cfgPersonaDrivenChk.IsChecked == true;
+                social["proactiveEnabled"] = _cfgProactiveChk.IsChecked == true;
+                social["activeReplyProbability"] = Math.Round(Math.Max(0.0, Math.Min(1.0, _cfgActiveProb.Value)), 2);
+                social["ambientReplyProbability"] = Math.Round(Math.Max(0.0, Math.Min(1.0, _cfgAmbientProb.Value)), 2);
+                social["rateLimit"] = rl;
+
+                Dictionary<string, object> patch = new Dictionary<string, object>();
+                patch["ownerQQ"] = (_cfgOwnerBox.Text ?? "").Trim();
+                patch["allow"] = allow;
+                patch["deny"] = deny;
+                patch["botNames"] = SplitCsv(_cfgBotNamesBox.Text);
+                patch["onebot"] = ob;
+                patch["runtime"] = rt;
+                patch["social"] = social;
+                patch["tts"] = BuildTtsPatchFromUi();
+
+                Dictionary<string, object> r = await _client.RequestJsonAsync(_client.GatewayBase, "/api/config", "POST", patch, 6000);
+                if (BackendClient.GetBool(r, "ok", false))
+                {
+                    ShowToast("系统配置已保存并热生效 ★");
+                    Keyboard.ClearFocus();
+                    await LoadConfigAsync();
+                    await RefreshLiveStatusAsync(false);
+                }
+                else
+                {
+                    ShowToast("保存配置失败: " + BackendClient.GetStr(r, "error", ""));
+                }
+            }
+            catch (Exception ex)
+            {
+                ShowToast("保存配置失败: " + ex.Message);
+            }
+        }
+        private void SyncTtsProviderVisibility()
+        {
+            if (_cfgTtsProviderCombo == null || _boxTtsEdge == null || _boxTtsSovits == null) return;
+            int idx = _cfgTtsProviderCombo.SelectedIndex;
+            string prov = (idx >= 0 && idx < TtsProviderValues.Length) ? TtsProviderValues[idx] : "edge-neural";
+            _boxTtsEdge.Visibility = prov == "edge-neural" ? Visibility.Visible : Visibility.Collapsed;
+            _boxTtsSovits.Visibility = prov == "gpt-sovits" ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        private Dictionary<string, object> BuildTtsPatchFromUi()
+        {
+            int trigIdx = _cfgTtsTriggerCombo != null ? _cfgTtsTriggerCombo.SelectedIndex : 0;
+            int provIdx = _cfgTtsProviderCombo != null ? _cfgTtsProviderCombo.SelectedIndex : 0;
+            int vIdx = _cfgTtsEdgeVoiceCombo != null ? _cfgTtsEdgeVoiceCombo.SelectedIndex : 0;
+            int lIdx = _cfgSovitsLangCombo != null ? _cfgSovitsLangCombo.SelectedIndex : 0;
+            string lang = (lIdx >= 0 && lIdx < TtsLangValues.Length) ? TtsLangValues[lIdx] : "zh";
+
+            Dictionary<string, object> gs = new Dictionary<string, object>();
+            string url = (_cfgSovitsUrlBox.Text ?? "").Trim();
+            gs["endpoint"] = string.IsNullOrEmpty(url) ? "http://127.0.0.1:9880" : url;
+            gs["refAudioPath"] = (_cfgSovitsRefBox.Text ?? "").Trim();
+            gs["promptText"] = (_cfgSovitsPromptBox.Text ?? "").Trim();
+            gs["promptLang"] = lang;
+            gs["textLang"] = lang;
+
+            Dictionary<string, object> tts = new Dictionary<string, object>();
+            tts["enabled"] = _cfgTtsEnabledChk.IsChecked == true;
+            tts["triggerMode"] = (trigIdx >= 0 && trigIdx < TtsTriggerValues.Length) ? TtsTriggerValues[trigIdx] : "on-demand";
+            tts["provider"] = (provIdx >= 0 && provIdx < TtsProviderValues.Length) ? TtsProviderValues[provIdx] : "edge-neural";
+            tts["edgeVoice"] = (vIdx >= 0 && vIdx < TtsEdgeVoiceIds.Length) ? TtsEdgeVoiceIds[vIdx] : "zh-CN-XiaoyiNeural";
+            string rate = (_cfgTtsRateBox.Text ?? "").Trim();
+            string pitch = (_cfgTtsPitchBox.Text ?? "").Trim();
+            tts["rate"] = string.IsNullOrEmpty(rate) ? "+4%" : rate;
+            tts["pitch"] = string.IsNullOrEmpty(pitch) ? "+5Hz" : pitch;
+            tts["fallbackToEdge"] = _cfgTtsFallbackChk.IsChecked == true;
+            tts["gptSovits"] = gs;
+            return tts;
+        }
+
+        private async Task TestTtsPreviewAsync(bool sendToOwner)
+        {
+            string txt = (_ttsPreviewBox.Text ?? "").Trim();
+            if (string.IsNullOrEmpty(txt)) { ShowToast("请先输入一句试听台词 ♪"); return; }
+            _ttsPreviewStatus.Text = sendToOwner ? "正在合成语音并发送原生 QQ 语音条到管理员私聊..." : "正在合成试听语音...";
+            try
+            {
+                Dictionary<string, object> body = new Dictionary<string, object>();
+                body["text"] = txt;
+                body["ttsOverride"] = BuildTtsPatchFromUi();
+                body["sendToOwner"] = sendToOwner;
+                Dictionary<string, object> res = await _client.RequestJsonAsync(_client.GatewayBase, "/api/tts/test", "POST", body, 28000);
+                if (!BackendClient.GetBool(res, "ok", false))
+                {
+                    string err = BackendClient.GetStr(res, "error", "未知错误");
+                    _ttsPreviewStatus.Text = "⚠️ 试听失败：" + err;
+                    ShowToast("语音试听失败: " + err);
+                    return;
+                }
+                if (sendToOwner)
+                {
+                    string ck = BackendClient.GetStr(res, "sentToChatKey", "管理员私聊");
+                    _ttsPreviewStatus.Text = "✅ 已向 " + ck + " 发送原生 QQ 语音条！打开手机 QQ 即可点击收听 ♪";
+                    ShowToast("已发送测试 QQ 语音条到管理员私聊 ★");
+                    return;
+                }
+                string b64 = BackendClient.GetStr(res, "audioBase64", "");
+                string mime = BackendClient.GetStr(res, "mimeType", "audio/mpeg");
+                if (!string.IsNullOrEmpty(b64))
+                {
+                    string ext = mime.IndexOf("wav", StringComparison.OrdinalIgnoreCase) >= 0 ? ".wav" : ".mp3";
+                    string tmpDir = System.IO.Path.GetTempPath();
+                    if (_ttsMediaPlayer != null) { try { _ttsMediaPlayer.Stop(); _ttsMediaPlayer.Close(); } catch { } }
+                    try
+                    {
+                        string[] oldFiles = System.IO.Directory.GetFiles(tmpDir, "agy_qq_tts_preview_*");
+                        for (int i = 0; i < oldFiles.Length; i++) { try { System.IO.File.Delete(oldFiles[i]); } catch { } }
+                    }
+                    catch { }
+                    string tmpFile = System.IO.Path.Combine(tmpDir, "agy_qq_tts_preview_" + DateTime.UtcNow.Ticks.ToString(CultureInfo.InvariantCulture) + ext);
+                    System.IO.File.WriteAllBytes(tmpFile, Convert.FromBase64String(b64));
+                    _ttsMediaPlayer = new MediaPlayer();
+                    _ttsMediaPlayer.Open(new Uri(tmpFile, UriKind.Absolute));
+                    _ttsMediaPlayer.Play();
+                    _ttsPreviewStatus.Text = "♪ 正在通过电脑扬声器播放试听（引擎：" + BackendClient.GetStr(res, "providerUsed", "edge-neural") + "）";
+                    ShowToast("正在播放少女音色试听 ♪");
+                }
+            }
+            catch (Exception ex)
+            {
+                _ttsPreviewStatus.Text = "⚠️ 试听异常：" + ex.Message;
+                ShowToast("语音试听失败: " + ex.Message);
+            }
+        }
+    }
+}

@@ -6,9 +6,10 @@
 
 ## Windows 端核心特性
 
-1. **零外部 SDK 原生 Windows 桌面控台 (`dist\AntigravityQQAgent.exe`)**
-   - 直接调用 Windows 10/11 系统自带 `.NET Framework 4.x csc.exe` + 原生 **WPF Aurora 暗色沉浸式界面** + **系统托盘 (`NotifyIcon`)** 编译生成单文件 `.exe`（无需安装 Visual Studio、无需 .NET SDK、无需 Electron 臃肿运行时）。
-   - 支持 **7 大工作区标签页**：QQ 扫码登录、总览与实时指标、Gemini 真实思考过程 (CoT) 透视、四层 SQLite 认知记忆管理、人格设定工作室（热生效 + 历史备份回滚）、系统/白名单/CUA 配置中心、0-Token 上下文沙盒调试器。
+1. **零外部 SDK 原生 Windows 多架构桌面控台 (`dist\AntigravityQQAgent.exe`)**
+   - 直接调用 Windows 10/11 系统自带 `.NET Framework 4.x csc.exe` + 原生 **WPF 动态皮肤引擎** + **系统托盘 (`NotifyIcon`)** 编译生成单文件 `.exe`（无需安装 Visual Studio、无需 .NET SDK、无需 Electron 臃肿运行时）。
+   - 内置 **4 大截然不同的视觉架构皮肤**（`✦ 现代极简毛玻璃` / `☀ 现代极简云白`、`🌸 二次元清新圆润手账`、`⚡ 赛博机甲极客终端`、`👾 16-Bit 像素星港舞台`）与 **一键「简洁模式 / 详细模式」切换**，桌面端与浏览器 WebUI 100% 同步。
+   - 支持 **运行总览、QQ 扫码与两级群发言勾选、人设与性格工作室（热生效 + 历史回滚）、常用设置（含原生 QQ 语音条 TTS 试听与 GPT-SoVITS 接入）、四层认知记忆管理、Gemini 真实思考过程 (CoT) 透视、0-Token 沙盒调试**。
    - 关闭窗口自动最小化驻留右下角系统托盘，右键托盘可一键全局静音 30 分钟、开关桌面操控 (CUA)、开关防息屏保活、刷新登录二维码。
 2. **原生 Windows UI Automation 桌面操控插件 (`WinCuaHelper.exe`)**
    - 与 macOS 版 `MacCuaHelper` 协议 100% 对齐：基于 Windows 原生 `UIAutomationClient` 控件树 (`cua_ax_tree` / `cua_act`)、DPI 感知窗口/屏幕截图 (`cua_screenshot`)、Win32 `SendInput` 键鼠与中英文剪贴板无损输入 (`cua_mouse` / `cua_keyboard`)。

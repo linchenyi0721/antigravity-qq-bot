@@ -1159,9 +1159,23 @@ export class CognitiveMemoryEngine {
     const seen = new Set();
     for (const r of rows) {
       const term = String(r.term || '');
-      const key = term.toLowerCase();
+      const key = term.toLowerCase().trim();
       if (!key || seen.has(key)) continue;
-      if (lower.includes(key)) {
+      // Support compound alias terms saved by consolidator (e.g. "67/666接777", "老飞宇/老飞巴")
+      const candidates = new Set([key]);
+      for (const part of key.split(/[/|、，,()（）]+/)) {
+        const clean = part.trim();
+        if (clean.length >= 2) candidates.add(clean);
+        for (const sub of clean.split(/接|对|跟/)) {
+          const s = sub.trim();
+          if (s.length >= 2) candidates.add(s);
+        }
+      }
+      let matched = false;
+      for (const cand of candidates) {
+        if (cand && lower.includes(cand)) { matched = true; break; }
+      }
+      if (matched) {
         seen.add(key);
         out.push(r);
         if (out.length >= limit) break;

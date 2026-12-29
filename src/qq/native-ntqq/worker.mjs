@@ -14,6 +14,7 @@ import {
   ntRecordToOneBotEvent,
   oneBotSegmentsToNtElements,
   readImageInfo,
+  resolveLocalFileUri,
 } from './onebot-converter.mjs';
 import { buildCleanSubprocessEnv, extractFileContent } from '../file-parser.mjs';
 import { parseOneBotMessage } from '../text-utils.mjs';
@@ -373,7 +374,10 @@ function findMatchingPendingSend(rec, { allowPeerFallback = false } = {}) {
 
 async function sendMsgWithAck(peer, elements) {
   const uniqueMsgId = generateUniqueMsgId(peer.chatType);
-  const hasRichMedia = Array.isArray(elements) && elements.some((e) => Number(e?.elementType) === 2 || Number(e?.elementType) === 3);
+  const hasRichMedia = Array.isArray(elements) && elements.some((e) => {
+    const t = Number(e?.elementType);
+    return t === 2 || t === 3 || t === 4;
+  });
   return new Promise((resolve, reject) => {
     const entry = {
       msgId: uniqueMsgId,
@@ -1460,6 +1464,69 @@ function discoverFallbackNtPicDir(subDir = 'Ori') {
   return path.join(mediaCacheDir, 'nt_pic', ym, subDir);
 }
 
+function discoverFallbackNtPttDir(subDir = 'Ori') {
+  const now = new Date();
+  const ym = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  if (selfUin) {
+    try {
+      const acctDir = path.join(accountsRootDir, selfUin);
+      const ntDir = fs.readdirSync(acctDir, { withFileTypes: true }).find((d) => d.isDirectory() && d.name.startsWith('nt_qq_'));
+      if (ntDir) {
+        return path.join(acctDir, ntDir.name, 'nt_data', 'Ptt', ym, subDir);
+      }
+    } catch {}
+  }
+  return path.join(mediaCacheDir, 'nt_ptt', ym, subDir);
+}
+
+async function stagePttForNtSend(srcPath) {
+  const buf = fs.readFileSync(srcPath);
+  let md5 = crypto.createHash('md5').update(buf).digest('hex').toLowerCase();
+  try {
+    if (typeof wrapper?.NodeQQNTWrapperUtil?.genFileMd5Hex === 'function') {
+      const nativeMd5 = safeStr(wrapper.NodeQQNTWrapperUtil.genFileMd5Hex(srcPath)).trim().toLowerCase();
+      if (/^[0-9a-f]{32}$/.test(nativeMd5)) md5 = nativeMd5;
+    }
+  } catch {}
+
+  const fileName = `${md5}.amr`;
+  let ntPttPath = '';
+  if (msgSvc && typeof msgSvc.getRichMediaFilePathForGuild === 'function') {
+    try {
+      const res = msgSvc.getRichMediaFilePathForGuild({
+        elementType: 4,
+        elementSubType: 0,
+        md5HexStr: md5,
+        fileName,
+        downloadType: 1,
+        thumbSize: 0,
+        file_uuid: '',
+        needCreate: true,
+      });
+      ntPttPath = normalizeNtRichMediaPath(res);
+    } catch (err) {
+      emitLog('warn', `[PttSend] getRichMediaFilePathForGuild failed: ${err?.message || err}`);
+    }
+  }
+  if (!ntPttPath) {
+    ntPttPath = path.join(discoverFallbackNtPttDir('Ori'), fileName);
+  }
+  ensureDirAndCopy(srcPath, ntPttPath);
+
+  if (selfUin) {
+    const mobileCopy = path.join(accountsRootDir, selfUin, 'mobile_media', 'ptt', fileName);
+    if (mobileCopy !== ntPttPath) {
+      try { ensureDirAndCopy(srcPath, mobileCopy); } catch {}
+    }
+  }
+
+  emitLog('info', `[PttSend] staged md5=${md5} size=${buf.length} path=${ntPttPath}`);
+  return {
+    resolvedPath: ntPttPath,
+    md5HexStr: md5,
+  };
+}
+
 function ensureDirAndCopy(srcPath, dstPath) {
   const dir = path.dirname(dstPath);
   try { wrapper?.NodeQQNTWrapperUtil?.makeDirByPath?.(dir); } catch {}
@@ -1641,14 +1708,34 @@ async function handleOneBotAction(packet) {
         if (!Array.isArray(rawMsg)) return rawMsg;
         const out = [];
         for (const seg of rawMsg) {
+          if (seg?.type === 'record') {
+            const pttPath = resolveLocalFileUri(safeStr(seg?.data?.path || seg?.data?.file || '').trim());
+            if (!pttPath || !fs.existsSync(pttPath)) {
+              out.push(seg);
+              continue;
+            }
+            try {
+              const staged = await stagePttForNtSend(pttPath);
+              out.push({
+                ...seg,
+                data: {
+                  ...(seg.data || {}),
+                  path: pttPath,
+                  resolvedPath: staged.resolvedPath,
+                  md5HexStr: staged.md5HexStr,
+                },
+              });
+            } catch (err) {
+              emitLog('warn', `[PttSend] stagePttForNtSend failed: ${err?.message || err}`);
+              out.push({ ...seg, data: { ...(seg.data || {}), path: pttPath } });
+            }
+            continue;
+          }
           if (seg?.type !== 'image') {
             out.push(seg);
             continue;
           }
-          let srcPath = safeStr(seg?.data?.path || seg?.data?.file || '').trim();
-          if (srcPath.startsWith('file://')) {
-            try { srcPath = new URL(srcPath).pathname; } catch { srcPath = srcPath.slice('file://'.length); }
-          }
+          let srcPath = resolveLocalFileUri(safeStr(seg?.data?.path || seg?.data?.file || '').trim());
           if (!srcPath || !fs.existsSync(srcPath)) {
             out.push(seg);
             continue;

@@ -122,15 +122,16 @@ export function createQqHubMcpServer({
     instructions: 'Lean QQ chat & 4-tier cognitive memory hub. Use qq_send to speak in QQ; use memory_recall/memory_mutate for durable memory.',
   });
 
-  // 1. Unified Send Tool (plain text, burst, reply, @mention, poke, CUA shot)
+  // 1. Unified Send Tool (plain text, burst, voice PTT, reply, @mention, poke, CUA shot)
   server.registerTool({
     name: 'qq_send',
-    description: 'Send text, shot, or poke to QQ.',
+    description: 'Send text, voice, pic, poke.',
     inputSchema: {
       type: 'object',
       properties: {
         chat_key: { type: 'string' },
         messages: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] },
+        voice_text: { type: 'string' },
         reply_to_msg_id: { type: 'string' },
         at_user_id: { type: 'string' },
         poke_user_id: { type: 'string' },
@@ -142,16 +143,19 @@ export function createQqHubMcpServer({
     handler: async (args) => {
       const chatKey = String(args.chat_key ?? '').trim();
       if (!chatKey) return { ok: false, error: 'chat_key is required' };
-      const viaGw = await tryGatewayRpc('/api/mcp/send', args, { timeoutMs: args.image_shot ? 35_000 : 20_000 });
+      const viaGw = await tryGatewayRpc('/api/mcp/send', args, {
+        timeoutMs: (args.image_shot || args.voice_text) ? 35_000 : 20_000,
+      });
       if (viaGw.reached) return viaGw.data;
 
       const client = await ensureOneBot();
-      if (args.poke_user_id && !args.messages && !args.image_shot) {
+      if (args.poke_user_id && !args.messages && !args.voice_text && !args.image_shot) {
         return client.sendPoke(chatKey, args.poke_user_id);
       }
+      const fallbackMsgs = args.messages ?? (args.voice_text ? String(args.voice_text) : undefined);
       const res = await client.sendMessages({
         chatKey,
-        messages: args.messages,
+        messages: fallbackMsgs,
         replyToMsgId: args.reply_to_msg_id,
         atUserId: args.at_user_id,
       });
@@ -178,7 +182,7 @@ export function createQqHubMcpServer({
   // 2. On-Demand Deeper Context Tool (history, members, forward, image, audio, file, url)
   server.registerTool({
     name: 'qq_context',
-    description: 'Fetch history, members, detail, forward, image, audio, file, URL.',
+    description: 'Get history, members, image, audio, file, URL.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -320,7 +324,7 @@ export function createQqHubMcpServer({
   // 3. Hybrid Cognitive Memory Recall Tool
   server.registerTool({
     name: 'memory_recall',
-    description: 'Recall facts, traits, logs.',
+    description: 'Search facts, traits, logs.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -358,7 +362,7 @@ export function createQqHubMcpServer({
   // 4. Hermes + Mem0 + Graphiti Structured Memory & Affinity Mutation Tool
   server.registerTool({
     name: 'memory_mutate',
-    description: 'Mutate facts, blocks, cards, slang, affinity.',
+    description: 'Edit facts, blocks, cards, affinity.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -439,7 +443,7 @@ export function createQqHubMcpServer({
   // 5. Instant Passive-Listening Hint Tool
   server.registerTool({
     name: 'qq_sleep_hint',
-    description: 'Set mode, mute, watch list.',
+    description: 'Set mode, mute, watch.',
     inputSchema: {
       type: 'object',
       properties: {

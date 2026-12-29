@@ -2,6 +2,7 @@
   "ownerQQ": "",
   "allow": {
     "groups": [],
+    "speakGroups": null,
     "private": []
   },
   "deny": {
@@ -70,10 +71,10 @@
       "keywords": []
     },
     "rateLimit": {
-      "maxWakesPerHour": 12,
-      "maxSendsPerMinute": 4,
-      "maxSendsPerHour": 30,
-      "minWakeIntervalMs": 2500
+      "maxWakesPerHour": 120,
+      "maxSendsPerMinute": 12,
+      "maxSendsPerHour": 240,
+      "minWakeIntervalMs": 2000
     }
   },
   "memory": {
@@ -101,6 +102,28 @@
       "endpoint": "",
       "apiKeyEnv": "",
       "model": ""
+    }
+  },
+  "tts": {
+    "enabled": true,
+    "triggerMode": "on-demand",
+    "provider": "edge-neural",
+    "edgeVoice": "zh-CN-XiaoyiNeural",
+    "rate": "+4%",
+    "pitch": "+5Hz",
+    "fallbackToEdge": true,
+    "gptSovits": {
+      "endpoint": "http://127.0.0.1:9880",
+      "refAudioPath": "",
+      "promptText": "",
+      "promptLang": "zh",
+      "textLang": "zh"
+    },
+    "openaiTts": {
+      "endpoint": "",
+      "apiKeyEnv": "QQ_BOT_TTS_API_KEY",
+      "model": "gpt-4o-mini-tts",
+      "voice": "alloy"
     }
   },
   "personaPath": "persona.md"
