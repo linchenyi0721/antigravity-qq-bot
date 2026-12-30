@@ -183,15 +183,15 @@ export function createQqHubMcpServer({
     },
   });
 
-  // 2. On-Demand Deeper Context Tool (history, members, forward, image, audio, file, url)
+  // 2. On-Demand Deeper Context Tool (history, members, forward, image, video, audio, file, url)
   server.registerTool({
     name: 'qq_context',
-    description: 'Get history, members, image, audio, file, URL.',
+    description: 'Get history, members, image, video, audio, file, URL.',
     inputSchema: {
       type: 'object',
       properties: {
         chat_key: { type: 'string' },
-        action: { type: 'string', enum: ['history', 'members', 'message_detail', 'forward', 'image', 'audio', 'file', 'url'] },
+        action: { type: 'string', enum: ['history', 'members', 'message_detail', 'forward', 'image', 'video', 'audio', 'file', 'url'] },
         limit: { type: 'integer' },
         before_seq: { type: 'integer' },
         msg_id: { type: 'string' },
@@ -232,6 +232,9 @@ export function createQqHubMcpServer({
         const media = Array.isArray(msg.media) ? msg.media.map((item) => ({
           type: item?.type, kind: item?.kind, name: item?.name,
           fileSize: item?.fileSize, duration: item?.duration, text: item?.text,
+          ...(item?.type === 'forward' ? {
+            id: item?.id, title: item?.title, summary: item?.summary, previewLines: item?.previewLines,
+          } : {}),
         })) : null;
         return { ok: true, message: { ...msg, media } };
       }
@@ -248,8 +251,16 @@ export function createQqHubMcpServer({
         };
       }
       if (action === 'forward') {
+        const forwardId = String(args.forward_id || args.msg_id || '').trim();
+        if (!forwardId) return { ok: false, error: 'forward_id (or msg_id) is required for action=forward' };
+        const viaGw = await tryGatewayRpc('/api/mcp/forward', {
+          chat_key: chatKey,
+          forward_id: forwardId,
+          msg_id: args.msg_id || forwardId,
+        });
+        if (viaGw.reached) return viaGw.data;
         const client = await ensureOneBot();
-        const data = await client.getForwardMessage(chatKey, args.forward_id);
+        const data = await client.getForwardMessage(chatKey, forwardId);
         return { ok: true, forward: data };
       }
       if (action === 'image') {
@@ -289,6 +300,19 @@ export function createQqHubMcpServer({
           isError: false,
         };
       }
+      if (action === 'video') {
+        const msgId = String(args.msg_id ?? '').trim();
+        if (!msgId) return { ok: false, error: 'msg_id is required for action=video' };
+        const viaGw = await tryGatewayRpc('/api/mcp/video', {
+          chat_key: chatKey,
+          msg_id: msgId,
+          index: args.index ?? 0,
+        }, { timeoutMs: 45_000 });
+        if (!viaGw.reached) {
+          return { ok: false, error: 'Gateway is not running; cannot read QQ video.' };
+        }
+        return viaGw.data;
+      }
       if (action === 'audio') {
         const msgId = String(args.msg_id ?? '').trim();
         if (!msgId) return { ok: false, error: 'msg_id is required for action=audio' };
@@ -303,14 +327,14 @@ export function createQqHubMcpServer({
         return viaGw.data;
       }
       if (action === 'file') {
-        const msgId = String(args.msg_id ?? '').trim();
+        const msgId = String(args.msg_id || args.forward_id || '').trim();
         if (!msgId) return { ok: false, error: 'msg_id is required for action=file' };
         const viaGw = await tryGatewayRpc('/api/mcp/file', {
           chat_key: chatKey,
           msg_id: msgId,
           index: args.index ?? 0,
           query: args.query ?? '',
-        });
+        }, { timeoutMs: 45_000 });
         if (!viaGw.reached) {
           return { ok: false, error: 'Gateway is not running; cannot read QQ file.' };
         }

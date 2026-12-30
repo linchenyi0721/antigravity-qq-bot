@@ -156,6 +156,7 @@ let loginSvc = null;
 let startupSession = null;
 let session = null;
 let msgSvc = null;
+let richMediaSvc = null;
 let groupSvc = null;
 let uixSvc = null;
 let buddySvc = null;
@@ -849,6 +850,146 @@ function findPicByMd5OnDisk(md5Hex) {
   return '';
 }
 
+async function recoverMsgEntryFromHistory({
+  lookupId = '',
+  ntMsgId = '',
+  chatType = 0,
+  peerUid = '',
+  msgTime = 0,
+  wantElementTypes = [],
+} = {}) {
+  const cleanLookup = safeStr(lookupId).trim();
+  const cleanNt = safeStr(ntMsgId).trim();
+  let entry = (cleanLookup ? msgCache.resolve(cleanLookup) : null) || (cleanNt ? msgCache.resolve(cleanNt) : null);
+  let targetChatType = Number(entry?.chatType || chatType) || 0;
+  let targetPeerUid = safeStr(entry?.peerUid || peerUid).trim();
+  if (targetChatType === 1 && /^\d+$/.test(targetPeerUid)) {
+    targetPeerUid = (await ensureUidForUin(targetPeerUid)) || targetPeerUid;
+  }
+
+  if (entry?.raw && Array.isArray(entry.raw.elements)) {
+    return { entry, targetChatType, targetPeerUid };
+  }
+  if (!msgSvc || !targetChatType || !targetPeerUid) {
+    return { entry, targetChatType, targetPeerUid };
+  }
+
+  const peer = { chatType: targetChatType, peerUid: targetPeerUid, guildId: '' };
+  const extractList = (res) => {
+    if (Array.isArray(res)) return res;
+    if (Array.isArray(res?.msgList)) return res.msgList;
+    if (Array.isArray(res?.result?.msgList)) return res.result.msgList;
+    return [];
+  };
+  const cacheRecord = (rec) => {
+    if (!rec?.msgId) return null;
+    const existing = msgCache.getByNtMsgId(rec.msgId);
+    if (existing) {
+      existing.raw = rec;
+      return existing;
+    }
+    return msgCache.put({
+      ntMsgId: rec.msgId,
+      chatType: Number(rec.chatType || targetChatType),
+      peerUid: safeStr(rec.peerUid || targetPeerUid),
+      msgSeq: safeStr(rec.msgSeq || '0'),
+      senderUin: safeStr(rec.senderUin),
+      senderUid: safeStr(rec.senderUid),
+      msgTime: safeStr(rec.msgTime || '0'),
+      raw: rec,
+    });
+  };
+
+  const targetNt = safeStr(entry?.ntMsgId || cleanNt).trim();
+  if (targetNt && typeof msgSvc.getMsgsByMsgId === 'function') {
+    try {
+      const list = extractList(await msgSvc.getMsgsByMsgId(peer, [targetNt]));
+      for (const rec of list) cacheRecord(rec);
+      const hit = msgCache.getByNtMsgId(targetNt);
+      if (hit?.raw) {
+        persistMsgIdCounter();
+        return { entry: hit, targetChatType, targetPeerUid };
+      }
+    } catch {}
+  }
+
+  const wantTime = Number(msgTime) || 0;
+  let bestTimedEntry = null;
+  let bestDelta = Infinity;
+  let oldestMsgId = '0';
+  let oldestTime = Infinity;
+
+  const inspectBatch = (batch) => {
+    for (const rec of batch) {
+      const cached = cacheRecord(rec);
+      if (!cached) continue;
+      const rTime = Number(rec.msgTime) || 0;
+      if (rTime > 0 && rTime < oldestTime) {
+        oldestTime = rTime;
+        oldestMsgId = safeStr(rec.msgId);
+      }
+      if (targetNt && safeStr(rec.msgId) === targetNt) {
+        return cached;
+      }
+      if (wantTime > 0 && rTime > 0) {
+        const delta = Math.abs(rTime - wantTime);
+        if (delta <= 3 && delta < bestDelta) {
+          const els = Array.isArray(rec.elements) ? rec.elements : [];
+          const typeOk = wantElementTypes.length === 0
+            || els.some((e) => wantElementTypes.includes(Number(e?.elementType)));
+          if (typeOk) {
+            bestDelta = delta;
+            bestTimedEntry = cached;
+          }
+        }
+      }
+    }
+    return null;
+  };
+
+  let firstBatch = [];
+  if (typeof msgSvc.getAioFirstViewLatestMsgs === 'function') {
+    try {
+      firstBatch = extractList(await msgSvc.getAioFirstViewLatestMsgs(peer, 40));
+    } catch {}
+  }
+  if (firstBatch.length === 0 && typeof msgSvc.getMsgsIncludeSelf === 'function') {
+    try {
+      firstBatch = extractList(await msgSvc.getMsgsIncludeSelf(peer, '0', 40, true));
+    } catch {}
+  }
+  const exactFirst = inspectBatch(firstBatch);
+  if (exactFirst) {
+    persistMsgIdCounter();
+    return { entry: exactFirst, targetChatType, targetPeerUid };
+  }
+
+  if (!bestTimedEntry && typeof msgSvc.getMsgsIncludeSelf === 'function') {
+    for (let page = 0; page < 4 && oldestMsgId && oldestMsgId !== '0'; page += 1) {
+      if (wantTime > 0 && oldestTime < wantTime - 120) break;
+      let batch = [];
+      try {
+        batch = extractList(await msgSvc.getMsgsIncludeSelf(peer, oldestMsgId, 40, true));
+      } catch {}
+      if (batch.length === 0) break;
+      const prevOldest = oldestMsgId;
+      const exactHit = inspectBatch(batch);
+      if (exactHit) {
+        persistMsgIdCounter();
+        return { entry: exactHit, targetChatType, targetPeerUid };
+      }
+      if (bestTimedEntry || oldestMsgId === prevOldest) break;
+    }
+  }
+
+  persistMsgIdCounter();
+  const resolvedNow = (cleanLookup ? msgCache.resolve(cleanLookup) : null)
+    || (targetNt ? msgCache.getByNtMsgId(targetNt) : null)
+    || bestTimedEntry
+    || entry;
+  return { entry: resolvedNow, targetChatType, targetPeerUid };
+}
+
 async function resolveAndResizeImage({
   msg_id,
   msgId,
@@ -860,10 +1001,19 @@ async function resolveAndResizeImage({
   md5 = '',
   chatType = 0,
   peerUid = '',
+  msgTime = 0,
 } = {}) {
   const lookupId = safeStr(msg_id || msgId).trim();
   const ntLookup = safeStr(ntMsgId).trim();
-  const entry = (lookupId ? msgCache.resolve(lookupId) : null) || (ntLookup ? msgCache.resolve(ntLookup) : null);
+  const recovered = await recoverMsgEntryFromHistory({
+    lookupId,
+    ntMsgId: ntLookup,
+    chatType,
+    peerUid,
+    msgTime,
+    wantElementTypes: [2],
+  });
+  const entry = recovered.entry;
   const rawEls = Array.isArray(entry?.raw?.elements) ? entry.raw.elements : [];
   const picEls = rawEls.filter((e) => Number(e?.elementType) === 2 && e.picElement);
   const el = picEls[index] || picEls[0] || null;
@@ -933,17 +1083,26 @@ async function resolveAndResizeImage({
     }
   }
 
-  // 3. Fallback: direct HTTP download from originImageUrl / provided url
+  // 3. Fallback: direct HTTP download from originImageUrl / provided url / qpic MD5 endpoints
   const urls = [];
   const rawOrigin = safeStr(pe?.originImageUrl || pe?.url).trim();
   if (rawOrigin) {
     if (rawOrigin.startsWith('http://') || rawOrigin.startsWith('https://')) urls.push(rawOrigin);
     else if (rawOrigin.startsWith('/download')) urls.push(`https://multimedia.nt.qq.com.cn${rawOrigin}`);
-    else if (rawOrigin.startsWith('/')) urls.push(`https://gchat.qpic.cn${rawOrigin}`);
+    else if (rawOrigin.startsWith('/offpic_new/')) urls.push(`https://c2cpicdw.qpic.cn${rawOrigin}`);
+    else if (rawOrigin.startsWith('/')) {
+      urls.push(`https://gchat.qpic.cn${rawOrigin}`);
+      urls.push(`https://c2cpicdw.qpic.cn${rawOrigin}`);
+    }
   }
   const passedUrl = safeStr(url).trim();
   if (passedUrl && (passedUrl.startsWith('http://') || passedUrl.startsWith('https://')) && !urls.includes(passedUrl)) {
     urls.push(passedUrl);
+  }
+  if (targetMd5 && /^[0-9a-f]{32}$/i.test(targetMd5)) {
+    const upperMd5 = targetMd5.toUpperCase();
+    urls.push(`https://gchat.qpic.cn/gchatpic_new/0/0-0-${upperMd5}/0`);
+    urls.push(`https://c2cpicdw.qpic.cn/offpic_new/0//0000000000-0000000000-${upperMd5}/0`);
   }
 
   for (const u of urls) {
@@ -976,14 +1135,54 @@ async function resolveAndParseFile({
   elementId = '',
   chatType = 0,
   peerUid = '',
+  msgTime = 0,
   query = '',
   downloadOnly = false,
 } = {}) {
   const lookupId = safeStr(msg_id || msgId).trim();
   const ntLookup = safeStr(ntMsgId).trim();
-  const entry = (lookupId ? msgCache.resolve(lookupId) : null) || (ntLookup ? msgCache.resolve(ntLookup) : null);
+  const recovered = await recoverMsgEntryFromHistory({
+    lookupId,
+    ntMsgId: ntLookup,
+    chatType,
+    peerUid,
+    msgTime,
+    wantElementTypes: [3, 5, 4, 16],
+  });
+  const entry = recovered.entry;
   const rawEls = Array.isArray(entry?.raw?.elements) ? entry.raw.elements : [];
   const fileEls = rawEls.filter((e) => Number(e?.elementType) === 3 && e.fileElement);
+  if (fileEls.length === 0 && rawEls.length > 0) {
+    if (rawEls.some((e) => Number(e?.elementType) === 16 || Boolean(e?.multiForwardMsgElement))) {
+      return { ok: false, isForward: true, error: 'IS_FORWARD_MSG' };
+    }
+    if (rawEls.some((e) => Number(e?.elementType) === 5 && e.videoElement)) {
+      return resolveAndDownloadVideo({
+        msg_id: lookupId,
+        index,
+        localPath,
+        fileName,
+        ntMsgId: safeStr(entry?.ntMsgId || ntLookup),
+        elementId,
+        chatType: recovered.targetChatType || chatType,
+        peerUid: recovered.targetPeerUid || peerUid,
+        msgTime,
+      });
+    }
+    if (rawEls.some((e) => Number(e?.elementType) === 4 && e.pttElement)) {
+      return resolveAndDownloadAudio({
+        msg_id: lookupId,
+        index,
+        localPath,
+        fileName,
+        ntMsgId: safeStr(entry?.ntMsgId || ntLookup),
+        elementId,
+        chatType: recovered.targetChatType || chatType,
+        peerUid: recovered.targetPeerUid || peerUid,
+        msgTime,
+      });
+    }
+  }
   const el = fileEls[index] || fileEls[0] || null;
   const fe = el?.fileElement || null;
   const resolvedName = safeStr(fe?.fileName || fileName || '').trim();
@@ -1148,13 +1347,22 @@ async function resolveAndDownloadAudio({
   elementId = '',
   chatType = 0,
   peerUid = '',
+  msgTime = 0,
   duration = 0,
   existingText = '',
   translateText = true,
 } = {}) {
   const lookupId = safeStr(msg_id || msgId).trim();
   const ntLookup = safeStr(ntMsgId).trim();
-  const entry = (lookupId ? msgCache.resolve(lookupId) : null) || (ntLookup ? msgCache.resolve(ntLookup) : null);
+  const recovered = await recoverMsgEntryFromHistory({
+    lookupId,
+    ntMsgId: ntLookup,
+    chatType,
+    peerUid,
+    msgTime,
+    wantElementTypes: [4, 3],
+  });
+  const entry = recovered.entry;
   const rawEls = Array.isArray(entry?.raw?.elements) ? entry.raw.elements : [];
   const pttEls = rawEls.filter((e) => Number(e?.elementType) === 4 && e.pttElement);
   const fileEls = rawEls.filter((e) => Number(e?.elementType) === 3 && e.fileElement);
@@ -1321,6 +1529,353 @@ async function resolveAndDownloadAudio({
     sizeBytes,
     duration: resolvedDuration,
     transcript,
+  };
+}
+
+async function resolveAndDownloadVideo({
+  msg_id,
+  msgId,
+  index = 0,
+  localPath = '',
+  thumbPath = '',
+  fileName = '',
+  md5 = '',
+  ntMsgId = '',
+  elementId = '',
+  chatType = 0,
+  peerUid = '',
+  msgTime = 0,
+  duration = 0,
+} = {}) {
+  const lookupId = safeStr(msg_id || msgId).trim();
+  const ntLookup = safeStr(ntMsgId).trim();
+  const recovered = await recoverMsgEntryFromHistory({
+    lookupId,
+    ntMsgId: ntLookup,
+    chatType,
+    peerUid,
+    msgTime,
+    wantElementTypes: [5, 3],
+  });
+  const entry = recovered.entry;
+  const rawEls = Array.isArray(entry?.raw?.elements) ? entry.raw.elements : [];
+  const videoEls = rawEls.filter((e) => Number(e?.elementType) === 5 && e.videoElement);
+  const fileEls = rawEls.filter((e) => Number(e?.elementType) === 3 && e.fileElement);
+
+  // If the video was sent as a file attachment (e.g. .mp4/.mov/.mkv), reuse resolveAndParseFile(downloadOnly: true)
+  if (videoEls.length === 0 && fileEls.length > 0) {
+    const dl = await resolveAndParseFile({
+      msg_id: lookupId,
+      index,
+      localPath,
+      fileName,
+      ntMsgId: ntLookup,
+      elementId,
+      chatType,
+      peerUid,
+      msgTime,
+      downloadOnly: true,
+    });
+    if (dl.ok && dl.localPath) {
+      return {
+        ok: true,
+        kind: 'video_file',
+        localPath: dl.localPath,
+        fileName: dl.fileName || fileName,
+        sizeBytes: dl.sizeBytes || 0,
+        duration: Number(duration || 0) || 0,
+      };
+    }
+  }
+
+  const el = videoEls[index] || videoEls[0] || null;
+  const ve = el?.videoElement || null;
+  const targetNtMsgId = safeStr(entry?.ntMsgId || ntLookup).trim();
+  const targetElementId = safeStr(el?.elementId || elementId).trim();
+  const targetMd5 = safeStr(ve?.videoMd5 || md5).trim().toLowerCase();
+  const resolvedName = safeStr(ve?.fileName || fileName || (targetMd5 ? `${targetMd5}.mp4` : 'video.mp4')).trim();
+  const baseName = resolvedName ? path.basename(resolvedName) : 'video.mp4';
+  const resolvedDuration = Number(ve?.fileTime || duration || 0) || 0;
+
+  const targetChatType = Number(recovered.targetChatType || entry?.chatType || chatType) || 2;
+  let targetPeerUid = safeStr(recovered.targetPeerUid || entry?.peerUid || peerUid).trim();
+  if (targetChatType === 1 && /^\d+$/.test(targetPeerUid)) {
+    targetPeerUid = (await ensureUidForUin(targetPeerUid)) || targetPeerUid;
+  }
+
+  const isActualVideoFile = (p) => {
+    if (!p || /[\\/]Thumb(?:Temp)?[\\/]/i.test(p) || /\.(?:png|jpe?g|gif)$/i.test(p)) return false;
+    try {
+      const st = fs.statSync(p);
+      return st.isFile() && st.size > 256;
+    } catch {
+      return false;
+    }
+  };
+
+  const cacheKey = safeStr(targetMd5 || targetNtMsgId || lookupId || Date.now()).replace(/[^A-Za-z0-9_-]/g, '_');
+  const cachedDlPath = path.join(mediaCacheDir, `vid_dl_${cacheKey}.mp4`);
+
+  const findExistingVideoPath = () => {
+    const candidates = [
+      cachedDlPath,
+      safeStr(localPath).trim(),
+      safeStr(ve?.filePath).trim(),
+    ].filter(Boolean);
+
+    if (selfUin) {
+      try {
+        const acctDir = path.join(accountsRootDir, selfUin);
+        const ntRoots = [];
+        const winNtRoot = path.join(acctDir, selfUin, 'nt_qq');
+        if (fs.existsSync(winNtRoot)) ntRoots.push(winNtRoot);
+        const mobileVidDir = path.join(acctDir, 'mobile_media', 'video');
+        if (fs.existsSync(mobileVidDir)) {
+          if (baseName) candidates.push(path.join(mobileVidDir, baseName));
+          if (targetMd5) candidates.push(path.join(mobileVidDir, `${targetMd5}.mp4`));
+        }
+        if (fs.existsSync(acctDir)) {
+          for (const d of fs.readdirSync(acctDir, { withFileTypes: true })) {
+            if (d.isDirectory() && d.name.startsWith('nt_qq')) {
+              ntRoots.push(path.join(acctDir, d.name));
+            }
+          }
+        }
+        for (const nr of ntRoots) {
+          const vidDir = path.join(nr, 'nt_data', 'Video');
+          if (!fs.existsSync(vidDir)) continue;
+          for (const sub of fs.readdirSync(vidDir, { withFileTypes: true })) {
+            if (!sub.isDirectory()) continue;
+            const monthDir = path.join(vidDir, sub.name);
+            for (const leaf of [monthDir, path.join(monthDir, 'Ori')]) {
+              if (!fs.existsSync(leaf)) continue;
+              if (baseName) candidates.push(path.join(leaf, baseName));
+              if (targetMd5) {
+                candidates.push(path.join(leaf, `${targetMd5}.mp4`));
+                for (const f of fs.readdirSync(leaf, { withFileTypes: true })) {
+                  if (f.isFile() && f.name.toLowerCase().startsWith(targetMd5)) {
+                    candidates.push(path.join(leaf, f.name));
+                  }
+                }
+              }
+            }
+          }
+        }
+      } catch {}
+    }
+
+    for (const p of candidates) {
+      if (isActualVideoFile(p)) return p;
+    }
+    return '';
+  };
+
+  let foundPath = findExistingVideoPath();
+
+  // Primary Desktop NTQQ 9.9.x video acquisition: query signed streaming/download URL via NodeIKernelRichMediaService
+  if (!foundPath && targetNtMsgId && targetElementId && targetPeerUid && richMediaSvc) {
+    const peer = { chatType: targetChatType, peerUid: targetPeerUid, guildId: '' };
+    const extractPlayUrls = (res) => {
+      const urls = [];
+      const addUrl = (rawUrl, domain = '', isHttps = true) => {
+        let u = safeStr(rawUrl).trim();
+        if (!u) return;
+        if (u.startsWith('//')) u = `https:${u}`;
+        else if (!/^https?:\/\//i.test(u)) {
+          const cleanDom = safeStr(domain).trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+          if (cleanDom) {
+            u = `${isHttps === false ? 'http' : 'https'}://${cleanDom}${u.startsWith('/') ? '' : '/'}${u}`;
+          } else if (u.startsWith('/download') || u.startsWith('/')) {
+            u = `https://multimedia.nt.qq.com.cn${u}`;
+          }
+        }
+        if (/^https?:\/\//i.test(u) && !urls.includes(u)) urls.push(u);
+      };
+      const walkVal = (val) => {
+        if (!val) return;
+        if (typeof val === 'string') {
+          addUrl(val);
+          return;
+        }
+        if (Array.isArray(val)) {
+          for (const item of val) walkVal(item);
+          return;
+        }
+        if (typeof val === 'object') {
+          for (const k of ['domainUrl', 'v4IpUrl', 'v6IpUrl', 'urlResult', 'urls', 'videoUrl', 'vecVideoUrl']) {
+            if (k in val) walkVal(val[k]);
+          }
+          if (typeof val.url === 'string') {
+            addUrl(val.url, val.domain || val.host || '', val.isHttps !== false);
+          }
+        }
+      };
+      walkVal(res);
+      return urls;
+    };
+
+    const candidateUrls = [];
+    if (typeof richMediaSvc.getVideoPlayUrlV2 === 'function') {
+      for (const exParams of [{ downSourceType: 1, triggerType: 1 }, { downSourceType: 0, triggerType: 0 }]) {
+        try {
+          const playRes = await richMediaSvc.getVideoPlayUrlV2(peer, targetNtMsgId, targetElementId, 0, exParams);
+          emitLog('info', `[VideoDL] getVideoPlayUrlV2 -> ${JSON.stringify(playRes || {}).slice(0, 340)}`);
+          for (const u of extractPlayUrls(playRes)) {
+            if (!candidateUrls.includes(u)) candidateUrls.push(u);
+          }
+          if (candidateUrls.length > 0) break;
+        } catch (err) {
+          emitLog('warn', `[VideoDL] getVideoPlayUrlV2 threw: ${err?.message || err}`);
+        }
+      }
+    }
+    if (candidateUrls.length === 0 && typeof richMediaSvc.getVideoPlayUrl === 'function') {
+      try {
+        const playRes = await richMediaSvc.getVideoPlayUrl(peer, targetNtMsgId, targetElementId, 0, 0);
+        emitLog('info', `[VideoDL] getVideoPlayUrl -> ${JSON.stringify(playRes || {}).slice(0, 340)}`);
+        for (const u of extractPlayUrls(playRes)) {
+          if (!candidateUrls.includes(u)) candidateUrls.push(u);
+        }
+      } catch (err) {
+        emitLog('warn', `[VideoDL] getVideoPlayUrl threw: ${err?.message || err}`);
+      }
+    }
+
+    for (const playUrl of candidateUrls) {
+      try {
+        const resp = await fetch(playUrl, {
+          headers: { 'User-Agent': 'QQ/9.9.37' },
+          signal: AbortSignal.timeout(14_000),
+        });
+        if (!resp.ok) continue;
+        const ct = safeStr(resp.headers.get('content-type')).toLowerCase();
+        if (ct.includes('text/html') || ct.includes('application/json') || ct.includes('application/xml')) continue;
+        const buf = Buffer.from(await resp.arrayBuffer());
+        if (buf.length <= 256 || buf.length > 96 * 1024 * 1024) continue;
+        const headAscii = buf.subarray(0, 32).toString('latin1').trimStart();
+        if (headAscii.startsWith('<!') || headAscii.startsWith('<html') || headAscii.startsWith('{"')) continue;
+        const tmpOut = `${cachedDlPath}.tmp-${process.pid}-${Date.now()}`;
+        fs.writeFileSync(tmpOut, buf);
+        fs.renameSync(tmpOut, cachedDlPath);
+        if (isActualVideoFile(cachedDlPath)) {
+          foundPath = cachedDlPath;
+          emitLog('info', `[VideoDL] downloaded ${buf.length}B -> ${cachedDlPath}`);
+          break;
+        }
+      } catch (err) {
+        emitLog('warn', `[VideoDL] fetch failed: ${err?.message || err}`);
+      }
+    }
+  }
+
+  // Secondary fallback: kernel downloadRichMedia / getRichMediaElement (capped to 8s so MCP RPC never times out)
+  if (!foundPath && targetNtMsgId && targetElementId && targetPeerUid && msgSvc) {
+    const waiter = waitRichMediaDownload(targetNtMsgId, targetElementId, 8000);
+    if (typeof msgSvc.downloadRichMedia === 'function') {
+      try {
+        const ret = msgSvc.downloadRichMedia({
+          fileModelId: '0',
+          downSourceType: 0,
+          downloadSourceType: 0,
+          triggerType: 1,
+          msgId: targetNtMsgId,
+          chatType: targetChatType,
+          peerUid: targetPeerUid,
+          elementId: targetElementId,
+          downloadType: 1,
+          downType: 1,
+          thumbSize: 0,
+          filePath: cachedDlPath,
+        });
+        if (ret && typeof ret.catch === 'function') ret.catch(() => {});
+      } catch (err) {
+        emitLog('warn', `downloadRichMedia(video) threw: ${err?.message || err}`);
+      }
+    }
+    if (typeof msgSvc.getRichMediaElement === 'function') {
+      try {
+        const ret = msgSvc.getRichMediaElement({
+          fileModelId: '0',
+          downSourceType: 0,
+          downloadSourceType: 0,
+          triggerType: 1,
+          msgId: targetNtMsgId,
+          chatType: targetChatType,
+          peerUid: targetPeerUid,
+          elementId: targetElementId,
+          downloadType: 1,
+          downType: 1,
+          thumbSize: 0,
+        });
+        if (ret && typeof ret.catch === 'function') ret.catch(() => {});
+      } catch (err) {
+        emitLog('warn', `getRichMediaElement(video) threw: ${err?.message || err}`);
+      }
+    }
+
+    let pollTimer = null;
+    const diskPoller = new Promise((resolve) => {
+      const deadline = Date.now() + 8000;
+      let stablePath = '';
+      let stableSize = -1;
+      pollTimer = setInterval(() => {
+        const f = findExistingVideoPath();
+        if (f) {
+          try {
+            const sz = fs.statSync(f).size;
+            if (f === stablePath && sz > 256 && sz === stableSize) {
+              clearInterval(pollTimer);
+              pollTimer = null;
+              resolve(f);
+              return;
+            }
+            stablePath = f;
+            stableSize = sz;
+          } catch {}
+        }
+        if (Date.now() >= deadline) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+          resolve(findExistingVideoPath() || '');
+        }
+      }, 250);
+    });
+
+    let downloaded = '';
+    try {
+      downloaded = await Promise.race([
+        waiter.then((p) => (isActualVideoFile(p) ? p : '')),
+        diskPoller,
+      ]);
+    } finally {
+      if (pollTimer) clearInterval(pollTimer);
+    }
+    foundPath = isActualVideoFile(downloaded) ? downloaded : findExistingVideoPath();
+  }
+
+  if (foundPath) {
+    let sizeBytes = 0;
+    try { sizeBytes = fs.statSync(foundPath).size; } catch {}
+    return {
+      ok: true,
+      kind: 'video',
+      localPath: foundPath,
+      fileName: resolvedName,
+      sizeBytes,
+      duration: resolvedDuration,
+    };
+  }
+
+  // Optional cover thumbnail info if cloud video expired
+  const thumbCandidates = [...extractThumbPaths(ve?.thumbPath), safeStr(thumbPath).trim()].filter(Boolean);
+  const existingThumb = thumbCandidates.find((p) => {
+    try { return fs.existsSync(p) && fs.statSync(p).size > 0; } catch { return false; }
+  }) || '';
+
+  return {
+    ok: false,
+    ...(existingThumb ? { coverThumbAvailable: true } : {}),
+    error: `无法下载视频原文件 (msg_id=${lookupId || 'unknown'}${existingThumb ? '，视频可能已过期' : ''})`,
   };
 }
 
@@ -1817,23 +2372,68 @@ async function handleOneBotAction(packet) {
     }
     if (action === 'get_forward_msg') {
       if (!msgSvc) return replyErr(100, 'MsgService not ready');
-      const entry = msgCache.resolve(params.id || params.message_id);
-      if (!entry || !entry.ntMsgId) return replyErr(404, 'Forward message not found in cache');
-      const multiRes = await msgSvc.getMultiMsg(
-        { chatType: entry.chatType, peerUid: entry.peerUid, guildId: '' },
-        entry.ntMsgId,
-        entry.ntMsgId
-      );
-      const rawMsgs = Array.isArray(multiRes?.msgList) ? multiRes.msgList : [];
-      const converted = rawMsgs.map((rec) => {
-        const evt = ntRecordToOneBotEvent(rec, { selfUin, uinUidMap, msgCache });
-        return evt ? {
-          time: evt.time,
-          sender: evt.sender,
-          message: evt.message,
-          content: evt.raw_message,
-        } : null;
-      }).filter(Boolean);
+      const recovered = await recoverMsgEntryFromHistory({
+        lookupId: params.id || params.message_id,
+        ntMsgId: params.ntMsgId,
+        chatType: params.chatType,
+        peerUid: params.peerUid,
+        msgTime: params.msgTime,
+        wantElementTypes: [16, 10],
+      });
+      const entry = recovered.entry;
+      const chatType = Number(recovered.targetChatType || entry?.chatType || params.chatType) || 0;
+      const peerUid = safeStr(recovered.targetPeerUid || entry?.peerUid || params.peerUid).trim();
+      const rootNtMsgId = safeStr(entry?.ntMsgId || params.ntMsgId).trim();
+
+      if (!rootNtMsgId || !chatType || !peerUid) {
+        return replyErr(404, 'Forward message not found in cache');
+      }
+
+      const peer = { chatType, peerUid, guildId: '' };
+      const converted = [];
+      const visited = new Set();
+
+      const unpackMulti = async (parentNtMsgId, depth) => {
+        if (depth > 3 || converted.length >= 80 || !parentNtMsgId || visited.has(parentNtMsgId)) return;
+        visited.add(parentNtMsgId);
+        const multiRes = await msgSvc.getMultiMsg(peer, rootNtMsgId, parentNtMsgId);
+        const rawMsgs = Array.isArray(multiRes?.msgList) ? multiRes.msgList : [];
+        for (const rec of rawMsgs) {
+          if (converted.length >= 80) break;
+          const els = Array.isArray(rec?.elements) ? rec.elements : [];
+          const hasNestedForward = els.some((e) => Number(e?.elementType) === 16 || Boolean(e?.multiForwardMsgElement));
+          const evt = ntRecordToOneBotEvent(rec, {
+            selfUin,
+            uinUidMap,
+            msgCache,
+            allowAnyChatType: true,
+          });
+          if (evt) {
+            const parsed = parseOneBotMessage(evt, selfUin);
+            const senderNick = safeStr(rec?.sendNickName || rec?.sendMemberName || rec?.peerName || evt.sender?.card || evt.sender?.nickname || evt.user_id || '群友');
+            converted.push({
+              msgId: String(evt.message_id),
+              ntMsgId: safeStr(rec?.msgId),
+              time: evt.time,
+              depth,
+              sender: {
+                ...(evt.sender || {}),
+                nickname: senderNick,
+              },
+              message: evt.message,
+              content: parsed.content || evt.raw_message,
+              hasImage: Array.isArray(parsed.media) && parsed.media.some((m) => m?.type === 'image'),
+              hasVideo: Array.isArray(parsed.media) && parsed.media.some((m) => m?.type === 'video'),
+            });
+          }
+          if (hasNestedForward && rec?.msgId && depth < 3) {
+            await unpackMulti(safeStr(rec.msgId), depth + 1);
+          }
+        }
+      };
+
+      await unpackMulti(rootNtMsgId, 0);
+      persistMsgIdCounter();
       return replyOk({ messages: converted });
     }
     if (action === 'get_msg_image') {
@@ -1850,6 +2450,11 @@ async function handleOneBotAction(packet) {
       const audioRes = await resolveAndDownloadAudio(params);
       if (!audioRes.ok) return replyErr(404, safeStr(audioRes.error || 'Audio not available'));
       return replyOk(audioRes);
+    }
+    if (action === 'get_msg_video') {
+      const videoRes = await resolveAndDownloadVideo(params);
+      if (!videoRes.ok) return replyErr(404, safeStr(videoRes.error || 'Video not available'));
+      return replyOk(videoRes);
     }
     if (action === 'get_group_msg_history') {
       const hist = await fetchGroupHistory(safeStr(params.group_id || params.groupId), {
@@ -2129,6 +2734,9 @@ async function activateSession(loginInfo = {}) {
         }
         try {
           msgSvc = pin(session.getMsgService());
+          if (typeof session.getRichMediaService === 'function') {
+            try { richMediaSvc = pin(session.getRichMediaService()); } catch {}
+          }
           groupSvc = pin(session.getGroupService());
           uixSvc = pin(session.getUixConvertService());
           buddySvc = pin(session.getBuddyService());

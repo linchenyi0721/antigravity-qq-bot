@@ -1358,7 +1358,7 @@ export class CognitiveMemoryEngine {
     // Newest terms first: a long earlier message otherwise exhausts the
     // tokenizer's term budget before the user's actual question is seen.
     const queryText = tail.slice().reverse().map((m) => String(m.content || '')
-      .replace(/@(?:ME|u\d+)\b|\[(?:图片|语音|表情|动画表情|视频)(?::[^\]]*)?\]/gi, ' ')
+      .replace(/@(?:ME|u\d+)\b|\[(?:图片|语音|表情|动画表情|视频|转发消息)(?:[:\s][^\]]*)?\]/gi, ' ')
       .trim().slice(0, 240)).join(' ').trim();
     if (queryText.length < 2) return [];
     const latestSpeaker = tail[tail.length - 1]?.userId || null;

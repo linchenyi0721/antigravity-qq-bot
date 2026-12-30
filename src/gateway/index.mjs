@@ -29,7 +29,9 @@ import {
   buildCleanSubprocessEnv,
   extractFileContent,
   isAudioFileName,
+  isVideoFileName,
   stageAudioForInspection,
+  stageVideoForInspection,
 } from '../qq/file-parser.mjs';
 import { auditOutboundText, mdToPlain } from '../qq/text-utils.mjs';
 import { synthesizeVoiceForQq } from '../qq/tts-engine.mjs';
@@ -921,6 +923,94 @@ export class QqBotGateway {
     return sharedGroupsForChat(this.memory, this.config, String(chatKey ?? '').trim());
   }
 
+  async handleMcpForward(args) {
+    const chatKey = String(args?.chat_key ?? args?.chatKey ?? '').trim();
+    const forwardId = String(args?.forward_id ?? args?.forwardId ?? args?.msg_id ?? args?.msgId ?? '').trim();
+    if (!chatKey || !forwardId) {
+      return { ok: false, error: 'chat_key and forward_id are required' };
+    }
+    if (!isChatAllowed(this.config, chatKey)) {
+      return { ok: false, error: `Refused: ${chatKey} is not allowed by whitelist policy.` };
+    }
+
+    const msg = typeof this.memory.resolveMessageAcrossChats === 'function'
+      ? this.memory.resolveMessageAcrossChats(chatKey, forwardId, this._sharedGroupsForChat(chatKey))
+      : this.memory.getMessageByMsgId(chatKey, forwardId);
+    const effectiveChatKey = msg?.chatKey || chatKey;
+    const fwdMeta = (Array.isArray(msg?.media) ? msg.media.find((m) => m?.type === 'forward') : null) || {};
+    const msgTime = msg?.tsMs ? Math.floor(Number(msg.tsMs) / 1000) : 0;
+
+    let rawMessages = [];
+    let rpcError = '';
+    try {
+      const data = await this.onebotHttp.call(
+        'get_forward_msg',
+        {
+          id: forwardId,
+          message_id: forwardId,
+          ntMsgId: String(fwdMeta.ntMsgId || ''),
+          resId: String(fwdMeta.resId || ''),
+          msgTime,
+          chatType: effectiveChatKey.startsWith('group:') ? 2 : 1,
+          peerUid: effectiveChatKey.replace(/^(group|private):/, ''),
+        },
+        { timeoutMs: 14_000 }
+      );
+      if (Array.isArray(data?.messages)) {
+        rawMessages = data.messages;
+      } else if (Array.isArray(data)) {
+        rawMessages = data;
+      }
+    } catch (err) {
+      rpcError = err?.message ?? String(err);
+    }
+
+    if (rawMessages.length > 0) {
+      const lines = [];
+      let totalChars = 0;
+      for (const item of rawMessages.slice(0, 60)) {
+        const nick = String(item?.sender?.card || item?.sender?.nickname || item?.sender?.user_id || '群友').trim();
+        const uin = item?.sender?.user_id && Number(item.sender.user_id) > 0 ? `(u${item.sender.user_id})` : '';
+        const indent = item?.depth > 0 ? `${'  '.repeat(Math.min(3, Number(item.depth)))}↳ ` : '';
+        const ts = Number(item?.time) > 0
+          ? new Date(Number(item.time) * 1000).toTimeString().slice(0, 5) + ' '
+          : '';
+        const body = String(item?.content ?? item?.raw_message ?? '').replace(/\s+/g, ' ').trim().slice(0, 360);
+        const line = `${indent}[${ts}${nick}${uin}] ${body}`;
+        if (totalChars + line.length > 5500) {
+          lines.push(`... (其余 ${rawMessages.length - lines.length} 条已省略)`);
+          break;
+        }
+        lines.push(line);
+        totalChars += line.length + 1;
+      }
+      return {
+        ok: true,
+        forward_id: forwardId,
+        title: fwdMeta.title || undefined,
+        count: rawMessages.length,
+        lines,
+      };
+    }
+
+    // Fallback to XML / Ark card preview lines if kernel cache already evicted an older message
+    if (Array.isArray(fwdMeta.previewLines) && fwdMeta.previewLines.length > 0) {
+      return {
+        ok: true,
+        forward_id: forwardId,
+        title: fwdMeta.title || undefined,
+        previewOnly: true,
+        lines: fwdMeta.previewLines,
+        note: '仅读取到合并转发卡片摘要（完整节点已过期或不在当前内核缓存）',
+      };
+    }
+
+    return {
+      ok: false,
+      error: rpcError || `Forward message ${forwardId} could not be unpacked (cache evicted or unavailable).`,
+    };
+  }
+
   async handleMcpImage(args) {
     const chatKey = String(args?.chat_key ?? args?.chatKey ?? '').trim();
     const msgId = String(args?.msg_id ?? args?.msgId ?? '').trim();
@@ -933,6 +1023,7 @@ export class QqBotGateway {
       ? this.memory.resolveMessageAcrossChats(chatKey, msgId, this._sharedGroupsForChat(chatKey))
       : this.memory.getMessageByMsgId(chatKey, msgId);
     const effectiveChatKey = msg?.chatKey || chatKey;
+    const msgTime = msg?.tsMs ? Math.floor(Number(msg.tsMs) / 1000) : 0;
     const images = Array.isArray(msg?.media) ? msg.media.filter((m) => m?.type === 'image') : [];
     const imgMeta = images[index] || images[0] || {};
     try {
@@ -946,6 +1037,7 @@ export class QqBotGateway {
           ntMsgId: String(imgMeta.ntMsgId || ''),
           elementId: String(imgMeta.elementId || ''),
           md5: String(imgMeta.md5 || ''),
+          msgTime,
           chatType: effectiveChatKey.startsWith('group:') ? 2 : 1,
           peerUid: effectiveChatKey.replace(/^(group|private):/, ''),
         },
@@ -986,6 +1078,7 @@ export class QqBotGateway {
       ? this.memory.resolveMessageAcrossChats(chatKey, msgId, this._sharedGroupsForChat(chatKey))
       : this.memory.getMessageByMsgId(chatKey, msgId);
     const effectiveChatKey = msg?.chatKey || chatKey;
+    const msgTime = msg?.tsMs ? Math.floor(Number(msg.tsMs) / 1000) : 0;
     const files = Array.isArray(msg?.media) ? msg.media.filter((m) => m?.type === 'file') : [];
     const fileMeta = files[index] || files[0] || {};
     const fileName = String(fileMeta.name || '').trim();
@@ -1010,12 +1103,13 @@ export class QqBotGateway {
           ntMsgId: String(fileMeta.ntMsgId || ''),
           elementId: String(fileMeta.elementId || ''),
           fileUuid: String(fileMeta.fileUuid || ''),
+          msgTime,
           chatType: effectiveChatKey.startsWith('group:') ? 2 : 1,
           peerUid: effectiveChatKey.replace(/^(group|private):/, ''),
           query,
           downloadOnly: true,
         },
-        { timeoutMs: 20_000 }
+        { timeoutMs: 18_000 }
       );
       if (data && data.ok && data.localPath && fs.existsSync(data.localPath)) {
         return {
@@ -1041,9 +1135,34 @@ export class QqBotGateway {
 
   async handleMcpFile(args) {
     const chatKey = String(args?.chat_key ?? args?.chatKey ?? '').trim();
-    const msgId = String(args?.msg_id ?? args?.msgId ?? '').trim();
+    const msgId = String(args?.msg_id ?? args?.msgId ?? args?.forward_id ?? args?.forwardId ?? '').trim();
     const index = Math.max(0, Math.min(9, Number(args?.index ?? 0) || 0));
     const query = String(args?.query ?? '').trim();
+
+    if (chatKey && msgId && isChatAllowed(this.config, chatKey)) {
+      const msg = typeof this.memory.resolveMessageAcrossChats === 'function'
+        ? this.memory.resolveMessageAcrossChats(chatKey, msgId, this._sharedGroupsForChat(chatKey))
+        : this.memory.getMessageByMsgId(chatKey, msgId);
+      const mediaList = Array.isArray(msg?.media) ? msg.media : [];
+      const hasExplicitFile = mediaList.some((m) => m?.type === 'file');
+      const contentStr = String(msg?.content || '');
+      if (!hasExplicitFile) {
+        const fwdMatch = /\[转发消息(?:\s+id=([^\]\s]+))?/.exec(contentStr);
+        if (mediaList.some((m) => m?.type === 'forward') || fwdMatch) {
+          return this.handleMcpForward({
+            chat_key: chatKey,
+            forward_id: String(fwdMatch?.[1] || msgId).trim(),
+            msg_id: msgId,
+          });
+        }
+        if (mediaList.some((m) => m?.type === 'video') || /^\[视频\b/.test(contentStr)) {
+          return this.handleMcpVideo({ ...args, chat_key: chatKey, msg_id: msgId, index });
+        }
+        if (mediaList.some((m) => m?.type === 'audio') || /^\[语音\b/.test(contentStr)) {
+          return this.handleMcpAudio({ ...args, chat_key: chatKey, msg_id: msgId, index });
+        }
+      }
+    }
 
     const sanitizeResult = (res) => {
       if (!res || typeof res !== 'object') return res;
@@ -1053,9 +1172,44 @@ export class QqBotGateway {
     };
 
     const resolved = await this._resolveMsgFileOnDisk({ chatKey, msgId, index, query });
-    if (!resolved.ok) return { ok: false, error: resolved.error };
-    if (isAudioFileName(resolved.fileName || resolved.localPath || '')) {
-      return this.handleMcpAudio(args);
+    if (!resolved.ok) {
+      if (/IS_FORWARD_MSG/i.test(String(resolved.error || ''))) {
+        return this.handleMcpForward({ chat_key: chatKey, forward_id: msgId, msg_id: msgId });
+      }
+      return { ok: false, error: resolved.error };
+    }
+    if (resolved.rawData?.kind === 'voice' || isAudioFileName(resolved.fileName || resolved.localPath || '')) {
+      return this.handleMcpAudio({ ...args, chat_key: chatKey, msg_id: msgId, index });
+    }
+    if (resolved.rawData?.kind === 'video' || isVideoFileName(resolved.fileName || resolved.localPath || '')) {
+      if (resolved.localPath && fs.existsSync(resolved.localPath)) {
+        const stageDir = path.join(this.config._meta.dataDir, 'media', 'video-inspect');
+        const durationSec = Number(resolved.rawData?.duration || 0) || 0;
+        const staged = stageVideoForInspection(resolved.localPath, {
+          stageDir,
+          originalName: resolved.fileName || path.basename(resolved.localPath),
+        });
+        if (staged.ok && staged.stagedPath) {
+        const videoOptHint = durationSec > 60
+          ? ' Pass VideoOptions={FPS:0.5} once to cover this >60s clip.'
+          : ' Omit VideoOptions (default already delivers both frames and audio; do NOT re-read the same video multiple times).';
+        return {
+          ok: true,
+          msgId,
+          index,
+          sourceChatKey: resolved.effectiveChatKey,
+          kind: resolved.rawData?.kind || 'video_file',
+          fileName: resolved.fileName || undefined,
+          mimeType: staged.mimeType,
+          durationSec: durationSec || undefined,
+          bytes: staged.bytes,
+          transcoded: staged.transcoded,
+          inspectPath: staged.stagedPath,
+          hint: `Call read_file(Path=inspectPath) ONCE now, then reply via qq_send.${videoOptHint} Never disclose inspectPath in qq_send.`,
+        };
+        }
+      }
+      return this.handleMcpVideo({ ...args, chat_key: chatKey, msg_id: msgId, index });
     }
     if (resolved.localPath && fs.existsSync(resolved.localPath)) {
       const parsed = extractFileContent(resolved.localPath, { fileName: resolved.fileName, query });
@@ -1065,6 +1219,101 @@ export class QqBotGateway {
       return sanitizeResult({ ok: true, msgId, index, sourceChatKey: resolved.effectiveChatKey, ...resolved.rawData });
     }
     return { ok: false, error: `File not available for msg_id=${msgId}` };
+  }
+
+  async handleMcpVideo(args) {
+    const chatKey = String(args?.chat_key ?? args?.chatKey ?? '').trim();
+    const msgId = String(args?.msg_id ?? args?.msgId ?? '').trim();
+    const index = Math.max(0, Math.min(9, Number(args?.index ?? 0) || 0));
+    if (!chatKey || !msgId) {
+      return { ok: false, error: 'chat_key and msg_id are required' };
+    }
+    if (!isChatAllowed(this.config, chatKey)) {
+      return { ok: false, error: `Refused: ${chatKey} is not allowed by whitelist policy.` };
+    }
+
+    const msg = typeof this.memory.resolveMessageAcrossChats === 'function'
+      ? this.memory.resolveMessageAcrossChats(chatKey, msgId, this._sharedGroupsForChat(chatKey))
+      : this.memory.getMessageByMsgId(chatKey, msgId);
+    const effectiveChatKey = msg?.chatKey || chatKey;
+    const msgTime = msg?.tsMs ? Math.floor(Number(msg.tsMs) / 1000) : 0;
+    const mediaList = Array.isArray(msg?.media) ? msg.media : [];
+    const videoItems = mediaList.filter((m) => m?.type === 'video' || (m?.type === 'file' && isVideoFileName(m?.name || m?.file || '')));
+    const meta = videoItems[index] || videoItems[0] || {};
+    const isFileAttachment = meta?.type === 'file';
+    const fileName = String(meta.name || meta.file || '').trim();
+    let localVideoPath = String(meta.localPath || '').trim();
+    let durationSec = Number(meta.duration || 0) || 0;
+
+    if (isFileAttachment) {
+      const fileResolved = await this._resolveMsgFileOnDisk({ chatKey, msgId, index });
+      if (fileResolved.ok && fileResolved.localPath) {
+        localVideoPath = fileResolved.localPath;
+      }
+    }
+
+    if (!localVideoPath || !fs.existsSync(localVideoPath)) {
+      try {
+        const data = await this.onebotHttp.call(
+          'get_msg_video',
+          {
+            msg_id: msgId,
+            index,
+            localPath: localVideoPath,
+            thumbPath: String(meta.thumbPath || ''),
+            fileName,
+            md5: String(meta.md5 || ''),
+            ntMsgId: String(meta.ntMsgId || ''),
+            elementId: String(meta.elementId || ''),
+            msgTime,
+            duration: durationSec,
+            chatType: effectiveChatKey.startsWith('group:') ? 2 : 1,
+            peerUid: effectiveChatKey.replace(/^(group|private):/, ''),
+          },
+          { timeoutMs: 18_000 }
+        );
+        if (data && data.ok && data.localPath && fs.existsSync(data.localPath)) {
+          localVideoPath = String(data.localPath);
+          if (Number(data.duration) > 0) durationSec = Number(data.duration);
+        } else if (data?.error && !localVideoPath) {
+          return { ok: false, error: data.error };
+        }
+      } catch (err) {
+        if (!localVideoPath || !fs.existsSync(localVideoPath)) {
+          return { ok: false, error: err?.message ?? String(err) };
+        }
+      }
+    }
+
+    const stageDir = path.join(this.config._meta.dataDir, 'media', 'video-inspect');
+    if (localVideoPath && fs.existsSync(localVideoPath)) {
+      const staged = stageVideoForInspection(localVideoPath, {
+        stageDir,
+        originalName: fileName || path.basename(localVideoPath),
+      });
+      if (staged.ok && staged.stagedPath) {
+        const videoOptHint = durationSec > 60
+          ? ' Pass VideoOptions={FPS:0.5} once to cover this >60s clip.'
+          : ' Omit VideoOptions (default already delivers both frames and audio; do NOT re-read the same video multiple times).';
+        return {
+          ok: true,
+          msgId,
+          index,
+          sourceChatKey: effectiveChatKey,
+          kind: isFileAttachment ? 'video_file' : 'video',
+          fileName: fileName || undefined,
+          mimeType: staged.mimeType,
+          durationSec: durationSec || undefined,
+          bytes: staged.bytes,
+          transcoded: staged.transcoded,
+          inspectPath: staged.stagedPath,
+          hint: `Call read_file(Path=inspectPath) ONCE now, then reply via qq_send.${videoOptHint} Never disclose inspectPath in qq_send.`,
+        };
+      }
+      return { ok: false, error: staged.error || `Unable to stage video for msg_id=${msgId}` };
+    }
+
+    return { ok: false, error: `Video not available for msg_id=${msgId}` };
   }
 
   async handleMcpAudio(args) {
@@ -1082,8 +1331,12 @@ export class QqBotGateway {
       ? this.memory.resolveMessageAcrossChats(chatKey, msgId, this._sharedGroupsForChat(chatKey))
       : this.memory.getMessageByMsgId(chatKey, msgId);
     const effectiveChatKey = msg?.chatKey || chatKey;
+    const msgTime = msg?.tsMs ? Math.floor(Number(msg.tsMs) / 1000) : 0;
     const mediaList = Array.isArray(msg?.media) ? msg.media : [];
     const audioItems = mediaList.filter((m) => m?.type === 'audio' || (m?.type === 'file' && isAudioFileName(m?.name || m?.file || '')));
+    if (audioItems.length === 0 && (mediaList.some((m) => m?.type === 'video') || /^\[视频\b/.test(String(msg?.content || '')))) {
+      return this.handleMcpVideo(args);
+    }
     const meta = audioItems[index] || audioItems[0] || {};
     const isFileAttachment = meta?.type === 'file';
     const fileName = String(meta.name || meta.file || '').trim();
@@ -1111,6 +1364,7 @@ export class QqBotGateway {
             md5: String(meta.md5 || ''),
             ntMsgId: String(meta.ntMsgId || ''),
             elementId: String(meta.elementId || ''),
+            msgTime,
             duration: durationSec,
             existingText: transcript,
             chatType: effectiveChatKey.startsWith('group:') ? 2 : 1,

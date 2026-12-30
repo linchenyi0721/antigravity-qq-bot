@@ -408,10 +408,92 @@ function tryParsePokeGrayTip(grayTipElement, { selfUin, chatType, peerUid, msgTi
   return null;
 }
 
-export function ntRecordToOneBotEvent(record, { selfUin = '', uinUidMap = new UinUidMap(), msgCache = new MsgCache() } = {}) {
+function decodeXmlEntities(str) {
+  return String(str || '')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+export function parseMultiForwardXml(xmlContent) {
+  const xml = String(xmlContent || '').trim();
+  if (!xml) return { title: '', summary: '', resId: '', fileName: '', previewLines: [] };
+  const resId = (/\bm_resid="([^"]+)"/i.exec(xml)?.[1] || '').trim();
+  const fileName = (/\bm_fileName="([^"]+)"/i.exec(xml)?.[1] || '').trim();
+  const titles = [...xml.matchAll(/<title[^>]*>([\s\S]*?)<\/title>/gi)]
+    .map((m) => decodeXmlEntities(m[1]).replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+  const summary = decodeXmlEntities(/<summary[^>]*>([\s\S]*?)<\/summary>/i.exec(xml)?.[1] || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return {
+    title: titles[0] || '',
+    summary,
+    resId,
+    fileName,
+    previewLines: titles.slice(1, 8),
+  };
+}
+
+export function parseArkCard(bytesData) {
+  const raw = String(bytesData || '').trim();
+  if (!raw || !raw.startsWith('{')) return null;
+  let obj;
+  try {
+    obj = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  const app = String(obj?.app || '').trim();
+  const prompt = String(obj?.prompt || '').trim();
+  const meta = obj?.meta && typeof obj.meta === 'object' ? obj.meta : {};
+
+  // Merged-forward JSON card (`com.tencent.multimsg`)
+  if (app === 'com.tencent.multimsg' || (meta.detail && Array.isArray(meta.detail.news) && (meta.detail.resid || meta.detail.uniseq))) {
+    const det = meta.detail || {};
+    const news = Array.isArray(det.news)
+      ? det.news.map((n) => String(n?.text || '').trim()).filter(Boolean).slice(0, 8)
+      : [];
+    const title = String(det.source || prompt || '合并转发聊天记录').replace(/^\[聊天记录\]\s*/, '').trim();
+    return {
+      isForward: true,
+      resId: String(det.resid || '').trim(),
+      fileName: String(det.uniseq || '').trim(),
+      title,
+      summary: String(det.summary || '').trim(),
+      previewLines: news,
+    };
+  }
+
+  // Generic share card (Bilibili, QQ Music, MiniApp, Web link)
+  const card = meta.detail_1 || meta.news || meta.music || meta.video || Object.values(meta).find((v) => v && typeof v === 'object') || {};
+  const title = String(card.title || card.desc || prompt || '').trim();
+  const desc = String(card.desc && card.desc !== title ? card.desc : (card.tag || '')).trim();
+  const url = String(card.qqdocurl || card.jumpUrl || card.musicUrl || card.preview || '').trim();
+  const cleanUrl = /^https?:\/\//i.test(url) ? url : '';
+  const bits = [title, desc, cleanUrl].filter(Boolean);
+  if (bits.length === 0) return null;
+  return {
+    isForward: false,
+    text: `[卡片: ${bits.join(' · ')}]`,
+  };
+}
+
+export function ntRecordToOneBotEvent(record, {
+  selfUin = '',
+  uinUidMap = new UinUidMap(),
+  msgCache = new MsgCache(),
+  allowAnyChatType = false,
+} = {}) {
   if (!record || typeof record !== 'object') return null;
-  const chatType = Number(record.chatType) || 0;
-  if (chatType !== 1 && chatType !== 2) return null;
+  const rawChatType = Number(record.chatType) || 0;
+  let chatType = rawChatType;
+  if (chatType !== 1 && chatType !== 2) {
+    if (!allowAnyChatType) return null;
+    chatType = record.groupCode && String(record.groupCode) !== '0' ? 2 : 1;
+  }
 
   const peerUid = String(record.peerUid ?? '').trim();
   const senderUid = String(record.senderUid ?? '').trim();
@@ -543,6 +625,37 @@ export function ntRecordToOneBotEvent(record, { selfUin = '', uinUidMap = new Ui
           ntMsgId: String(record.msgId || ''),
         },
       });
+    } else if (type === 5 && el.videoElement) {
+      const ve = el.videoElement;
+      let thumbPath = '';
+      if (typeof ve.thumbPath === 'string') {
+        thumbPath = ve.thumbPath;
+      } else if (ve.thumbPath instanceof Map) {
+        for (const v of ve.thumbPath.values()) {
+          if (v) { thumbPath = String(v); break; }
+        }
+      } else if (ve.thumbPath && typeof ve.thumbPath === 'object') {
+        for (const v of Object.values(ve.thumbPath)) {
+          if (v) { thumbPath = String(v); break; }
+        }
+      }
+      const md5 = String(ve.videoMd5 || '').trim().toLowerCase();
+      const fname = String(ve.fileName || (md5 ? `${md5}.mp4` : 'video.mp4')).trim() || 'video.mp4';
+      segments.push({
+        type: 'video',
+        data: {
+          file: fname,
+          localPath: String(ve.filePath || ''),
+          thumbPath,
+          md5,
+          thumbMd5: String(ve.thumbMd5 || '').trim().toLowerCase(),
+          duration: Number(ve.fileTime || 0) || 0,
+          fileSize: String(ve.fileSize || '0'),
+          fileUuid: String(ve.fileUuid || ''),
+          elementId: String(el.elementId || ''),
+          ntMsgId: String(record.msgId || ''),
+        },
+      });
     } else if (type === 6 && el.faceElement) {
       segments.push({
         type: 'face',
@@ -556,10 +669,41 @@ export function ntRecordToOneBotEvent(record, { selfUin = '', uinUidMap = new Ui
         data: { text: faceName.startsWith('[') ? faceName : `[表情:${faceName}]` },
       });
     } else if (type === 16 || el.multiForwardMsgElement) {
+      const mfe = el.multiForwardMsgElement || {};
+      const xmlMeta = parseMultiForwardXml(mfe.xmlContent || '');
       segments.push({
         type: 'forward',
-        data: { id: String(cached.shortId) },
+        data: {
+          id: String(cached.shortId),
+          ntMsgId: String(record.msgId || ''),
+          resId: String(mfe.resId || xmlMeta.resId || ''),
+          fileName: String(mfe.fileName || xmlMeta.fileName || ''),
+          title: xmlMeta.title || '',
+          summary: xmlMeta.summary || '',
+          previewLines: xmlMeta.previewLines || [],
+        },
       });
+    } else if (type === 10 && el.arkElement) {
+      const ark = parseArkCard(el.arkElement.bytesData || '');
+      if (ark?.isForward) {
+        segments.push({
+          type: 'forward',
+          data: {
+            id: String(cached.shortId),
+            ntMsgId: String(record.msgId || ''),
+            resId: ark.resId || '',
+            fileName: ark.fileName || '',
+            title: ark.title || '',
+            summary: ark.summary || '',
+            previewLines: ark.previewLines || [],
+          },
+        });
+      } else if (ark?.text) {
+        segments.push({
+          type: 'text',
+          data: { text: ark.text },
+        });
+      }
     }
   }
 
@@ -574,6 +718,7 @@ export function ntRecordToOneBotEvent(record, { selfUin = '', uinUidMap = new Ui
     if (s.type === 'reply') return `[CQ:reply,id=${s.data.id}]`;
     if (s.type === 'image') return `[CQ:image,file=${s.data.file}]`;
     if (s.type === 'record') return `[CQ:record,file=${s.data.file}]`;
+    if (s.type === 'video') return `[CQ:video,file=${s.data.file}]`;
     if (s.type === 'file') return `[CQ:file,name=${s.data.name || s.data.file}]`;
     if (s.type === 'face') return `[CQ:face,id=${s.data.id}]`;
     if (s.type === 'forward') return `[CQ:forward,id=${s.data.id}]`;

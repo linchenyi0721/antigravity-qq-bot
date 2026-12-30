@@ -478,6 +478,12 @@ export class ControlApiServer {
           return sendJson(res, out.ok ? 200 : 400, out);
         }
 
+        if (req.method === 'POST' && url.pathname === '/api/mcp/forward') {
+          const body = JSON.parse((await readBody(req)) || '{}');
+          const out = await this.gateway.handleMcpForward(body);
+          return sendJson(res, out.ok ? 200 : 400, out);
+        }
+
         if (req.method === 'GET' && url.pathname === '/api/cua/status') {
           const force = url.searchParams.get('force') === '1' || url.searchParams.get('force') === 'true';
           const out = await this.gateway.getCuaStatus({ force });
@@ -513,6 +519,12 @@ export class ControlApiServer {
         if (req.method === 'POST' && url.pathname === '/api/mcp/audio') {
           const body = JSON.parse((await readBody(req)) || '{}');
           const out = await this.gateway.handleMcpAudio(body);
+          return sendJson(res, out.ok ? 200 : 400, out);
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/mcp/video') {
+          const body = JSON.parse((await readBody(req)) || '{}');
+          const out = await this.gateway.handleMcpVideo(body);
           return sendJson(res, out.ok ? 200 : 400, out);
         }
 

@@ -413,3 +413,319 @@ test('resolveEffectiveReplyToMsgId strips robotic quote-replies in 1-on-1 DM and
     mem.close();
   }
 });
+
+test('Merged-forward messages route via Gateway Reverse WS, support allowAnyChatType child records, and fall back to XML/Ark previews', async () => {
+  const { ntRecordToOneBotEvent, MsgCache } = await import('../src/qq/native-ntqq/onebot-converter.mjs');
+  const { parseOneBotMessage } = await import('../src/qq/text-utils.mjs');
+  const { QqBotGateway } = await import('../src/gateway/index.mjs');
+
+  const cache = new MsgCache();
+  // 1) multiForwardMsgElement XML extraction + media persistence
+  const xml = '<msg serviceID="35" m_resid="res_abc" m_fileName="fn_1"><item layout="1"><title>群聊的聊天记录</title><title>室友A: 今晚点烧烤吗</title><title>室友B: 点！加两串烤面筋</title><summary>查看2条转发消息</summary></item></msg>';
+  const fwdEvt = ntRecordToOneBotEvent({
+    msgId: '7725000000000000001',
+    chatType: 1,
+    peerUid: 'u_owner',
+    peerUin: '100001',
+    senderUin: '100001',
+    senderUid: 'u_owner',
+    msgTime: 1700000000,
+    elements: [{ elementType: 16, multiForwardMsgElement: { xmlContent: xml, resId: 'res_abc' } }],
+  }, { selfUin: '999999', msgCache: cache });
+  const parsedFwd = parseOneBotMessage(fwdEvt, '999999');
+  assert.match(parsedFwd.content, /\[转发消息 id=100001 \(群聊的聊天记录\)\]/);
+  assert.equal(parsedFwd.media[0].type, 'forward');
+  assert.equal(parsedFwd.media[0].ntMsgId, '7725000000000000001');
+  assert.deepEqual(parsedFwd.media[0].previewLines, ['室友A: 今晚点烧烤吗', '室友B: 点！加两串烤面筋']);
+
+  // 2) Child record inside getMultiMsg with non-1/2 chatType (e.g. chatType=8) succeeds when allowAnyChatType=true
+  const childEvt = ntRecordToOneBotEvent({
+    msgId: '7725000000000000002',
+    chatType: 8,
+    peerUid: 'multimsg',
+    senderUin: '200002',
+    sendNickName: '合租室友',
+    msgTime: 1700000010,
+    elements: [{ elementType: 1, textElement: { content: '水电费我交啦', atType: 0 } }],
+  }, { selfUin: '999999', msgCache: cache, allowAnyChatType: true });
+  assert.ok(childEvt);
+  assert.equal(childEvt.raw_message, '水电费我交啦');
+
+  // 3) Ark JSON merged forward (`com.tencent.multimsg`) & share card
+  const arkFwdEvt = ntRecordToOneBotEvent({
+    msgId: '7725000000000000003',
+    chatType: 1,
+    peerUid: 'u_owner',
+    peerUin: '100001',
+    senderUin: '100001',
+    elements: [{
+      elementType: 10,
+      arkElement: {
+        bytesData: JSON.stringify({
+          app: 'com.tencent.multimsg',
+          prompt: '[聊天记录]',
+          meta: { detail: { source: '私聊的聊天记录', resid: 'ark_res_1', uniseq: 'u_1', news: [{ text: '甲: 明天几点起' }] } },
+        }),
+      },
+    }],
+  }, { selfUin: '999999', msgCache: cache });
+  assert.equal(arkFwdEvt.message[0].type, 'forward');
+  assert.deepEqual(arkFwdEvt.message[0].data.previewLines, ['甲: 明天几点起']);
+
+  // 4) End-to-end MCP qq_context(action='forward') -> Gateway handleMcpForward -> Reverse WS RPC + preview fallback
+  const mem = new CognitiveMemoryEngine(':memory:');
+  const cfg = deepMerge(DEFAULT_CONFIG, {
+    ownerQQ: '100001',
+    allow: { groups: [], private: ['100001'] },
+    control: { token: 'fwd_test_token_123456' },
+    _meta: { dbPath: ':memory:', dataDir: os.tmpdir(), personaPath: '' },
+  });
+  mem.ingestMessage({
+    chatKey: 'private:100001',
+    msgId: '100001',
+    userId: '100001',
+    senderName: 'Owner',
+    content: parsedFwd.content,
+    media: parsedFwd.media,
+  });
+
+  let rpcShouldFail = false;
+  const gw = new QqBotGateway({
+    config: cfg,
+    memoryEngine: mem,
+    logger: () => {},
+  });
+  gw.onebotHttp.setWsActionCaller(async (action, params) => {
+    if (action === 'get_forward_msg') {
+      assert.equal(params.ntMsgId, '7725000000000000001');
+      if (rpcShouldFail) throw new Error('Forward message not found in cache');
+      return {
+        handled: true,
+        data: {
+          messages: [
+            { msgId: '100099', time: 1700000010, depth: 0, sender: { user_id: 200002, nickname: '合租室友' }, content: '今晚回来吃火锅！', hasImage: true },
+            { msgId: '100100', time: 1700000020, depth: 1, sender: { user_id: 200003, nickname: '房东' }, content: '下个月免物业费' },
+          ],
+        },
+      };
+    }
+    return { handled: false };
+  });
+
+  try {
+    const { server } = createQqHubMcpServer({
+      config: cfg,
+      memoryEngine: mem,
+      controlToken: 'fwd_test_token_123456',
+      controlFetch: async (_url, init) => {
+        const out = await gw.handleMcpForward(JSON.parse(init.body));
+        return { ok: out.ok, status: out.ok ? 200 : 400, json: async () => out };
+      },
+    });
+
+    const okRes = JSON.parse((await server.callToolDirect('qq_context', {
+      chat_key: 'private:100001',
+      action: 'forward',
+      msg_id: '100001', // Also test msg_id alias when forward_id omitted!
+    })).content[0].text);
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.count, 2);
+    assert.match(okRes.lines[0], /合租室友\(u200002\).*今晚回来吃火锅！/);
+    assert.match(okRes.lines[1], /↳ .*房东\(u200003\).*下个月免物业费/);
+
+    // Simulate cache eviction -> falls back cleanly to stored XML preview lines!
+    rpcShouldFail = true;
+    const fbRes = JSON.parse((await server.callToolDirect('qq_context', {
+      chat_key: 'private:100001',
+      action: 'forward',
+      forward_id: '100001',
+    })).content[0].text);
+    assert.equal(fbRes.ok, true);
+    assert.equal(fbRes.previewOnly, true);
+    assert.deepEqual(fbRes.lines, ['室友A: 今晚点烧烤吗', '室友B: 点！加两串烤面筋']);
+  } finally {
+    gw.router.stopAll();
+    mem.close();
+  }
+});
+
+test('Multimodal QQ video watching: NTQQ videoElement conversion, MP4/WebM staging, PreToolUse video-inspect sandbox, and MCP < 1000 tokens', async () => {
+  const { ntRecordToOneBotEvent, MsgCache } = await import('../src/qq/native-ntqq/onebot-converter.mjs');
+  const { parseOneBotMessage } = await import('../src/qq/text-utils.mjs');
+  const { evaluatePreToolUse } = await import('../src/hooks/pre-tool-guard.mjs');
+  const { QqBotGateway } = await import('../src/gateway/index.mjs');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-video-test-'));
+  try {
+    // 1) Minimal valid ISO-BMFF MP4 header (`00 00 00 18 ftyp mp42 ...`)
+    const fakeMp4Path = path.join(tmpDir, 'clip.mp4');
+    const mp4Buf = Buffer.alloc(64);
+    mp4Buf.writeUInt32BE(24, 0);
+    mp4Buf.write('ftypmp42', 4, 'ascii');
+    fs.writeFileSync(fakeMp4Path, mp4Buf);
+
+    // 2) NTQQ elementType === 5 (videoElement) -> OneBot video segment -> [视频 12s]
+    const cache = new MsgCache();
+    const vidEvt = ntRecordToOneBotEvent({
+      msgId: '7725080000000000099',
+      chatType: 1,
+      peerUid: 'u_owner',
+      peerUin: '100001',
+      senderUin: '100001',
+      senderUid: 'u_owner',
+      msgTime: 1700000100,
+      elements: [{
+        elementId: '7725080000000000098',
+        elementType: 5,
+        videoElement: {
+          fileName: 'a1b2c3d4e5f60718293a4b5c6d7e8f90.mp4',
+          videoMd5: 'a1b2c3d4e5f60718293a4b5c6d7e8f90',
+          fileTime: 12,
+          fileSize: '64',
+          filePath: '',
+          thumbPath: new Map([[0, path.join(tmpDir, 'thumb_0.png')]]),
+        },
+      }],
+    }, { selfUin: '999999', msgCache: cache });
+
+    assert.ok(vidEvt);
+    assert.equal(vidEvt.message[0].type, 'video');
+    assert.match(vidEvt.raw_message, /\[CQ:video,file=a1b2c3d4e5f60718293a4b5c6d7e8f90\.mp4\]/);
+
+    const parsedVid = parseOneBotMessage(vidEvt, '999999');
+    assert.equal(parsedVid.content, '[视频 12s]');
+    assert.equal(parsedVid.media[0].type, 'video');
+    assert.equal(parsedVid.media[0].duration, 12);
+    assert.equal(parsedVid.media[0].ntMsgId, '7725080000000000099');
+    assert.equal(parsedVid.media[0].elementId, '7725080000000000098');
+
+    // 3) End-to-end Gateway handleMcpVideo + qq_context(action='video')
+    const mem = new CognitiveMemoryEngine(':memory:');
+    const cfg = deepMerge(DEFAULT_CONFIG, {
+      ownerQQ: '100001',
+      allow: { groups: [], private: ['100001'] },
+      control: { token: 'vid_test_token_123456' },
+      _meta: { dbPath: ':memory:', dataDir: tmpDir, personaPath: '' },
+    });
+    mem.ingestMessage({
+      chatKey: 'private:100001',
+      msgId: '100001',
+      userId: '100001',
+      senderName: 'Owner',
+      content: parsedVid.content,
+      media: parsedVid.media,
+    });
+
+    const gw = new QqBotGateway({ config: cfg, memoryEngine: mem, logger: () => {} });
+    gw.onebotHttp.setWsActionCaller(async (action, params) => {
+      if (action === 'get_msg_video') {
+        assert.equal(params.ntMsgId, '7725080000000000099');
+        return { handled: true, data: { ok: true, localPath: fakeMp4Path, duration: 12, sizeBytes: 64 } };
+      }
+      return { handled: false };
+    });
+
+    try {
+      const { server, schemaTokensEst } = createQqHubMcpServer({
+        config: cfg,
+        memoryEngine: mem,
+        controlToken: 'vid_test_token_123456',
+        controlFetch: async (url, init) => {
+          const body = JSON.parse(init.body);
+          const out = String(url).endsWith('/api/mcp/file')
+            ? await gw.handleMcpFile(body)
+            : (String(url).endsWith('/api/mcp/forward')
+              ? await gw.handleMcpForward(body)
+              : await gw.handleMcpVideo(body));
+          return { ok: out.ok, status: out.ok ? 200 : 400, json: async () => out };
+        },
+      });
+      assert.equal(server.listToolsPayload().length, 5);
+      assert.equal(schemaTokensEst < 1000, true, `Expected schema < 1000 tokens, got ${schemaTokensEst}`);
+
+      const vidRes = JSON.parse((await server.callToolDirect('qq_context', {
+        chat_key: 'private:100001',
+        action: 'video',
+        msg_id: '100001',
+      })).content[0].text);
+      assert.equal(vidRes.ok, true);
+      assert.equal(vidRes.mimeType, 'video/mp4');
+      assert.equal(vidRes.durationSec, 12);
+      assert.match(vidRes.inspectPath, /video-inspect[\\/]vid_[0-9a-f]{32}\.mp4$/);
+      assert.equal(fs.existsSync(vidRes.inspectPath), true);
+
+      // Polymorphic action='file' also resolves [视频] AND historical [转发消息] seamlessly
+      // (ensuring zero-restart compatibility even when an existing stdio MCP schema is cached!)
+      const vidViaFile = JSON.parse((await server.callToolDirect('qq_context', {
+        chat_key: 'private:100001',
+        action: 'file',
+        msg_id: '100001',
+      })).content[0].text);
+      assert.equal(vidViaFile.ok, true);
+      assert.equal(vidViaFile.kind, 'video');
+      assert.equal(fs.existsSync(vidViaFile.inspectPath), true);
+
+      mem.ingestMessage({
+        chatKey: 'private:100001',
+        msgId: '100002',
+        userId: '100001',
+        senderName: 'Owner',
+        content: '[转发消息 id=100002]',
+        media: null,
+      });
+      gw.onebotHttp.setWsActionCaller(async (action) => {
+        if (action === 'get_forward_msg') {
+          return {
+            handled: true,
+            data: { messages: [{ msgId: '9001', time: 1700000200, sender: { nickname: 'Alice', user_id: 20002 }, content: '测试合并转发直读' }] },
+          };
+        }
+        return { handled: false };
+      });
+      const fwdViaFile = JSON.parse((await server.callToolDirect('qq_context', {
+        chat_key: 'private:100001',
+        action: 'file',
+        msg_id: '100002',
+      })).content[0].text);
+      assert.equal(fwdViaFile.ok, true);
+      assert.equal(fwdViaFile.count, 1);
+      assert.match(fwdViaFile.lines[0], /测试合并转发直读/);
+
+      // 4) PreToolUse sandbox allows read_file(Path=inspectPath, VideoOptions={FPS:0.5})
+      //    and hard-blocks arbitrary host .mp4 files or StartLine/DocumentOptions!
+      const allowRead = evaluatePreToolUse({
+        conversationId: 'conv-vid-test-123456',
+        lastUserInput: '[PROTOCOL]\nchat_key=private:100001\n',
+        toolCall: { name: 'read_file', args: { Path: vidRes.inspectPath, VideoOptions: { FPS: 0.5 } } },
+      }, { config: cfg, dataDir: tmpDir });
+      assert.equal(allowRead.decision, 'allow');
+
+      const denyHostMp4 = evaluatePreToolUse({
+        conversationId: 'conv-vid-test-123456',
+        lastUserInput: '[PROTOCOL]\nchat_key=private:100001\n',
+        toolCall: { name: 'read_file', args: { Path: fakeMp4Path } },
+      }, { config: cfg, dataDir: tmpDir });
+      assert.equal(denyHostMp4.decision, 'deny');
+
+      const denyWrongOpt = evaluatePreToolUse({
+        conversationId: 'conv-vid-test-123456',
+        lastUserInput: '[PROTOCOL]\nchat_key=private:100001\n',
+        toolCall: { name: 'read_file', args: { Path: vidRes.inspectPath, StartLine: 1 } },
+      }, { config: cfg, dataDir: tmpDir });
+      assert.equal(denyWrongOpt.decision, 'deny');
+
+      const denyHeavyVideoOpt = evaluatePreToolUse({
+        conversationId: 'conv-vid-test-123456',
+        lastUserInput: '[PROTOCOL]\nchat_key=private:100001\n',
+        toolCall: { name: 'read_file', args: { Path: vidRes.inspectPath, VideoOptions: { MediaResolution: 'high', FPS: 2 } } },
+      }, { config: cfg, dataDir: tmpDir });
+      assert.equal(denyHeavyVideoOpt.decision, 'deny');
+      assert.match(denyHeavyVideoOpt.reason, /Video guardrail/);
+    } finally {
+      gw.router.stopAll();
+      mem.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

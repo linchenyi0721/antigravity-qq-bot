@@ -69,7 +69,7 @@ export const DEFAULT_CONFIG = Object.freeze({
     fallbackWithoutProfile: true,
     maxEpisodeTurns: 6,
     episodeIdleMs: 270_000,
-    turnTimeoutMs: 180_000,
+    turnTimeoutMs: 210_000,
     archiveRetiredEpisodes: true,
     directLlm: {
       provider: 'openai-compatible',

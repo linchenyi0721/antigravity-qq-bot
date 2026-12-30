@@ -149,7 +149,21 @@ export function parseOneBotMessage(event, selfId = '') {
       } else if (type === 'forward') {
         const fid = String(data.id ?? '');
         if (fid) forwardIds.push(fid);
-        parts.push(`[转发消息 id=${fid}]`);
+        const title = String(data.title || '').trim();
+        const previewLines = Array.isArray(data.previewLines)
+          ? data.previewLines.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 8)
+          : [];
+        media.push({
+          type: 'forward',
+          id: fid,
+          ntMsgId: String(data.ntMsgId || ''),
+          resId: String(data.resId || ''),
+          fileName: String(data.fileName || ''),
+          title,
+          summary: String(data.summary || ''),
+          previewLines,
+        });
+        parts.push(title ? `[转发消息 id=${fid} (${title})]` : `[转发消息 id=${fid}]`);
       } else if (type === 'record') {
         const dur = Number(data.duration || 0) || 0;
         const pttTxt = String(data.text || '').trim();
@@ -169,8 +183,21 @@ export function parseOneBotMessage(event, selfId = '') {
         });
         parts.push(`[语音${dur > 0 ? ` ${dur}s` : ''}]`);
       } else if (type === 'video') {
-        media.push({ type: 'video', file: data.file || '' });
-        parts.push('[视频]');
+        const dur = Number(data.duration || 0) || 0;
+        media.push({
+          type: 'video',
+          file: String(data.file || 'video.mp4'),
+          localPath: String(data.localPath || data.path || ''),
+          thumbPath: String(data.thumbPath || ''),
+          url: String(data.url || ''),
+          md5: String(data.md5 || ''),
+          duration: dur,
+          fileSize: Number(data.fileSize || 0) || 0,
+          fileUuid: String(data.fileUuid || ''),
+          elementId: String(data.elementId || ''),
+          ntMsgId: String(data.ntMsgId || ''),
+        });
+        parts.push(`[视频${dur > 0 ? ` ${dur}s` : ''}]`);
       } else if (type === 'file') {
         const fname = String(data.name || data.file || '').trim();
         media.push({
@@ -214,6 +241,18 @@ export function parseOneBotMessage(event, selfId = '') {
           localPath: pathM ? pathM[1] : '',
         });
         return '[语音]';
+      })
+      .replace(/\[CQ:video,([^\]]*)\]/g, (_, kvStr) => {
+        const fileM = /(?:^|,)file=([^,]+)/.exec(kvStr);
+        const urlM = /(?:^|,)url=([^,]+)/.exec(kvStr);
+        const pathM = /(?:^|,)path=([^,]+)/.exec(kvStr);
+        media.push({
+          type: 'video',
+          file: fileM ? fileM[1] : 'video.mp4',
+          url: urlM ? urlM[1] : '',
+          localPath: pathM ? pathM[1] : '',
+        });
+        return '[视频]';
       })
       .replace(/\[CQ:[^\]]+\]/g, '');
     parts.push(raw);

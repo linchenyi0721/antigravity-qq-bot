@@ -12,6 +12,7 @@ import zlib from 'node:zlib';
 import { truncateText } from './text-utils.mjs';
 
 const MAX_FILE_BYTES = 25 * 1024 * 1024;
+const MAX_VIDEO_BYTES = 90 * 1024 * 1024;
 
 export const GEMINI_NATIVE_AUDIO_EXTS = new Set([
   '.mp3', '.wav', '.m4a', '.aac', '.ogg', '.opus', '.flac',
@@ -19,12 +20,26 @@ export const GEMINI_NATIVE_AUDIO_EXTS = new Set([
 
 export const ALL_SUPPORTED_AUDIO_EXTS = new Set([
   ...GEMINI_NATIVE_AUDIO_EXTS,
-  '.amr', '.silk', '.slk', '.ptt', '.wma', '.caf', '.aiff', '.aif', '.webm', '.m4r',
+  '.amr', '.silk', '.slk', '.ptt', '.wma', '.caf', '.aiff', '.aif', '.m4r',
+]);
+
+export const GEMINI_NATIVE_VIDEO_EXTS = new Set([
+  '.mp4', '.webm',
+]);
+
+export const ALL_SUPPORTED_VIDEO_EXTS = new Set([
+  ...GEMINI_NATIVE_VIDEO_EXTS,
+  '.mov', '.m4v', '.mkv', '.avi', '.flv', '.3gp', '.wmv', '.mpeg', '.mpg',
 ]);
 
 export function isAudioFileName(fileName = '') {
   const ext = path.extname(String(fileName || '').trim()).toLowerCase();
   return ALL_SUPPORTED_AUDIO_EXTS.has(ext);
+}
+
+export function isVideoFileName(fileName = '') {
+  const ext = path.extname(String(fileName || '').trim()).toLowerCase();
+  return ALL_SUPPORTED_VIDEO_EXTS.has(ext);
 }
 
 const PLAIN_TEXT_EXTS = new Set([
@@ -1131,5 +1146,150 @@ export function stageAudioForInspection(
     ok: false,
     sourceFormat: fmt.ext.replace(/^\./, '') || 'unknown',
     error: `Unable to transcode ${fmt.ext || 'audio'} into WAV for inspection`,
+  };
+}
+
+export function sweepStagedVideoDir(stageDir, { maxAgeMs = 45 * 60 * 1000, nowMs = Date.now() } = {}) {
+  try {
+    if (!stageDir || !fs.existsSync(stageDir)) return;
+    for (const entry of fs.readdirSync(stageDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !/^vid_[0-9a-f]{16,64}\./i.test(entry.name)) continue;
+      const full = path.join(stageDir, entry.name);
+      try {
+        const st = fs.statSync(full);
+        if (nowMs - st.mtimeMs > maxAgeMs) fs.unlinkSync(full);
+      } catch {}
+    }
+  } catch {}
+}
+
+function detectRawVideoFormat(headBuf, nameHint = '') {
+  const hintExt = path.extname(String(nameHint || '').trim()).toLowerCase();
+  if (headBuf && headBuf.length >= 12) {
+    // ISO Base Media File Format (`....ftyp<brand>`)
+    if (headBuf.subarray(4, 8).toString('ascii') === 'ftyp') {
+      const brand = headBuf.subarray(8, 12).toString('ascii');
+      if (brand === 'qt  ' || hintExt === '.mov') {
+        return { kind: 'transcode', ext: '.mov' };
+      }
+      return { kind: 'native', ext: '.mp4' };
+    }
+    // EBML (WebM / Matroska)
+    if (headBuf[0] === 0x1a && headBuf[1] === 0x45 && headBuf[2] === 0xdf && headBuf[3] === 0xa3) {
+      if (hintExt === '.mkv') return { kind: 'transcode', ext: '.mkv' };
+      return { kind: 'native', ext: '.webm' };
+    }
+    // RIFF AVI
+    if (headBuf.subarray(0, 4).toString('ascii') === 'RIFF' && headBuf.subarray(8, 12).toString('ascii') === 'AVI ') {
+      return { kind: 'transcode', ext: '.avi' };
+    }
+    // FLV
+    if (headBuf.subarray(0, 3).toString('ascii') === 'FLV') {
+      return { kind: 'transcode', ext: '.flv' };
+    }
+  }
+  if (GEMINI_NATIVE_VIDEO_EXTS.has(hintExt)) {
+    return { kind: 'native', ext: hintExt };
+  }
+  return { kind: 'transcode', ext: hintExt || '.mp4' };
+}
+
+/**
+ * Stages or transcodes a QQ video bubble or video attachment (.mp4/.webm/.mov/.mkv/.avi)
+ * into a strictly sandboxed capability path `vid_<32hex>.(mp4|webm)` ready for
+ * Antigravity's multimodal `read_file` video viewer (frames + audio track).
+ */
+export function stageVideoForInspection(
+  srcPath,
+  {
+    stageDir,
+    tokenHex = '',
+    originalName = '',
+    maxBytes = MAX_VIDEO_BYTES,
+  } = {}
+) {
+  if (!srcPath || !fs.existsSync(srcPath)) {
+    return { ok: false, error: 'Video source file not found on disk' };
+  }
+  const stat = fs.statSync(srcPath);
+  if (!stat.isFile() || stat.size <= 0) {
+    return { ok: false, error: 'Video source file is empty' };
+  }
+  if (stat.size > maxBytes) {
+    return { ok: false, error: `Video file exceeds ${Math.round(maxBytes / (1024 * 1024))} MB limit` };
+  }
+  if (!stageDir) {
+    return { ok: false, error: 'stageDir is required' };
+  }
+
+  fs.mkdirSync(stageDir, { recursive: true });
+  sweepStagedVideoDir(stageDir);
+
+  const hex = /^[0-9a-f]{24,64}$/i.test(String(tokenHex || ''))
+    ? String(tokenHex).toLowerCase()
+    : crypto.randomBytes(16).toString('hex');
+
+  const head = Buffer.alloc(32);
+  const fd = fs.openSync(srcPath, 'r');
+  try { fs.readSync(fd, head, 0, 32, 0); } finally { fs.closeSync(fd); }
+
+  const fmt = detectRawVideoFormat(head, originalName || srcPath);
+  const cleanEnv = buildCleanSubprocessEnv();
+
+  if (fmt.kind === 'native' && GEMINI_NATIVE_VIDEO_EXTS.has(fmt.ext)) {
+    const outPath = path.join(stageDir, `vid_${hex}${fmt.ext}`);
+    fs.copyFileSync(srcPath, outPath);
+    return {
+      ok: true,
+      stagedPath: outPath,
+      ext: fmt.ext,
+      mimeType: fmt.ext === '.webm' ? 'video/webm' : 'video/mp4',
+      bytes: stat.size,
+      transcoded: false,
+      sourceFormat: fmt.ext.slice(1),
+    };
+  }
+
+  const outMp4 = path.join(stageDir, `vid_${hex}.mp4`);
+  try {
+    execFileSync(
+      'ffmpeg',
+      [
+        '-y', '-hide_banner', '-loglevel', 'error',
+        '-i', srcPath,
+        '-vf', "scale='min(1280,iw)':-2",
+        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '25', '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac', '-b:a', '128k',
+        '-movflags', '+faststart',
+        outMp4,
+      ],
+      {
+        timeout: 35_000,
+        stdio: 'ignore',
+        windowsHide: true,
+        env: cleanEnv,
+      }
+    );
+  } catch {}
+
+  if (fs.existsSync(outMp4)) {
+    const outStat = fs.statSync(outMp4);
+    if (outStat.size > 128) {
+      return {
+        ok: true,
+        stagedPath: outMp4,
+        ext: '.mp4',
+        mimeType: 'video/mp4',
+        bytes: outStat.size,
+        transcoded: true,
+        sourceFormat: fmt.ext.replace(/^\./, '') || 'video',
+      };
+    }
+  }
+
+  return {
+    ok: false,
+    sourceFormat: fmt.ext.replace(/^\./, '') || 'unknown',
+    error: `Unable to stage or transcode ${fmt.ext || 'video'} into MP4 for inspection`,
   };
 }
