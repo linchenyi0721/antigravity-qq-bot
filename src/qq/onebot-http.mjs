@@ -9,6 +9,35 @@ export function parseChatKey(chatKey) {
   return { kind: m[1], id: m[2], key: `${m[1]}:${m[2]}` };
 }
 
+/**
+ * Strips robotic redundant QQ quote-reply boxes (`reply_to_msg_id`):
+ * - In 1-on-1 private chat (`private:*`), never quote-reply the latest 3 human bubbles;
+ *   only keep `reply_to_msg_id` if explicitly reaching back 3+ human messages to an older topic.
+ * - In group chat (`group:*`), omit `reply_to_msg_id` when the target speaker's message is still
+ *   right at the bottom of the chat with zero other human speakers intervening after it.
+ */
+export function resolveEffectiveReplyToMsgId(memory, chatKey, rawReplyToMsgId) {
+  const clean = String(rawReplyToMsgId ?? '').trim();
+  if (!clean) return null;
+  if (!memory || typeof memory.getRecentMessages !== 'function') {
+    return String(chatKey || '').startsWith('private:') ? null : clean;
+  }
+  const recent = memory.getRecentMessages(chatKey, { limit: 8 });
+  const idx = recent.findLastIndex((m) => m?.msgId != null && String(m.msgId) === clean);
+  if (String(chatKey || '').startsWith('private:')) {
+    if (idx === -1) return null;
+    const humanAfter = recent.slice(idx + 1).filter((m) => !m.isSelf).length;
+    return humanAfter >= 3 ? clean : null;
+  }
+  if (idx !== -1) {
+    const targetUser = String(recent[idx]?.userId ?? '');
+    const after = recent.slice(idx + 1).filter((m) => !m.isSelf);
+    const otherSpeakersAfter = after.filter((m) => String(m.userId ?? '') !== targetUser).length;
+    if (otherSpeakersAfter === 0 && after.length <= 1) return null;
+  }
+  return clean;
+}
+
 export function isUserDenied(config, userId) {
   const uid = String(userId ?? '').trim();
   if (!uid) return false;

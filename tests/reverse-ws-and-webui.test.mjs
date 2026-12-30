@@ -207,6 +207,15 @@ test('Management WebUI serves 6-tab Studio, Traces, Persona versioning, Live Con
     assert.equal(sim.frame.tokensEst > 0, true);
     assert.match(sim.frame.text, /本轮接#999999/);
     assert.equal(sim.sections.some((s) => s.name === 'PERSONA'), true);
+
+    // 6. One-click sidebar episode sweep endpoint
+    const sweepRes = await (await fetch(`${base}/api/episodes/sweep`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ forceRetireIdle: true }),
+    })).json();
+    assert.equal(sweepRes.ok, true);
+    assert.equal(typeof sweepRes.sweptCount, 'number');
   } finally {
     await gw.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });

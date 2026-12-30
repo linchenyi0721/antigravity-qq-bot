@@ -24,7 +24,7 @@ import {
   selectConsolidationFacts,
 } from '../memory/consolidator.mjs';
 import { discoverSnowLumaConnection } from '../qq/snowluma-discovery.mjs';
-import { isChatAllowed, isChatSpeakAllowed, isUserDenied, SafeOneBotHttpClient } from '../qq/onebot-http.mjs';
+import { isChatAllowed, isChatSpeakAllowed, isUserDenied, resolveEffectiveReplyToMsgId, SafeOneBotHttpClient } from '../qq/onebot-http.mjs';
 import {
   buildCleanSubprocessEnv,
   extractFileContent,
@@ -817,12 +817,13 @@ export class QqBotGateway {
       }
     }
 
+    const effectiveReplyToMsgId = resolveEffectiveReplyToMsgId(this.memory, chatKey, args.reply_to_msg_id);
     let res;
     try {
       res = await this.onebotHttp.sendMessages({
         chatKey,
         messages: effectiveMessages,
-        replyToMsgId: args.reply_to_msg_id,
+        replyToMsgId: effectiveReplyToMsgId,
         atUserId: args.at_user_id,
         imagePath,
         voiceItem,
@@ -845,7 +846,7 @@ export class QqBotGateway {
           userId: this.selfInfo.userId || 'self',
           senderName: this.selfInfo.nickname || 'ME',
           isSelf: true,
-          replyToMsgId: idx === 0 ? args.reply_to_msg_id ?? null : null,
+          replyToMsgId: idx === 0 ? effectiveReplyToMsgId : null,
           content: txt,
         });
       });
@@ -1946,19 +1947,7 @@ export class QqBotGateway {
     }
     this._started = true;
     this._syncKeepDisplayAwake();
-    // Cleanly archive any previously retired episodes that missed archiving on an earlier error/restart
-    if (this.config.runtime?.archiveRetiredEpisodes !== false && typeof this.runtime?.archiveConversation === 'function') {
-      try {
-        const retiredRows = this.memory.db
-          .prepare(`SELECT conversation_id FROM episodes WHERE status = 'archived' ORDER BY retired_ms DESC LIMIT 12`)
-          .all();
-        for (const r of retiredRows) {
-          if (r?.conversation_id) {
-            void this.runtime.archiveConversation(r.conversation_id).catch(() => {});
-          }
-        }
-      } catch {}
-    }
+    this._triggerArchiveSweep({ includeOrphanConsolidate: true, sweepLiveList: true });
     if (useReverse) {
       this.reverseWsEndpoint = await this.reverseWs.start();
       this.logger(
@@ -1979,6 +1968,7 @@ export class QqBotGateway {
 
     this.proactiveTimer = setInterval(() => {
       this.router.checkProactiveChats().catch((err) => this.logger(`Proactive loop error: ${err?.message ?? err}`));
+      this._triggerArchiveSweep({ includeOrphanConsolidate: false, sweepLiveList: false });
     }, 60_000);
     this.proactiveTimer.unref?.();
 
@@ -2008,6 +1998,116 @@ export class QqBotGateway {
     }
   }
 
+  _triggerArchiveSweep(opts = {}) {
+    if (this._sweepingArchives || !this._started) return;
+    this._sweepingArchives = this.sweepSidebarArchives(opts)
+      .catch(() => {})
+      .finally(() => { this._sweepingArchives = null; });
+  }
+
+  async sweepSidebarArchives({
+    includeOrphanConsolidate = false,
+    sweepLiveList = false,
+    forceRetireIdle = false,
+    forceArchiveSweep = false,
+  } = {}) {
+    const nowMs = Date.now();
+    const idleMs = forceRetireIdle ? -1 : (Number(this.config.runtime?.episodeIdleMs) || 270_000);
+    let retiredIdleCount = 0;
+    let activeInFlightCount = 0;
+    try {
+      if ((includeOrphanConsolidate || forceRetireIdle) && !this._consolidating) {
+        const consRes = this.memory.db
+          .prepare(`UPDATE episodes SET status = 'archived', retired_ms = ? WHERE status = 'active' AND chat_key LIKE 'consolidate:%'`)
+          .run(nowMs);
+        retiredIdleCount += Number(consRes?.changes || 0);
+      }
+      const idleActive = this.memory.db
+        .prepare(`SELECT id, chat_key FROM episodes WHERE status = 'active' AND chat_key NOT LIKE 'consolidate:%' AND (? - last_active_ms) > ?`)
+        .all(nowMs, idleMs);
+      for (const row of idleActive) {
+        if (this.router?.inFlightChats?.has(row.chat_key)) {
+          activeInFlightCount += 1;
+          continue;
+        }
+        this.memory.retireEpisode(row.id, { status: 'archived', nowMs });
+        this.memory.clearEpisodeCursor?.(row.chat_key);
+        retiredIdleCount += 1;
+      }
+    } catch {}
+
+    if ((!forceArchiveSweep && this.config.runtime?.archiveRetiredEpisodes === false) || typeof this.runtime?.archiveConversation !== 'function') {
+      return { sweptCount: 0, retiredIdleCount, activeInFlightCount };
+    }
+
+    let doneSet = new Set();
+    try {
+      const saved = this.memory.db.prepare(`SELECT value FROM meta WHERE key = 'sidebar_archived_ids'`).get();
+      if (saved?.value) {
+        const parsed = JSON.parse(saved.value);
+        if (Array.isArray(parsed)) doneSet = new Set(parsed.map(String));
+      }
+    } catch {}
+
+    let pending = [];
+    try {
+      const rows = this.memory.db
+        .prepare(`SELECT DISTINCT conversation_id FROM episodes WHERE status = 'archived' AND conversation_id IS NOT NULL AND conversation_id != '' ORDER BY retired_ms DESC`)
+        .all();
+      pending = rows.map((r) => String(r.conversation_id)).filter((id) => id && !doneSet.has(id));
+    } catch {}
+
+    let sweptCount = 0;
+    let changed = false;
+    const allowWhileStopped = forceArchiveSweep;
+    for (let i = 0; i < pending.length; i += 8) {
+      if (!this._started && !allowWhileStopped) break;
+      const batch = pending.slice(i, i + 8);
+      const results = await Promise.all(
+        batch.map(async (cid) => {
+          try {
+            const r = await this.runtime.archiveConversation(cid, { force: forceArchiveSweep });
+            return { cid, ok: r?.archived === true };
+          } catch {
+            return { cid, ok: false };
+          }
+        })
+      );
+      for (const item of results) {
+        if (item.ok) {
+          doneSet.add(item.cid);
+          sweptCount += 1;
+          changed = true;
+        }
+      }
+    }
+
+    if (changed && (this._started || allowWhileStopped)) {
+      try {
+        const compact = [...doneSet].slice(-4000);
+        this.memory.db
+          .prepare(`INSERT INTO meta (key, value) VALUES ('sidebar_archived_ids', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
+          .run(JSON.stringify(compact));
+      } catch {}
+    }
+
+    if (sweepLiveList && (this._started || allowWhileStopped) && typeof this.runtime?.sweepStaleBotConversations === 'function') {
+      try {
+        const activeRows = this.memory.db
+          .prepare(`SELECT conversation_id FROM episodes WHERE status = 'active' AND conversation_id IS NOT NULL`)
+          .all();
+        const keepIds = new Set(activeRows.map((r) => String(r.conversation_id)));
+        const liveRes = await this.runtime.sweepStaleBotConversations({ keepIds, force: forceArchiveSweep });
+        sweptCount += liveRes?.archivedCount || 0;
+      } catch {}
+    }
+
+    if (sweptCount > 0) {
+      this.logger(`Sidebar archive sweep: archived ${sweptCount} retired/idle QQ episode(s).`);
+    }
+    return { sweptCount, retiredIdleCount, activeInFlightCount };
+  }
+
   async stop() {
     this._started = false;
     this._syncKeepDisplayAwake();
@@ -2016,6 +2116,7 @@ export class QqBotGateway {
     if (this.discoveryTimer) clearInterval(this.discoveryTimer);
     if (this.selfCheckInitTimer) clearTimeout(this.selfCheckInitTimer);
     if (this.selfCheckTimer) clearInterval(this.selfCheckTimer);
+    if (this._sweepingArchives) await this._sweepingArchives.catch(() => {});
     this.router.stopAll();
     this.onebotWs.stop();
     await this.reverseWs.stop();

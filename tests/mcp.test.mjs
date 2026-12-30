@@ -6,7 +6,7 @@ import os from 'node:os';
 import fs from 'node:fs';
 import { createQqHubMcpServer } from '../src/mcp/server.mjs';
 import { CognitiveMemoryEngine } from '../src/memory/engine.mjs';
-import { SafeOneBotHttpClient } from '../src/qq/onebot-http.mjs';
+import { isChatAllowed, resolveEffectiveReplyToMsgId, SafeOneBotHttpClient } from '../src/qq/onebot-http.mjs';
 import { QqBotGateway } from '../src/gateway/index.mjs';
 import { deepMerge, DEFAULT_CONFIG, loadConfig, saveUserConfigPatch } from '../src/config.mjs';
 
@@ -380,5 +380,36 @@ test('MCP server hot-reloads config.json on mtimeMs change without restart while
     if (prevEnv === undefined) delete process.env.QQ_BOT_CONFIG;
     else process.env.QQ_BOT_CONFIG = prevEnv;
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('resolveEffectiveReplyToMsgId strips robotic quote-replies in 1-on-1 DM and uninterrupted bottom group turns', () => {
+  const mem = new CognitiveMemoryEngine(':memory:');
+  try {
+    assert.equal(typeof isChatAllowed, 'function');
+    const dm = 'private:100001';
+    mem.ingestMessage({ chatKey: dm, msgId: 'dm1', userId: '100001', senderName: 'U', content: '早些时候的话题', isSelf: false });
+    mem.ingestMessage({ chatKey: dm, msgId: 'dm2', userId: '100001', senderName: 'U', content: '其实我留下来也行', isSelf: false });
+    mem.ingestMessage({ chatKey: dm, msgId: 'dm3', userId: '100001', senderName: 'U', content: '哎', isSelf: false });
+    mem.ingestMessage({ chatKey: dm, msgId: 'dm4', userId: '100001', senderName: 'U', content: '我拿不定主意', isSelf: false });
+
+    // Latest 3 bubbles in DM -> stripped to null (plain bubble)
+    assert.equal(resolveEffectiveReplyToMsgId(mem, dm, 'dm4'), null);
+    assert.equal(resolveEffectiveReplyToMsgId(mem, dm, 'dm3'), null);
+    assert.equal(resolveEffectiveReplyToMsgId(mem, dm, 'dm2'), null);
+    // Reaching back 3+ human messages in DM -> preserved
+    assert.equal(resolveEffectiveReplyToMsgId(mem, dm, 'dm1'), 'dm1');
+
+    const grp = 'group:200001';
+    mem.ingestMessage({ chatKey: grp, msgId: 'g1', userId: '101', senderName: 'A', content: '@ME 今晚吃啥', isSelf: false });
+    // Uninterrupted at bottom of group chat -> stripped to null
+    assert.equal(resolveEffectiveReplyToMsgId(mem, grp, 'g1'), null);
+
+    // Another group member speaks in between -> quote-reply preserved to disambiguate
+    mem.ingestMessage({ chatKey: grp, msgId: 'g2', userId: '102', senderName: 'B', content: '大家晚上好', isSelf: false });
+    assert.equal(resolveEffectiveReplyToMsgId(mem, grp, 'g1'), 'g1');
+    assert.equal(resolveEffectiveReplyToMsgId(mem, grp, 'g2'), null);
+  } finally {
+    mem.close();
   }
 });

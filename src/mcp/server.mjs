@@ -10,7 +10,7 @@ import { canonicalEntityId, CognitiveMemoryEngine } from '../memory/engine.mjs';
 import { sharedGroupsForChat as resolveSharedGroups } from '../memory/chat-context.mjs';
 import { formatCompactMessageLine } from '../memory/prompt-packer.mjs';
 import { estimateTokens } from '../memory/tokenizer.mjs';
-import { isChatAllowed, SafeOneBotHttpClient } from '../qq/onebot-http.mjs';
+import { isChatAllowed, resolveEffectiveReplyToMsgId, SafeOneBotHttpClient } from '../qq/onebot-http.mjs';
 import { discoverSnowLumaConnection } from '../qq/snowluma-discovery.mjs';
 import { LeanMcpServer } from './jsonrpc-stdio.mjs';
 
@@ -156,10 +156,11 @@ export function createQqHubMcpServer({
         return client.sendPoke(chatKey, args.poke_user_id);
       }
       const fallbackMsgs = args.messages ?? (args.voice_text ? String(args.voice_text) : undefined);
+      const effectiveReplyToMsgId = resolveEffectiveReplyToMsgId(memory, chatKey, args.reply_to_msg_id);
       const res = await client.sendMessages({
         chatKey,
         messages: fallbackMsgs,
-        replyToMsgId: args.reply_to_msg_id,
+        replyToMsgId: effectiveReplyToMsgId,
         atUserId: args.at_user_id,
       });
       if (res.ok && Array.isArray(res.sentTexts)) {
@@ -170,7 +171,7 @@ export function createQqHubMcpServer({
             userId: 'self',
             senderName: 'ME',
             isSelf: true,
-            replyToMsgId: idx === 0 ? args.reply_to_msg_id ?? null : null,
+            replyToMsgId: idx === 0 ? effectiveReplyToMsgId : null,
             content: txt,
           });
         });

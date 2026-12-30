@@ -86,6 +86,7 @@ export function renderBody(safeDefault) {
         <datalist id="knownChats"></datalist>
         <button class="btn sec" onclick="refreshAll()">${pxImg('refresh', 'px-ico sm')} 刷新</button>
         <button class="btn sec" onclick="runSelfCheckNow()">${pxImg('shield', 'px-ico sm')} ${dualLabel('体检修复', '一键自检')}</button>
+        <button class="btn sec" title="一键归档收起左侧边栏已完成或闲置的 QQ 后台会话（完整保留记忆与思考记录）" onclick="sweepEpisodesNow()">${pxImg('star', 'px-ico sm')} ${dualLabel('清理对话', '归档会话')}</button>
         <button class="btn sec" id="btnMute" onclick="toggleGlobalMute()">${pxImg('mute', 'px-ico sm')} 静音 30 分钟</button>
       </div>
       <div class="row">
@@ -468,6 +469,7 @@ export function renderBody(safeDefault) {
               ${sw('cfgAllowWebSearch', '允许上网查资料（问新闻、百科、天气时可联网搜索）')}
               ${sw('cfgAllowBrowser', '允许打开群友发的网页链接看内容')}
               ${sw('cfgKeepDisplayAwake', '挂机防休眠（防止电脑自动睡眠锁屏导致机器人断线）')}
+              ${sw('cfgArchiveRetiredEpisodes', '聊完后自动归档收起后台会话（保持左侧对话列表干净清爽）')}
               ${sw('cfgAllowComputerUse', '允许桌面无障碍操控 (Computer Use · 高级管理员功能)', '', 'pro-only')}
               ${sw('cfgCuaOwnerGroupAt', '允许管理员群内 @机器人 触发桌面操控', '', 'pro-only')}
             </div>

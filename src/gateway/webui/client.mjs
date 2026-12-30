@@ -506,6 +506,20 @@ function clientMain() {
     toast(r && r.ok === false ? '切换静音失败: ' + (r.error || '') : (isGlobalMuted ? '已恢复全局聊天响应' : '已开启全局静音 30 分钟'));
     refreshAll();
   }
+  async function sweepEpisodesNow() {
+    toast('✦ 正在归档清理已完成与闲置的 QQ 后台会话...');
+    const r = await api('/api/episodes/sweep', { method: 'POST', body: JSON.stringify({ forceRetireIdle: true }) });
+    if (!r || r.ok === false) {
+      toast('清理会话失败: ' + ((r && r.error) || '未知错误'));
+      return;
+    }
+    await refreshAll();
+    const cnt = Number(r.sweptCount || 0);
+    const inf = Number(r.activeInFlightCount || 0);
+    if (cnt > 0) toast('✓ 已归档收起 ' + cnt + ' 条闲置/残留会话（记忆与思考记录均已完整保留）');
+    else if (inf > 0) toast('✓ 历史残留已清空（当前有 ' + inf + ' 条对话正在回复中，回复完自动收起）');
+    else toast('✓ 左侧对话栏已经非常干净啦，没有残留会话 ♪');
+  }
 
   // ---------------- traces ----------------
   async function loadTraces() {
@@ -872,6 +886,7 @@ function clientMain() {
     $('cfgAllowComputerUse').checked = rt.allowComputerUse === true;
     $('cfgCuaOwnerGroupAt').checked = rt.computerUseAllowOwnerGroupAt !== false;
     $('cfgKeepDisplayAwake').checked = rt.keepDisplayAwake === true;
+    if ($('cfgArchiveRetiredEpisodes')) $('cfgArchiveRetiredEpisodes').checked = rt.archiveRetiredEpisodes !== false;
     $('cfgTransport').value = ob.transport || 'reverse-ws';
     $('cfgReverseWsPort').value = (ob.reverseWs && ob.reverseWs.port) ?? 3021;
     $('cfgReverseWsPath').value = (ob.reverseWs && ob.reverseWs.path) || '/onebot/v11/ws';
@@ -984,6 +999,7 @@ function clientMain() {
         allowComputerUse: $('cfgAllowComputerUse').checked,
         computerUseAllowOwnerGroupAt: $('cfgCuaOwnerGroupAt').checked,
         keepDisplayAwake: $('cfgKeepDisplayAwake').checked,
+        archiveRetiredEpisodes: $('cfgArchiveRetiredEpisodes') ? $('cfgArchiveRetiredEpisodes').checked : true,
       },
       social: {
         personaDrivenEngagement: $('cfgPersonaDriven').checked,
@@ -1024,7 +1040,7 @@ function clientMain() {
   // ---------------- live feed / SSE ----------------
   const EVT_COLOR = {
     message_in: BAND.popipa, message_out: BAND.pasupare, send: BAND.pasupare, turn_start: BAND.morfonica,
-    turn_done: BAND.pasupare, consolidate_done: BAND.hhw, selfcheck: BAND.ras, error: BAND.afterglow, warn: BAND.hhw,
+    turn_done: BAND.pasupare, consolidate_done: BAND.hhw, episodes_swept: BAND.morfonica, selfcheck: BAND.ras, error: BAND.afterglow, warn: BAND.hhw,
   };
   function feedRowHtml(ev) {
     const c = EVT_COLOR[ev.type] || (String(ev.type || '').includes('error') ? BAND.afterglow : BAND.roselia);
@@ -1090,7 +1106,7 @@ function clientMain() {
   // expose handlers used by inline attributes
   Object.assign(window, {
     switchTab, memSubTab, applySkin, cycleTheme, toggleUiMode, pokeAnon, applyPersonaPreset, setTalkPreset,
-    refreshAll, runSelfCheckNow, toggleGlobalMute, runConsolidate, clearFeed,
+    refreshAll, runSelfCheckNow, sweepEpisodesNow, toggleGlobalMute, runConsolidate, clearFeed,
     ntqqGetQr, ntqqRefresh, ntqqRefreshGroups, setAllGroupsSpeak, renderSettingsSpeakCheckboxes, draftSelectAllSpeak,
     loadTraces, loadMemoryTab, saveCore, toggleAddFact, submitNewFact,
     saveAffinityForm, submitSlang, doRecall, updatePersonaMetrics, loadPersonaTab, savePersona, refreshCuaHealth,

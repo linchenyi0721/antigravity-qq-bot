@@ -28,7 +28,7 @@ namespace AntigravityQQStudio
         private TextBox _cfgRevPortBox, _cfgRevPathBox, _cfgMaxEpTurnsBox, _cfgMaxWakesHrBox, _cfgMaxSendsMinBox;
         private Slider _cfgActiveProb, _cfgAmbientProb;
         private TextBlock _cfgActiveProbLbl, _cfgAmbientProbLbl;
-        private CheckBox _cfgPersonaDrivenChk, _cfgProactiveChk, _cfgWebSearchChk, _cfgBrowserChk, _cfgCuaChk, _cfgCuaGroupChk, _cfgKeepAwakeChk;
+        private CheckBox _cfgPersonaDrivenChk, _cfgProactiveChk, _cfgWebSearchChk, _cfgBrowserChk, _cfgCuaChk, _cfgCuaGroupChk, _cfgKeepAwakeChk, _cfgArchiveEpChk;
         private CheckBox _cfgTtsEnabledChk, _cfgTtsFallbackChk;
         private ComboBox _cfgTtsTriggerCombo, _cfgTtsProviderCombo, _cfgTtsEdgeVoiceCombo, _cfgSovitsLangCombo;
         private TextBox _cfgTtsRateBox, _cfgTtsPitchBox, _cfgSovitsUrlBox, _cfgSovitsRefBox, _cfgSovitsPromptBox, _ttsPreviewBox;
@@ -222,11 +222,13 @@ namespace AntigravityQQStudio
             _cfgWebSearchChk = new CheckBox { Content = "允许上网查资料（问新闻、百科、天气时可联网搜索）" };
             _cfgBrowserChk = new CheckBox { Content = "允许打开群友发的网页链接看内容" };
             _cfgKeepAwakeChk = new CheckBox { Content = "挂机防休眠（防止电脑自动睡眠锁屏导致机器人断线）" };
+            _cfgArchiveEpChk = new CheckBox { Content = "聊完后自动归档收起后台会话（保持左侧对话列表干净清爽）", IsChecked = true };
             _cfgCuaChk = new CheckBox { Content = "允许 Windows 原生桌面操控 Computer Use (仅限管理员授权)" };
             _cfgCuaGroupChk = new CheckBox { Content = "允许管理员在白名单群聊中 @机器人 触发单回合桌面操控" };
             md.Children.Add(_cfgWebSearchChk);
             md.Children.Add(_cfgBrowserChk);
             md.Children.Add(_cfgKeepAwakeChk);
+            md.Children.Add(_cfgArchiveEpChk);
             md.Children.Add(ProOnly(_cfgCuaChk));
             md.Children.Add(ProOnly(_cfgCuaGroupChk));
 
@@ -451,6 +453,7 @@ namespace AntigravityQQStudio
                     _cfgCuaChk.IsChecked = BackendClient.GetBool(rt, "allowComputerUse", false);
                     _cfgCuaGroupChk.IsChecked = BackendClient.GetBool(rt, "computerUseAllowOwnerGroupAt", true);
                     _cfgKeepAwakeChk.IsChecked = BackendClient.GetBool(rt, "keepDisplayAwake", false);
+                    _cfgArchiveEpChk.IsChecked = BackendClient.GetBool(rt, "archiveRetiredEpisodes", true);
 
                     Dictionary<string, object> ob = BackendClient.GetObj(cfg, "onebot");
                     string trn = BackendClient.GetStr(ob, "transport", "reverse-ws");
@@ -606,6 +609,7 @@ namespace AntigravityQQStudio
                 rt["allowComputerUse"] = _cfgCuaChk.IsChecked == true;
                 rt["computerUseAllowOwnerGroupAt"] = _cfgCuaGroupChk.IsChecked == true;
                 rt["keepDisplayAwake"] = _cfgKeepAwakeChk.IsChecked == true;
+                rt["archiveRetiredEpisodes"] = _cfgArchiveEpChk.IsChecked == true;
 
                 int maxWakesHr;
                 if (!int.TryParse(_cfgMaxWakesHrBox.Text.Trim(), out maxWakesHr)) maxWakesHr = 240;

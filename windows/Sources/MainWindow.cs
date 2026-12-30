@@ -131,10 +131,10 @@ namespace AntigravityQQStudio
             ThemeManager.Install(ThemeManager.LoadSavedMode());
 
             Title = "Antigravity QQ Agent · Kira Kira Live Studio";
-            Width = 1320;
-            Height = 860;
-            MinWidth = 1120;
-            MinHeight = 680;
+            Width = 1280;
+            Height = 820;
+            MinWidth = 1080;
+            MinHeight = 660;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
             SetResourceReference(BackgroundProperty, "Bd.Bg");
             SetResourceReference(ForegroundProperty, "Bd.Text");
@@ -606,6 +606,10 @@ namespace AntigravityQQStudio
             {
                 BringToFront();
                 await RunManualSelfCheckAsync();
+            });
+            menu.Items.Add("一键归档清理残留对话", null, async delegate
+            {
+                await SweepEpisodesNowAsync();
             });
             menu.Items.Add("在浏览器打开完整 WebUI", null, delegate { OpenBrowserWebUi(); });
             menu.Items.Add("刷新 QQ 登录二维码", null, async delegate
@@ -1234,25 +1238,69 @@ namespace AntigravityQQStudio
             Border bar = new Border
             {
                 BorderThickness = new Thickness(0, 0, 0, 2),
-                Padding = new Thickness(18, 9, 16, 9)
+                Padding = new Thickness(14, 8, 14, 8)
             };
             bar.SetResourceReference(Border.BackgroundProperty, "Bd.Sidebar");
             bar.SetResourceReference(Border.BorderBrushProperty, "Bd.Border");
 
-            Grid g = new Grid();
-            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            DockPanel g = new DockPanel { LastChildFill = true };
+
+            WrapPanel right = new WrapPanel { VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right };
+
+            // One-click Simple / Detailed (简洁 / 详细) UI Mode Toggle Button!
+            StackPanel modeContent = new StackPanel { Orientation = Orientation.Horizontal };
+            _uiModeIcon = PixelArt.Icon(_isSimpleMode ? "modeSimple" : "modePro", 14, 14);
+            _uiModeIcon.Margin = new Thickness(0, 0, 5, 0);
+            _uiModeIcon.VerticalAlignment = VerticalAlignment.Center;
+            modeContent.Children.Add(_uiModeIcon);
+            _uiModeLabel = new TextBlock { Text = _isSimpleMode ? "简洁模式" : "详细模式", VerticalAlignment = VerticalAlignment.Center };
+            modeContent.Children.Add(_uiModeLabel);
+            _uiModeBtn = Ui.Btn("", null);
+            _uiModeBtn.Content = modeContent;
+            _uiModeBtn.Padding = new Thickness(8, 5, 8, 5);
+            _uiModeBtn.Margin = new Thickness(0, 2, 5, 2);
+            _uiModeBtn.Click += delegate { ToggleUiMode(); };
+            right.Children.Add(_uiModeBtn);
+
+            Button sleepBtn = Ui.IconBtn("moon", "睡眠整理", null);
+            sleepBtn.Padding = new Thickness(8, 5, 8, 5);
+            sleepBtn.Margin = new Thickness(0, 2, 5, 2);
+            sleepBtn.ToolTip = "立即触发后台睡眠时间记忆整理与事实提炼";
+            sleepBtn.Click += async delegate { await TriggerConsolidateAsync(); };
+            right.Children.Add(ProOnly(sleepBtn));
+
+            _themeBtn = Ui.Btn("🎨 " + ThemeManager.CurrentSkinLabel() + " ▾", null);
+            _themeBtn.Padding = new Thickness(8, 5, 8, 5);
+            _themeBtn.Margin = new Thickness(0, 2, 5, 2);
+            _themeBtn.Click += delegate { OpenSkinPickerMenu(); };
+            _themeBtn.MouseRightButtonUp += delegate { CycleTheme(); };
+            right.Children.Add(_themeBtn);
+
+            Button webBtn = Ui.IconBtn("globe", "WebUI", null);
+            webBtn.Padding = new Thickness(8, 5, 8, 5);
+            webBtn.Margin = new Thickness(0, 2, 5, 2);
+            webBtn.ToolTip = "在浏览器打开完整管理控台 WebUI";
+            webBtn.Click += delegate { OpenBrowserWebUi(); };
+            right.Children.Add(webBtn);
+
+            Button personaBtn = DualIconBtn("pen", "修改人设", "编辑人格", "primary");
+            personaBtn.Padding = new Thickness(9, 5, 9, 5);
+            personaBtn.Margin = new Thickness(0, 2, 0, 2);
+            personaBtn.Click += delegate { SwitchTab("persona"); };
+            right.Children.Add(personaBtn);
+            DockPanel.SetDock(right, Dock.Right);
+            g.Children.Add(right);
 
             WrapPanel left = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
             TextBlock ckLbl = Ui.Text(_isSimpleMode ? "当前会话" : "SESSION", 11.5, FontWeights.Black, "Bd.Muted");
             ckLbl.FontFamily = Ui.MonoFont;
-            ckLbl.Margin = new Thickness(0, 0, 7, 0);
+            ckLbl.Margin = new Thickness(0, 0, 6, 0);
             RegisterDualText(ckLbl, "当前会话", "SESSION");
             left.Children.Add(ckLbl);
-            _chatKeyBox = Ui.Combo(178, true, null);
+            _chatKeyBox = Ui.Combo(158, true, null);
             _chatKeyBox.FontFamily = Ui.MonoFont;
             _chatKeyBox.Text = "group:123456789";
-            _chatKeyBox.Margin = new Thickness(0, 2, 6, 2);
+            _chatKeyBox.Margin = new Thickness(0, 2, 5, 2);
             _chatKeyBox.SelectionChanged += async delegate
             {
                 if (_suppressChatKeyChange || _chatKeyBox.SelectedItem == null) return;
@@ -1268,72 +1316,33 @@ namespace AntigravityQQStudio
             left.Children.Add(_chatKeyBox);
 
             Button refreshBtn = Ui.IconBtn("refresh", "刷新", null);
-            refreshBtn.Padding = new Thickness(10, 5, 10, 5);
-            refreshBtn.Margin = new Thickness(0, 2, 6, 2);
+            refreshBtn.Padding = new Thickness(8, 5, 8, 5);
+            refreshBtn.Margin = new Thickness(0, 2, 5, 2);
             refreshBtn.ToolTip = "刷新所有面板状态与记忆数据";
             refreshBtn.Click += async delegate { await RefreshAllTabsAsync(); };
             left.Children.Add(refreshBtn);
 
             Button checkBtn = DualIconBtn("shield", "体检修复", "自检", null);
-            checkBtn.Padding = new Thickness(10, 5, 10, 5);
-            checkBtn.Margin = new Thickness(0, 2, 6, 2);
+            checkBtn.Padding = new Thickness(8, 5, 8, 5);
+            checkBtn.Margin = new Thickness(0, 2, 5, 2);
             checkBtn.ToolTip = "执行全链路主动体检并自动修复离线服务";
             checkBtn.Click += async delegate { await RunManualSelfCheckAsync(); };
             left.Children.Add(checkBtn);
 
+            Button sweepBtn = DualIconBtn("star", "清理对话", "归档会话", null);
+            sweepBtn.Padding = new Thickness(8, 5, 8, 5);
+            sweepBtn.Margin = new Thickness(0, 2, 5, 2);
+            sweepBtn.ToolTip = "一键归档收起左侧边栏已完成或闲置的 QQ 机器人后台会话（完整保留记忆与思考记录）";
+            sweepBtn.Click += async delegate { await SweepEpisodesNowAsync(); };
+            left.Children.Add(sweepBtn);
+
             _topMuteBtn = Ui.IconBtn("mute", "静音", null);
-            _topMuteBtn.Padding = new Thickness(10, 5, 10, 5);
+            _topMuteBtn.Padding = new Thickness(8, 5, 8, 5);
             _topMuteBtn.Margin = new Thickness(0, 2, 6, 2);
             _topMuteBtn.ToolTip = "一键切换全局聊天静音 (30 分钟)";
             _topMuteBtn.Click += async delegate { await ToggleGlobalMuteAsync(); };
             left.Children.Add(_topMuteBtn);
             g.Children.Add(left);
-
-            StackPanel right = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-
-            // One-click Simple / Detailed (简洁 / 详细) UI Mode Toggle Button!
-            StackPanel modeContent = new StackPanel { Orientation = Orientation.Horizontal };
-            _uiModeIcon = PixelArt.Icon(_isSimpleMode ? "modeSimple" : "modePro", 14, 14);
-            _uiModeIcon.Margin = new Thickness(0, 0, 6, 0);
-            _uiModeIcon.VerticalAlignment = VerticalAlignment.Center;
-            modeContent.Children.Add(_uiModeIcon);
-            _uiModeLabel = new TextBlock { Text = _isSimpleMode ? "简洁模式" : "详细模式", VerticalAlignment = VerticalAlignment.Center };
-            modeContent.Children.Add(_uiModeLabel);
-            _uiModeBtn = Ui.Btn("", null);
-            _uiModeBtn.Content = modeContent;
-            _uiModeBtn.Padding = new Thickness(10, 5, 10, 5);
-            _uiModeBtn.Margin = new Thickness(0, 0, 6, 0);
-            _uiModeBtn.Click += delegate { ToggleUiMode(); };
-            right.Children.Add(_uiModeBtn);
-
-            Button sleepBtn = Ui.IconBtn("moon", "睡眠整理", null);
-            sleepBtn.Padding = new Thickness(10, 5, 10, 5);
-            sleepBtn.Margin = new Thickness(0, 0, 6, 0);
-            sleepBtn.ToolTip = "立即触发后台睡眠时间记忆整理与事实提炼";
-            sleepBtn.Click += async delegate { await TriggerConsolidateAsync(); };
-            right.Children.Add(ProOnly(sleepBtn));
-
-            _themeBtn = Ui.Btn("🎨 " + ThemeManager.CurrentSkinLabel() + " ▾", null);
-            _themeBtn.Padding = new Thickness(10, 5, 10, 5);
-            _themeBtn.Margin = new Thickness(0, 0, 6, 0);
-            _themeBtn.Click += delegate { OpenSkinPickerMenu(); };
-            _themeBtn.MouseRightButtonUp += delegate { CycleTheme(); };
-            right.Children.Add(_themeBtn);
-
-            Button webBtn = Ui.IconBtn("globe", "WebUI", null);
-            webBtn.Padding = new Thickness(10, 5, 10, 5);
-            webBtn.Margin = new Thickness(0, 0, 6, 0);
-            webBtn.ToolTip = "在浏览器打开完整管理控台 WebUI";
-            webBtn.Click += delegate { OpenBrowserWebUi(); };
-            right.Children.Add(webBtn);
-
-            Button personaBtn = DualIconBtn("pen", "修改人设", "编辑人格", "primary");
-            personaBtn.Padding = new Thickness(11, 5, 11, 5);
-            personaBtn.Margin = new Thickness(0);
-            personaBtn.Click += delegate { SwitchTab("persona"); };
-            right.Children.Add(personaBtn);
-            Grid.SetColumn(right, 1);
-            g.Children.Add(right);
 
             bar.Child = g;
             UpdateThemeButton();

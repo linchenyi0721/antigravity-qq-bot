@@ -458,8 +458,8 @@ export class AntigravityRuntimeAdapter {
     return { completed: false, state: 'TIMEOUT', elapsedMs: elapsed() };
   }
 
-  async archiveConversation(conversationId) {
-    if (!conversationId || !this.config.runtime.archiveRetiredEpisodes) return;
+  async archiveConversation(conversationId, { force = false } = {}) {
+    if (!conversationId || (!force && !this.config.runtime.archiveRetiredEpisodes)) return { archived: false, skipped: true };
     if (this.lsAddress && this.csrfToken) {
       try {
         const res = await this.fetchImpl(
@@ -473,19 +473,70 @@ export class AntigravityRuntimeAdapter {
             },
             body: JSON.stringify({
               conversationId: String(conversationId),
-              annotations: { archived: 'true' },
+              annotations: { archived: true },
             }),
             signal: AbortSignal.timeout(5000),
           }
         );
-        if (res.ok) return;
+        if (res.ok || res.status === 404) return { archived: true, status: res.status };
+        return { archived: false, status: res.status };
       } catch {}
     }
-    try {
-      await this._runAgentApi(['delete-conversation', String(conversationId)], { timeoutMs: 8000 });
-    } catch {
-      // Best-effort cleanup
+    return { archived: false };
+  }
+
+  async sweepStaleBotConversations({ keepIds = new Set(), force = false } = {}) {
+    if ((!force && !this.config.runtime.archiveRetiredEpisodes) || !this.lsAddress || !this.csrfToken) {
+      return { archivedCount: 0 };
     }
+    const BOT_TITLE_RE = /^QQ (?:group:|private:|Memory Consolidate\b)/;
+    const staleIds = [];
+    let pageToken = '';
+    for (let page = 0; page < 5; page += 1) {
+      let data = null;
+      try {
+        const res = await this.fetchImpl(
+          `http://${this.lsAddress}/product.v1.ConversationService/ListConversations`,
+          {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'connect-protocol-version': '1',
+              'x-antigravity-csrf-token': this.csrfToken,
+            },
+            body: JSON.stringify({
+              pageSize: 100,
+              includeArchived: false,
+              ...(pageToken ? { pageToken } : {}),
+            }),
+            signal: AbortSignal.timeout(5000),
+          }
+        );
+        if (!res.ok) break;
+        data = await res.json();
+      } catch {
+        break;
+      }
+      const convs = Array.isArray(data?.conversations) ? data.conversations : [];
+      for (const c of convs) {
+        const cid = String(c?.id || '').trim();
+        if (!cid || keepIds.has(cid)) continue;
+        const title = String(c?.annotations?.title || '').trim();
+        const runState = String(c?.state?.runState || '');
+        if (BOT_TITLE_RE.test(title) && (!runState || runState === 'RUN_STATE_IDLE')) {
+          staleIds.push(cid);
+        }
+      }
+      pageToken = String(data?.nextPageToken || '').trim();
+      if (!pageToken || convs.length === 0) break;
+    }
+    let archivedCount = 0;
+    for (let i = 0; i < staleIds.length; i += 8) {
+      const batch = staleIds.slice(i, i + 8);
+      const results = await Promise.all(batch.map((id) => this.archiveConversation(id, { force }).catch(() => ({ archived: false }))));
+      archivedCount += results.filter((r) => r?.archived).length;
+    }
+    return { archivedCount };
   }
 
   _retire(episode) {
@@ -634,7 +685,7 @@ export class AntigravityRuntimeAdapter {
       const archive = this._retire(ep);
       // Successful background runs normally finish bookkeeping before
       // returning. Never block an already overdue run or the chat path.
-      const remaining = Math.min(300, deadline - Date.now());
+      const remaining = Math.min(1500, deadline - Date.now());
       if (waitRes?.completed && remaining > 0) await withDeadline(archive, remaining).catch(() => {});
     }
     const latencyMs = Date.now() - startMs;

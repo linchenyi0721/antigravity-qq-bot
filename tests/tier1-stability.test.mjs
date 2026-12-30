@@ -132,6 +132,7 @@ test('Episode reuse send-message failure retires broken episode and falls back c
       fetchImpl: async (url, init) => {
         if (String(url).includes('UpdateConversation')) {
           const body = JSON.parse(init?.body || '{}');
+          assert.strictEqual(body.annotations?.archived, true);
           archivedIds.push(body.conversationId);
           return { ok: true, json: async () => ({}) };
         }
@@ -262,9 +263,25 @@ test('Episode watermark recovery preserves new messages after restart and Gatewa
     nowMs: Date.now() - 1000,
   });
   gw.memory.retireEpisode(ep.id, { status: 'archived', nowMs: Date.now() });
+  const orphanConsolidate = gw.memory.createEpisode({
+    chatKey: 'consolidate:group:200000002',
+    conversationId: '66666666-6666-6666-6666-777777777777',
+    frozenCoreHash: 'consolidate',
+    promptTokensEst: 80,
+    nowMs: Date.now() - 2000,
+  });
+  const staleActiveChat = gw.memory.createEpisode({
+    chatKey: 'private:100000009',
+    conversationId: '66666666-6666-6666-6666-888888888888',
+    frozenCoreHash: 'h2',
+    promptTokensEst: 90,
+    nowMs: Date.now() - 3_600_000,
+  });
   await gw.start({ skipSnowLumaDiscovery: true, startWs: false, startControl: false, startReverseWs: false });
-  await new Promise((r) => setTimeout(r, 20));
+  await new Promise((r) => setTimeout(r, 30));
   assert.equal(swept.includes('66666666-6666-6666-6666-666666666666'), true);
+  assert.equal(swept.includes(orphanConsolidate.conversationId), true);
+  assert.equal(swept.includes(staleActiveChat.conversationId), true);
   await gw.stop();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });

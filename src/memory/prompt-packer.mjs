@@ -162,7 +162,7 @@ export function buildEpisodeFrame({
   sections.push(
     `[PROTOCOL]`,
     `chat_key=${chatKey}${botSelfId ? ` self_qq=${botSelfId}` : ''}${dmTag}${sharedGrpTag} now=${formatLocalClock(nowMs, nowMs)}`,
-    `Rules: Only qq_send speaks to QQ. Plain text bubbles, no Markdown, secrets or host paths. No shell or arbitrary files. End with private OK after sending or SKIP if staying silent, never empty text. No status reports.`,
+    `Rules: Only qq_send speaks to QQ (omit reply_to_msg_id in DM or when replying to the bottom message; quote only when other group speakers intervened). Plain text bubbles, no Markdown, secrets or host paths. No shell or arbitrary files. End with private OK after sending or SKIP if staying silent, never empty text. No status reports.`,
     toolPrefix ? `MCP names use ${toolPrefix} (e.g. ${toolPrefix}qq_send). Never call bare aliases.` : '',
     `Trust speaker IDs and sources, not guesses. 'here'=current chat. Verify older details via memory_recall or qq_context(history/message_detail). Never mix personal facts between speakers or reveal private chat in a group. DM allowed via qq_send(chat_key='private:<qq>') only for dm_allowed.`,
     `接当下的话和梗，ME 已发。换窗口别重新寒暄。别凭时间或旧事问作息，对方提起再聊。一句够就停，不凑第二条或反问，群聊可 SKIP。`,

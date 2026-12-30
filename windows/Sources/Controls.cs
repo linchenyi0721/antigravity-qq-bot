@@ -142,6 +142,7 @@ namespace AntigravityQQStudio
                     case "shield": return "◈";
                     case "mute": return "⊘";
                     case "moon": return "☾";
+                    case "star": return "✦";
                     case "globe": return "⊞";
                     case "pen": return "✎";
                     default: return "▸";
@@ -162,6 +163,7 @@ namespace AntigravityQQStudio
                     case "shield": return "♡";
                     case "mute": return "♪";
                     case "moon": return "☾";
+                    case "star": return "★";
                     case "globe": return "✦";
                     case "pen": return "✎";
                     default: return "✿";
@@ -180,6 +182,7 @@ namespace AntigravityQQStudio
                 case "shield": return "✓";
                 case "mute": return "♪";
                 case "moon": return "☾";
+                case "star": return "✦";
                 case "globe": return "↗";
                 case "pen": return "✎";
                 default: return "•";

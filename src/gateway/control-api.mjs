@@ -438,6 +438,26 @@ export class ControlApiServer {
           return sendJson(res, 200, out);
         }
 
+        if (req.method === 'POST' && url.pathname === '/api/episodes/sweep') {
+          const body = JSON.parse((await readBody(req)) || '{}');
+          const forceRetireIdle = body.forceRetireIdle !== false;
+          const out = await this.gateway.sweepSidebarArchives({
+            includeOrphanConsolidate: true,
+            sweepLiveList: true,
+            forceRetireIdle,
+            forceArchiveSweep: true,
+          });
+          const total = Number(out?.sweptCount || 0);
+          this.publishEvent(
+            'episodes_swept',
+            total > 0
+              ? `已一键归档收起 ${total} 条闲置/残留机器人会话`
+              : '对话栏巡检完成：当前无残留会话需要清理',
+            out
+          );
+          return sendJson(res, 200, { ok: true, ...out });
+        }
+
         if (req.method === 'POST' && url.pathname === '/api/mcp/send') {
           const body = JSON.parse((await readBody(req)) || '{}');
           // Strip internal _forceVoice flag on external HTTP requests so only internal testTtsVoice can force it

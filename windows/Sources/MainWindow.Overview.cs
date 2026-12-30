@@ -315,6 +315,7 @@ namespace AntigravityQQStudio
             switch (type)
             {
                 case "message_in": return BandColors.Popipa;
+                case "episodes_swept": return BandColors.Morfonica;
                 case "message_out":
                 case "send":
                 case "turn_done": return BandColors.Pasupare;
@@ -536,6 +537,36 @@ namespace AntigravityQQStudio
             catch (Exception ex)
             {
                 ShowToast("切换防息屏失败: " + ex.Message);
+            }
+        }
+
+        private async Task SweepEpisodesNowAsync()
+        {
+            ShowToast("✦ 正在归档清理已完成与闲置的 QQ 后台会话...");
+            try
+            {
+                Dictionary<string, object> body = new Dictionary<string, object>();
+                body["forceRetireIdle"] = true;
+                Dictionary<string, object> res = await _client.RequestJsonAsync(_client.GatewayBase, "/api/episodes/sweep", "POST", body, 20000);
+                await RefreshLiveStatusAsync(false);
+                int cnt = BackendClient.GetInt(res, "sweptCount", 0);
+                int inFlight = BackendClient.GetInt(res, "activeInFlightCount", 0);
+                if (cnt > 0)
+                {
+                    ShowToast("✓ 已归档收起 " + cnt + " 条闲置/残留会话（记忆与思考记录均已完整保留）");
+                }
+                else if (inFlight > 0)
+                {
+                    ShowToast("✓ 历史残留已清空（当前有 " + inFlight + " 条对话正在回复中，回复完自动收起）");
+                }
+                else
+                {
+                    ShowToast("✓ 左侧对话栏已经非常干净啦，没有残留会话 ♪");
+                }
+            }
+            catch (Exception ex)
+            {
+                ShowToast("清理会话失败: " + ex.Message);
             }
         }
 
