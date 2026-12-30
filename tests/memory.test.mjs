@@ -154,6 +154,6 @@ test('Zero-token heuristic sleep-time consolidation extracts facts and advances 
     triggerSummary: 'at_mention',
   });
   assert.match(deltaWithSlang.text, /Slang:\n- 67\/666接777:/);
-  assert.match(deltaWithSlang.text, /接法: 直接回7777或顺杆反串/);
+  assert.match(deltaWithSlang.text, /接法:? 直接回7777或顺杆反串/);
   mem.close();
 });

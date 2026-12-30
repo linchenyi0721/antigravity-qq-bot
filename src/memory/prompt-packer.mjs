@@ -52,7 +52,9 @@ function truncateLine(line, budget) {
   return line.slice(0, end) + '…';
 }
 
-export function packMessageLines(messages, { maxChars = 2200, nowMs = Date.now(), prioritySeqs = [] } = {}) {
+export const DELTA_WINDOW_CHARS = 1400;
+
+export function packMessageWindow(messages, { maxChars = 2200, nowMs = Date.now(), prioritySeqs = [] } = {}) {
   const priority = new Set(prioritySeqs);
   const selected = new Map();
   let left = Math.max(0, Math.floor(maxChars));
@@ -80,7 +82,15 @@ export function packMessageLines(messages, { maxChars = 2200, nowMs = Date.now()
     selected.set(i, line);
     left -= line.length + 1;
   }
-  return [...selected].sort(([i], [j]) => i - j).map(([, line]) => line).join('\n');
+  const rows = [...selected].sort(([i], [j]) => i - j);
+  return {
+    text: rows.map(([, line]) => line).join('\n'),
+    visible: rows.filter(([i, line]) => line.startsWith('[#' + messages[i].seq + ' ')).map(([i]) => messages[i]),
+  };
+}
+
+export function packMessageLines(messages, options) {
+  return packMessageWindow(messages, options).text;
 }
 
 function formatRecall(fact, chatKey) {
@@ -96,8 +106,8 @@ function formatCard(card) {
 
 function formatSlang(s, chatKey) {
   const source = s.chat_key && s.chat_key !== chatKey ? '[' + s.chat_key + '] ' : '';
-  const hint = s.usage_hint ? ` (接法: ${s.usage_hint})` : '';
-  return '- ' + source + s.term + ': ' + s.meaning + hint;
+  const hint = truncateLine(String(s.usage_hint || '').replace(/\s+/g, ' ').trim(), 60);
+  return '- ' + source + s.term + ': ' + s.meaning + (hint ? '（接法 ' + hint + '）' : '');
 }
 
 function sharedContext(sharedGroupCores, sharedGroupFiles, nowMs) {
@@ -133,6 +143,7 @@ export function buildEpisodeFrame({
   autoRecalls = [],
   slangMatches = [],
   recentMessages = [],
+  windowBlock = null,
   triggerSummary = '',
   nowMs = Date.now(),
   workingWindowMaxChars = 2200,
@@ -154,6 +165,7 @@ export function buildEpisodeFrame({
     `Rules: Only qq_send speaks to QQ. Plain text bubbles, no Markdown, secrets or host paths. No shell or arbitrary files. End with private OK after sending or SKIP if staying silent, never empty text. No status reports.`,
     toolPrefix ? `MCP names use ${toolPrefix} (e.g. ${toolPrefix}qq_send). Never call bare aliases.` : '',
     `Trust speaker IDs and sources, not guesses. 'here'=current chat. Verify older details via memory_recall or qq_context(history/message_detail). Never mix personal facts between speakers or reveal private chat in a group. DM allowed via qq_send(chat_key='private:<qq>') only for dm_allowed.`,
+    `接当下的话和梗，ME 已发。换窗口别重新寒暄。别凭时间或旧事问作息，对方提起再聊。一句够就停，不凑第二条或反问，群聊可 SKIP。`,
     sharedGrpTag ? 'In DM, prefer private facts. SharedGroupContext/files are public group background, not DM statements. Read shared_groups with qq_context(chat_key=group:<id>) or memory_recall.' : '',
     `Banter & Memes: Play INSIDE memes/ironic banter ('串') like a sharp internet-native peer—catch call-and-response codes directly (e.g. 666->777), take a bold side on playful bait, or counter-troll in crisp short lines without explaining the joke or tacking on filler; for unfamiliar game/streamer/ACG memes, call search_web('<term> 梗') first. Voice PTT: ONLY pass qq_send(voice_text='纯自然口语台词,无星号音符表情') when [VOICE_OK] is in [TRIGGER] or someone explicitly asks for voice/speaking/singing.`,
     `[图片] → qq_context(action='image',msg_id,index=0), view offloaded media_0.* with read_file. [语音] or audio files → qq_context(action='audio',msg_id), read_file(Path=inspectPath). [文件] → qq_context(action='file',msg_id,query?). Links → qq_context(action='url',url) or search_web/browser.`,
@@ -203,8 +215,8 @@ export function buildEpisodeFrame({
     );
   }
 
-  const windowBlock = packMessageLines(recentMessages, { maxChars: workingWindowMaxChars, nowMs, prioritySeqs });
-  sections.push(`\n[RECENT_CHAT]\n${windowBlock || '(empty)'}`);
+  const lines = windowBlock ?? packMessageLines(recentMessages, { maxChars: workingWindowMaxChars, nowMs, prioritySeqs });
+  sections.push(`\n[RECENT_CHAT]\n${lines || '(empty)'}`);
 
   sections.push(`\n[TRIGGER]\n${triggerSummary || 'New activity in chat.'}`);
 
@@ -224,6 +236,7 @@ export function buildEpisodeFrame({
 export function buildDeltaPrompt({
   chatKey,
   deltaMessages = [],
+  windowBlock = null,
   prioritySeqs = [],
   sharedGroupCores = [],
   sharedGroupFiles = [],
@@ -260,7 +273,7 @@ export function buildDeltaPrompt({
         autoRecalls.map((f) => formatRecall(f, chatKey)).join('\n')
     );
   }
-  const lines = packMessageLines(deltaMessages, { maxChars: 1400, nowMs, prioritySeqs });
+  const lines = windowBlock ?? packMessageLines(deltaMessages, { maxChars: DELTA_WINDOW_CHARS, nowMs, prioritySeqs });
   sections.push(lines || '(no new text)');
   if (triggerSummary) sections.push(`Trigger: ${triggerSummary}`);
   const text = sections.join('\n');

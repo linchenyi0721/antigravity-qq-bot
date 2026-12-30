@@ -27,6 +27,14 @@ export const DEFAULT_BUDGETS = Object.freeze({
   autoRecallMaxChars: 600,
 });
 
+// A single common bigram can otherwise score a recent, high-salience fact
+// above the automatic threshold. Keep complete terms for explicit searches.
+const WEAK_CHAT_TERMS = new Set([
+  '今天', '昨天', '明天', '今晚', '昨晚', '明晚', '每晚', '晚上', '晚点', '傍晚', '早上', '中午', '下午',
+  '现在', '刚才', '刚刚', '之前', '以前', '最近', '时候', '一下', '以后', '已经', '怎么', '什么', '为什',
+  '这个', '那个', '这样', '那样', '还是', '但是', '然后', '就是', '其实', '觉得', '真的', '原来', '可以',
+]);
+
 export const AFFINITY_STAGES = Object.freeze([
   { min: 0, max: 19.999, label: '疏离' },
   { min: 20, max: 39.999, label: '熟悉' },
@@ -94,6 +102,32 @@ function entityAliases(id) {
 
 function placeholders(values) {
   return values.map(() => '?').join(', ');
+}
+
+// Only explicit alternatives are aliases. Splitting on everyday Chinese
+// conjunctions would turn unrelated words into triggers.
+function slangMatch(term, text) {
+  const key = term.normalize('NFKC').toLowerCase().trim();
+  const candidates = new Set([key]);
+  for (const part of key.split(/[/|、,()]+/)) {
+    const alias = part.trim();
+    if (alias.length < 2) continue;
+    candidates.add(alias);
+    const chain = /^(\d{2,})\s*(?:接|->|→)\s*(\d{2,})$/.exec(alias);
+    if (chain) candidates.add(chain[1]).add(chain[2]);
+  }
+  for (const value of candidates) {
+    if (!value) continue;
+    if (!/^[a-z0-9_]+$/.test(value)) {
+      if (text.includes(value)) return value;
+      continue;
+    }
+    // Do not trigger numeric or Latin memes inside a longer ID or word,
+    // while allowing elongated identical-digit meme runs (e.g. 666 -> 666666).
+    const pat = /^(\d)\1{2,}$/.test(value) ? `${value[0]}{${value.length},}` : value;
+    if (new RegExp('(?:^|[^a-z0-9_])' + pat + '(?![a-z0-9_])').test(text)) return value;
+  }
+  return '';
 }
 
 // High n-gram similarity alone cannot tell "喜欢" and "不喜欢" apart,
@@ -1160,6 +1194,7 @@ export class CognitiveMemoryEngine {
     includeRawMessages = false,
     includeHistorical = false,
     automatic = false,
+    skipTerms = null,
     preferredSpeaker = null,
     reinforce = !automatic,
     limit = 6,
@@ -1179,8 +1214,7 @@ export class CognitiveMemoryEngine {
     const boostedEntity = canonicalEntityId(uid || preferredSpeaker);
     const kindFilter = kindSet ? [...kindSet].filter((k) => MEMORY_KINDS.includes(k)) : [];
     const kindClause = kindFilter.length ? 'AND m.kind IN (' + placeholders(kindFilter) + ')' : '';
-    const ftsQuery = buildFtsQuery(query);
-    const queryVec = buildSparseVector(query);
+    const ftsQuery = buildFtsQuery(query, { skipTerms });
 
     const candidateMap = new Map();
 
@@ -1226,6 +1260,7 @@ export class CognitiveMemoryEngine {
     }
 
     // 3) Score via Reciprocal Rank Fusion + Sparse Cosine + Recency + Salience + Entity Boost
+    const queryVec = query && candidateMap.size ? buildSparseVector(query) : null;
     const scored = [];
     for (const { row, bm25Rank } of candidateMap.values()) {
       if (kindSet && !kindSet.has(row.kind)) continue;
@@ -1333,6 +1368,7 @@ export class CognitiveMemoryEngine {
       query: queryText,
       preferredSpeaker: latestSpeaker,
       automatic: true,
+      skipTerms: WEAK_CHAT_TERMS,
       limit: this.budgets.autoRecallMaxItems,
       maxChars: this.budgets.autoRecallMaxChars,
       nowMs,
@@ -1371,32 +1407,17 @@ export class CognitiveMemoryEngine {
     const rows = this.db
       .prepare(`SELECT chat_key, term, meaning, usage_hint FROM slang WHERE chat_key IN (${placeholders}) ORDER BY chat_key = ? DESC, confidence DESC LIMIT 80`)
       .all(...keys, keys[0]);
-    const lower = String(text ?? '').toLowerCase();
+    const lower = String(text ?? '').normalize('NFKC').toLowerCase();
+    if (!lower.trim()) return [];
     const out = [];
     const seen = new Set();
     for (const r of rows) {
       const term = String(r.term || '');
-      const key = term.toLowerCase().trim();
+      const key = slangMatch(term, lower);
       if (!key || seen.has(key)) continue;
-      // Support compound alias terms saved by consolidator (e.g. "67/666接777", "老飞宇/老飞巴")
-      const candidates = new Set([key]);
-      for (const part of key.split(/[/|、，,()（）]+/)) {
-        const clean = part.trim();
-        if (clean.length >= 2) candidates.add(clean);
-        for (const sub of clean.split(/接|对|跟/)) {
-          const s = sub.trim();
-          if (s.length >= 2) candidates.add(s);
-        }
-      }
-      let matched = false;
-      for (const cand of candidates) {
-        if (cand && lower.includes(cand)) { matched = true; break; }
-      }
-      if (matched) {
-        seen.add(key);
-        out.push(r);
-        if (out.length >= limit) break;
-      }
+      seen.add(key);
+      out.push(r);
+      if (out.length >= limit) break;
     }
     return out;
   }

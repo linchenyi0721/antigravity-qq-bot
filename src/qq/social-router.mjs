@@ -63,15 +63,13 @@ export class SocialRouter {
       };
     }
 
-    const explicitAmbient = Number(social.ambientReplyProbability);
-    const explicitActive = Number(social.activeReplyProbability);
     return {
       botNames: mergedNames,
       activeWindowMs: p.activeWindowMs,
-      activeReplyProbability: (!p.hasExplicitOverride && Number.isFinite(explicitActive) && explicitActive === 0)
+      activeReplyProbability: (!p.hasExplicitOverride && (social.activeReplyProbability === 0 || social.activeReplyProbability === '0'))
         ? 0
         : p.activeReplyProbability,
-      ambientReplyProbability: (!p.hasExplicitOverride && Number.isFinite(explicitAmbient) && explicitAmbient === 0)
+      ambientReplyProbability: (!p.hasExplicitOverride && (social.ambientReplyProbability === 0 || social.ambientReplyProbability === '0'))
         ? 0
         : p.ambientReplyProbability,
       questionTrigger: p.hasExplicitOverride ? p.questionTrigger : (triggers.question === true || p.questionTrigger),
@@ -236,22 +234,21 @@ export class SocialRouter {
       return { shouldWake: true, reason: 'direct_question', priority: 4 };
     }
 
-    // Check ambient headroom before queuing optional background chatter so ambient chime-ins
-    // never flood `onThrottled` logs or eat 100% of the hourly wake budget reserved for @mentions.
-    const maxHrCfg = Number(this.config.social?.rateLimit?.maxWakesPerHour) || 240;
-    if (maxHrCfg >= 8) {
-      const recentWakes = this.wakeTimestamps.filter((t) => nowMs - t < 3_600_000).length;
-      const ambientCap = Math.max(4, Math.floor(maxHrCfg * 0.75));
-      if (recentWakes >= ambientCap) {
-        return { shouldWake: false, reason: 'ambient_budget_reserved', priority: 0 };
-      }
+    // Only unsolicited group interjections share this soft budget. Never
+    // delay a DM, a direct question or a reply to the ongoing conversation.
+    const { normal } = this._wakeLimits();
+    if (eff.ambientReplyProbability > 0 && normal >= 8 &&
+        this.wakeTimestamps.filter((at) => nowMs - at < 3_600_000).length >= Math.floor(normal * 0.75)) {
+      return { shouldWake: false, reason: 'ambient_budget_reserved', priority: 0 };
+    }
+    const cooldown = Number(this.config.social?.chatterCooldownMs ?? 45_000);
+    if (st.lastChimeInMs && nowMs - st.lastChimeInMs < cooldown) {
+      return { shouldWake: false, reason: 'chatter_cooldown', priority: 0 };
     }
 
     // Lively peer chatter boost (when others chat back-and-forth without including the bot)
-    const chatterCooldownMs = Number(this.config.social?.chatterCooldownMs) || 45_000;
     const chatterRecent = st.lastPeerMsgMs > 0 && nowMs - st.lastPeerMsgMs <= 180_000;
-    const chimeCooldownOk = st.lastChimeInMs === 0 || (nowMs - st.lastChimeInMs >= chatterCooldownMs);
-    if (eff.ambientReplyProbability > 0 && chatterRecent && chimeCooldownOk && st.consecutivePeerMsgs >= eff.chatterBoostThreshold) {
+    if (eff.ambientReplyProbability > 0 && chatterRecent && st.consecutivePeerMsgs >= eff.chatterBoostThreshold) {
       const boostedProb = Math.min(0.85, eff.ambientReplyProbability * 1.8);
       if (this.rng() < boostedProb) {
         return { shouldWake: true, reason: 'peer_chatter_chimein', priority: 3 };
@@ -303,6 +300,7 @@ export class SocialRouter {
     const st = this._getState(evt.chatKey);
     const nowMs = this.now();
     if (!evt.isSelf && isChatAllowed(this.config, evt.chatKey)) {
+      if (nowMs - st.lastPeerMsgMs > 180_000) st.consecutivePeerMsgs = 0;
       st.consecutivePeerMsgs += 1;
       st.lastPeerMsgMs = nowMs;
       st.awaitingProactiveReply = false;
@@ -327,7 +325,13 @@ export class SocialRouter {
     if (st.pendingBuffer.length === 0) {
       st.firstPendingMs = nowMs;
     }
-    st.pendingBuffer.push({ ...evt, wakeReason: decision.shouldWake ? decision.reason : null });
+    // A reply to a peer can land inside another user's debounce window.
+    // Keep it in the timeline, without asking the model to answer it.
+    st.pendingBuffer.push({
+      ...evt,
+      wakeReason: decision.shouldWake ? decision.reason : null,
+      addressedToPeer: decision.reason === 'directed_at_other',
+    });
     if (decision.shouldWake) st.pendingReasons.add(decision.reason);
 
     const elapsed = nowMs - st.firstPendingMs;
@@ -420,7 +424,7 @@ export class SocialRouter {
 
     const nowMs = this.now();
     const reasons = [...st.pendingReasons];
-    const hasChimeIn = reasons.includes('peer_chatter_chimein');
+    const pureAmbientChimeIn = reasons.length > 0 && reasons.every((r) => r === 'ambient' || r === 'peer_chatter_chimein');
     const isExplicitDirect = reasons.some(
       (r) => r === 'at_mention' || r === 'reply_to_bot' || r === 'poke_self' || r === 'private_message' || r.startsWith('name:')
     );
@@ -440,7 +444,7 @@ export class SocialRouter {
         this._scheduleWake(chatKey, gate.retryMs);
         return;
       }
-      if (hasChimeIn) {
+      if (pureAmbientChimeIn) {
         st.consecutivePeerMsgs = 0;
         st.lastChimeInMs = nowMs;
       }
@@ -455,11 +459,11 @@ export class SocialRouter {
     const batch = st.pendingBuffer.splice(0, st.pendingBuffer.length);
     st.pendingReasons.clear();
     st.firstPendingMs = 0;
-    st.lastWakeMs = nowMs;
-    if (hasChimeIn) {
-      st.consecutivePeerMsgs = 0;
+    if (pureAmbientChimeIn) {
       st.lastChimeInMs = nowMs;
+      st.consecutivePeerMsgs = 0;
     }
+    st.lastWakeMs = nowMs;
     this.wakeTimestamps.push(nowMs);
     this.inFlightChats.add(chatKey);
 

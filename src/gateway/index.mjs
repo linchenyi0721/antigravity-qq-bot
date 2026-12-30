@@ -614,10 +614,19 @@ export class QqBotGateway {
       limit: Number(this.config.memory?.workingWindowMessages) || 14,
     });
     const batchList = Array.isArray(wakeCtx?.batch) ? wakeCtx.batch : [];
-    const important = batchList.filter((m) => !m.isSelf && m.seq && (m.atSelf || m.replyToMsgId || chatKey.startsWith('private:')));
+    // The last archived message can be our own reply to the previous wake.
+    // Preserve the actual incoming batch across both model runtimes.
+    const incoming = batchList.filter((m) => !m.isSelf && !m.addressedToPeer && Number.isSafeInteger(m.seq) && m.seq > 0 &&
+      (!m.chatKey || m.chatKey === chatKey) && !isUserDenied(this.config, m.userId));
+    const important = incoming.filter((m) => m.atSelf || m.replyToMsgId || chatKey.startsWith('private:'));
     const priority = important.slice(-3);
     const ownerAt = important.findLast((m) => m.atSelf && String(m.userId) === String(this.config.ownerQQ));
     if (ownerAt && !priority.includes(ownerAt)) priority.unshift(ownerAt);
+    const latest = incoming.at(-1);
+    if (latest && recentMessages.at(-1)?.seq !== latest.seq && !priority.includes(latest)) {
+      if (priority.length === 4) priority.splice(1, 1);
+      priority.push(latest);
+    }
     for (const m of priority) {
       if (!recentMessages.some((r) => r.seq === m.seq)) recentMessages.push(m);
     }
@@ -631,7 +640,7 @@ export class QqBotGateway {
       : '';
     const ttsCfg = this.config.tts || {};
     const ttsEnabled = ttsCfg.enabled !== false;
-    const voiceAsked = batchList.some((m) => !m.isSelf && isExplicitVoiceRequestText(m.content));
+    const voiceAsked = incoming.some((m) => isExplicitVoiceRequestText(m.content));
     const voiceHint = !ttsEnabled
       ? ''
       : (voiceAsked
@@ -696,6 +705,7 @@ export class QqBotGateway {
       personaText,
       recentMessages,
       prioritySeqs: priority.map((m) => m.seq),
+      incomingSeqs: wakeCtx.reasons.includes('proactive_checkin') ? null : incoming.map((m) => m.seq),
       triggerSummary,
       computerUseAuthorized: cuaAuth.allowed,
       onSubagentWait,
