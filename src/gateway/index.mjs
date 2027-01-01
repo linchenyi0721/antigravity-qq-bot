@@ -34,12 +34,19 @@ import {
   stageVideoForInspection,
 } from '../qq/file-parser.mjs';
 import { auditOutboundText, mdToPlain } from '../qq/text-utils.mjs';
+import { buildStickerAuditPrompt, parseStickerAuditResponse, StickerStore } from '../qq/sticker-store.mjs';
 import { synthesizeVoiceForQq } from '../qq/tts-engine.mjs';
 
 export function isExplicitVoiceRequestText(text) {
   const s = String(text ?? '');
   if (!s) return false;
   return /(发个?语音|发条语音|发段语音|回个?语音|回条语音|来条语音|来段语音|用语音|语音回|语音说|说句话|说一句|讲句话|念一下|念一段|读一下|读出来|唱一句|唱一段|唱首|哼一句|哼一段|听听你的?声音|听你声音|开口说|\bvoice\b|\bspeak\b)/i.test(s);
+}
+
+export function isExplicitStickerRequestText(text) {
+  const s = String(text ?? '');
+  if (!s) return false;
+  return /(发个?表情包|来个?表情包|发张?表情包|来张?表情包|甩个?表情|甩张?表情|斗个?图|来斗图|发个?动图)/i.test(s);
 }
 
 const execFileAsync = promisify(execFile);
@@ -113,6 +120,10 @@ export class QqBotGateway {
     this.memory = memoryEngine || new CognitiveMemoryEngine(this.config._meta.dbPath, {
       budgets: this.config.memory.coreBudgets,
     });
+    this.stickers = new StickerStore(
+      this.memory.db,
+      this.config._meta?.dataDir || path.join(os.tmpdir(), 'antigravity-qq-stickers')
+    );
 
     const fwd = this.config.onebot?.forward ?? this.config.snowluma ?? {};
     const rev = this.config.onebot?.reverseWs ?? {};
@@ -195,6 +206,11 @@ export class QqBotGateway {
     this.consolidatingChats = new Set();
     this.deferredBatches = new Map();
     this._activeVoiceWakes = new Set();
+    this._activeStickerWakes = new Map();
+    this._lastStickerSentAtMs = new Map();
+    this._pendingStickerQueue = new Map();
+    this._stickerAuditing = false;
+    this.stickerAuditTimer = null;
     this.controlEndpoint = null;
     this.reverseWsEndpoint = null;
     this.cuaGrantRenewIntervalMs = 15_000;
@@ -245,6 +261,29 @@ export class QqBotGateway {
       if (emitter.selfId && !this.selfInfo.userId) {
         this.selfInfo.userId = String(emitter.selfId);
       }
+
+      // 0-Token MD5 semantic cache enrichment & candidate sticker collection queue
+      let enrichedContent = evt.content;
+      if (!evt.isSelf && Array.isArray(evt.media) && evt.media.length > 0) {
+        const isOwner = Boolean(this.config.ownerQQ) && String(evt.userId) === String(this.config.ownerQQ);
+        const inspected = this.stickers.inspectIncomingMessage({
+          chatKey: evt.chatKey,
+          msgId: evt.msgId,
+          userId: evt.userId,
+          content: evt.content,
+          media: evt.media,
+          isOwner,
+          stickersConfig: this.config.stickers || {},
+          nowMs: evt.tsMs || Date.now(),
+        });
+        enrichedContent = inspected.content;
+        for (const cand of inspected.candidates) {
+          if (!this._pendingStickerQueue.has(cand.md5) && this._pendingStickerQueue.size < 36) {
+            this._pendingStickerQueue.set(cand.md5, cand);
+          }
+        }
+      }
+
       const ingested = this.memory.ingestMessage({
         chatKey: evt.chatKey,
         msgId: evt.msgId,
@@ -252,7 +291,7 @@ export class QqBotGateway {
         senderName: evt.senderName,
         isSelf: evt.isSelf,
         replyToMsgId: evt.replyToMsgId,
-        content: evt.content,
+        content: enrichedContent,
         media: evt.media,
         tsMs: evt.tsMs,
       });
@@ -308,7 +347,7 @@ export class QqBotGateway {
         }
       }
 
-      const decision = this.router.handleIncomingMessage({ ...evt, seq: ingested.seq });
+      const decision = this.router.handleIncomingMessage({ ...evt, content: enrichedContent, seq: ingested.seq });
       if (!evt.isSelf) {
         if (decision.reason === 'group_speak_unselected' && evt.atSelf) {
           this._notifySpeakUnselected(evt.chatKey);
@@ -318,7 +357,7 @@ export class QqBotGateway {
           : (decision.reason === 'group_speak_unselected' ? '仅旁听入库(未勾选群发言)' : '仅入库');
         this.controlServer.publishEvent(
           'message_in',
-          `[${evt.chatKey}] ${evt.senderName}: ${String(evt.content || '').slice(0, 60)} (${statusHint})`
+          `[${evt.chatKey}] ${evt.senderName}: ${String(enrichedContent || '').slice(0, 60)} (${statusHint})`
         );
       }
     });
@@ -598,6 +637,7 @@ export class QqBotGateway {
       this._reportTurnFailure(chatKey, reason);
     } finally {
       this._activeVoiceWakes.delete(chatKey);
+      this._activeStickerWakes.delete(chatKey);
       this.memory.clearComputerUseGrant(chatKey);
     }
   }
@@ -650,12 +690,43 @@ export class QqBotGateway {
         : (ttsCfg.triggerMode === 'auto'
           ? ' | [VOICE_OK mode=auto] 当前允许对简短情绪互动按需使用 qq_send(voice_text="纯自然口语台词") 发送 QQ 语音条。'
           : ''));
+
+    const stkCfg = this.config.stickers || {};
+    const stickerCount = this.stickers.countApproved();
+    const stickersEnabled = stkCfg.enabled !== false && stickerCount > 0;
+    const stickerAsked = incoming.some((m) => isExplicitStickerRequestText(m.content));
+    const incomingHasSticker = incoming.some((m) => Array.isArray(m.media) && m.media.some((x) => x?.isSticker));
+    const stkCooldownMs = Math.max(0, Number(stkCfg.cooldownSec ?? 45)) * 1000;
+    const stkLastMs = this._lastStickerSentAtMs.get(chatKey) || 0;
+    const stkCooldownOk = stickerAsked || (Date.now() - stkLastMs >= stkCooldownMs);
+    const baseStkProb = Math.max(0, Math.min(1, Number(stkCfg.replyProbability ?? 0.28)));
+    const effStkProb = stickerAsked
+      ? 1
+      : (baseStkProb <= 0 ? 0 : (incomingHasSticker ? Math.min(1, baseStkProb * 1.7 + 0.15) : baseStkProb));
+    const stkRollOk = stickersEnabled && stkCooldownOk && (effStkProb >= 1 || (effStkProb > 0 && Math.random() < effStkProb));
+    const stkMode = String(stkCfg.sendMode || 'mixed');
+    let stickerHint = '';
+    if (stkRollOk) {
+      this._activeStickerWakes.set(chatKey, { mode: stkMode, asked: stickerAsked });
+      const topTags = this.stickers.getAvailableTags(18);
+      const tagStr = topTags.length > 0 ? topTags.join(',') : '表情';
+      if (stkMode === 'pure_only') {
+        stickerHint = ` | [STICKER_OK mode=pure_only tags=${tagStr}] 本轮可斗图（仅单甩纯表情包模式：若适合发表情包，请只传 qq_send(sticker="情绪标签") 不带 messages；否则只发普通文字不带 sticker）。`;
+      } else if (stkMode === 'with_text') {
+        stickerHint = ` | [STICKER_OK mode=with_text tags=${tagStr}] 本轮可在文字回复后顺手配一张表情包：在 qq_send 同时传 messages 和 sticker="情绪标签"。`;
+      } else {
+        stickerHint = ` | [STICKER_OK mode=mixed tags=${tagStr}] 本轮可顺手发原生动画表情包：可图文混发 qq_send(messages=[...], sticker="情绪标签")，或契合时直接单甩一张纯表情包 qq_send(sticker="情绪标签")。`;
+      }
+    } else {
+      this._activeStickerWakes.delete(chatKey);
+    }
+
     const proactiveHint = chatKey.startsWith('private:')
       ? 'Reasons=[proactive_checkin] 私聊安静了一会儿，可根据你的人设、好感度与最近话题自然地找对方私聊搭句话、关心一下或分享点日常小心思；若此刻不适合打扰也可以保持安静。'
       : 'Reasons=[proactive_checkin] 群里安静了一会儿，可根据你的人设自然主动搭句话、关心一下或分享点日常；若此刻不适合打扰也可以保持安静。';
     const triggerSummary = (wakeCtx.reasons.includes('proactive_checkin')
       ? proactiveHint
-      : `Reasons=[${wakeCtx.reasons.join(', ')}] bundled=${batchList.length}`) + cuaHint + voiceHint;
+      : `Reasons=[${wakeCtx.reasons.join(', ')}] bundled=${batchList.length}`) + cuaHint + voiceHint + stickerHint;
     this.controlServer.publishEvent('wake_start', `[${chatKey}] 唤醒模型 (${this.config.runtime.model}) · ${triggerSummary}`);
 
     const turnTimeoutMs = Number(this.config.runtime?.turnTimeoutMs) || 180_000;
@@ -760,7 +831,78 @@ export class QqBotGateway {
     const ttsEnabled = ttsCfg.enabled !== false;
     const userAskedVoice = this._hasUnansweredVoiceRequest(chatKey);
 
+    // Extract optional inline `[表情包:标签]` / `[贴图:标签]` fallback tags from messages
+    // and ALWAYS strip them so raw bracket tags never leak into QQ bubbles!
+    let rawStickerQuery = String(args.sticker ?? '').trim();
     let effectiveMessages = args.messages;
+    if (effectiveMessages != null) {
+      const stripInlineSticker = (line) => {
+        let s = String(line ?? '');
+        const inlineRe = /\[(?:表情包|贴图|sticker)[:：]\s*([^\]]{1,24})\s*\]/gi;
+        let m;
+        while ((m = inlineRe.exec(s)) !== null) {
+          if (!rawStickerQuery && m[1]) rawStickerQuery = String(m[1]).trim();
+        }
+        return s.replace(inlineRe, '').trim();
+      };
+      if (Array.isArray(effectiveMessages)) {
+        effectiveMessages = effectiveMessages.map(stripInlineSticker).filter(Boolean);
+      } else {
+        const cleaned = stripInlineSticker(effectiveMessages);
+        effectiveMessages = cleaned ? [cleaned] : [];
+      }
+    }
+
+    let stickerItem = null;
+    if (rawStickerQuery) {
+      const stkCfg = this.config.stickers || {};
+      const stkEnabled = stkCfg.enabled !== false;
+      const stkWake = this._activeStickerWakes.get(chatKey) || null;
+      const cooldownMs = Math.max(0, Number(stkCfg.cooldownSec ?? 45)) * 1000;
+      const onCooldown = !args._forceSticker && !stkWake?.asked && (Date.now() - (this._lastStickerSentAtMs.get(chatKey) || 0) < cooldownMs);
+      const sendMode = String(stkCfg.sendMode || 'mixed');
+      const hasTextBubbles = Array.isArray(effectiveMessages) ? effectiveMessages.length > 0 : Boolean(effectiveMessages);
+
+      const allowStickerNow = args._forceSticker === true || (stkEnabled && !onCooldown && (Boolean(stkWake) || !hasTextBubbles));
+      if (allowStickerNow) {
+        if (sendMode === 'with_text' && !hasTextBubbles && !args._forceSticker) {
+          // Mode requires text alongside sticker; skip pure sticker unless forced
+        } else {
+          const picked = this.stickers.pickSticker(rawStickerQuery);
+          if (picked && picked.filePath && fs.existsSync(picked.filePath)) {
+            if (sendMode === 'pure_only' && hasTextBubbles && !args._forceSticker) {
+              // In pure_only mode, keep text if she wrote a substantial reply, or send pure sticker if text was tiny filler
+              const joinedLen = (Array.isArray(effectiveMessages) ? effectiveMessages.join('') : String(effectiveMessages)).length;
+              if (joinedLen <= 6) {
+                effectiveMessages = [];
+                stickerItem = {
+                  path: picked.filePath,
+                  md5: picked.md5,
+                  label: picked.caption || picked.tags.join('/') || '动画表情',
+                };
+              }
+            } else {
+              stickerItem = {
+                path: picked.filePath,
+                md5: picked.md5,
+                label: picked.caption || picked.tags.join('/') || '动画表情',
+              };
+            }
+          }
+        }
+      }
+      // If she tried to send ONLY a sticker and no matching sticker existed (or cooldown blocked it),
+      // avoid failing with "Nothing to send" when not forced — return a helpful hint so she sends a short text instead.
+      const stillHasText = Array.isArray(effectiveMessages) ? effectiveMessages.length > 0 : Boolean(effectiveMessages);
+      if (!stickerItem && !stillHasText && !rawVoiceText && !imagePath) {
+        return {
+          ok: false,
+          error: this.stickers.countApproved() === 0
+            ? '当前表情包图库还是空的，请改发简短文字气泡回复。'
+            : `未匹配到标签「${rawStickerQuery}」或当前处于表情包冷却中，请直接用简短文字回复。`,
+        };
+      }
+    }
     // Fallback compatibility: if the user explicitly asked for a voice reply in this turn,
     // and the LLM (or cached MCP schema without voice_text) passed a short spoken sentence in `messages`,
     // automatically upgrade it to a native QQ voice bar!
@@ -828,6 +970,7 @@ export class QqBotGateway {
         replyToMsgId: effectiveReplyToMsgId,
         atUserId: args.at_user_id,
         imagePath,
+        stickerItem,
         voiceItem,
       });
     } finally {
@@ -838,6 +981,10 @@ export class QqBotGateway {
 
     if (res.ok && res.sentVoice) {
       this._activeVoiceWakes.delete(chatKey);
+    }
+    if (res.ok && res.sentSticker) {
+      this._lastStickerSentAtMs.set(chatKey, Date.now());
+      this._activeStickerWakes.delete(chatKey);
     }
 
     if (res.ok && Array.isArray(res.sentTexts)) {
@@ -860,6 +1007,153 @@ export class QqBotGateway {
       await this.onebotHttp.sendPoke(chatKey, args.poke_user_id).catch(() => {});
     }
     return res;
+  }
+
+  async testSendSticker({ md5 = '', query = '', stickersOverride = null } = {}) {
+    const ownerQQ = String(this.config.ownerQQ || '').trim();
+    if (!ownerQQ) {
+      return { ok: false, error: '请先填写并保存「管理员 QQ 号」，才能发测试表情包到管理员私聊' };
+    }
+    if (this.stickers.countApproved() === 0) {
+      return { ok: false, error: '当前表情包图库还是空的（可先导入本地图片/文件夹，或等她在群聊/私聊自动偷几张表情包！）' };
+    }
+    const prev = this.config.stickers;
+    if (stickersOverride && typeof stickersOverride === 'object') {
+      this.config.stickers = { ...(prev || {}), ...stickersOverride };
+    }
+    try {
+      const sendRes = await this.handleMcpSend({
+        chat_key: `private:${ownerQQ}`,
+        sticker: String(md5 || query || 'random').trim() || 'random',
+        _forceSticker: true,
+      });
+      if (!sendRes.ok || !sendRes.sentSticker) {
+        return { ok: false, error: sendRes.error || '发送 QQ 动画表情失败（请确认机器人 QQ 已在线）' };
+      }
+      return { ok: true, sentToChatKey: `private:${ownerQQ}`, sentIds: sendRes.sentIds, sentTexts: sendRes.sentTexts };
+    } finally {
+      this.config.stickers = prev;
+    }
+  }
+
+  async processPendingStickerAudits({ maxBatch = 3 } = {}) {
+    if (this._stickerAuditing) return { ok: true, skipped: 'in_flight', audited: 0 };
+    const stkCfg = this.config.stickers || {};
+    if (stkCfg.enabled === false || stkCfg.autoCollect === false) {
+      this._pendingStickerQueue.clear();
+      return { ok: true, skipped: 'disabled', audited: 0 };
+    }
+    if (this._pendingStickerQueue.size === 0) {
+      return { ok: true, audited: 0 };
+    }
+    if ((this.router?.inFlightChats?.size || 0) > 0 || this.consolidatingChats.size > 0) {
+      return { ok: true, skipped: 'busy', audited: 0 };
+    }
+    if (typeof this.runtime?.runStickerAuditTurn !== 'function') {
+      return { ok: true, skipped: 'no_vision_auditor', audited: 0 };
+    }
+
+    this._stickerAuditing = true;
+    const stagedList = [];
+    try {
+      const batch = [];
+      for (const [md5, cand] of this._pendingStickerQueue.entries()) {
+        this._pendingStickerQueue.delete(md5);
+        const cur = this.stickers.getByMd5(md5);
+        if (cur && ['approved', 'rejected', 'blocked'].includes(cur.status)) continue;
+        batch.push(cand);
+        if (batch.length >= maxBatch) break;
+      }
+      if (batch.length === 0) return { ok: true, audited: 0 };
+
+      for (const cand of batch) {
+        const m = cand.mediaItem || {};
+        try {
+          const rawData = await this.onebotHttp.call('get_raw_sticker', {
+            msg_id: String(cand.msgId || ''),
+            index: Number(cand.index) || 0,
+            url: String(m.url || ''),
+            localPath: String(m.localPath || ''),
+            ntMsgId: String(m.ntMsgId || ''),
+            elementId: String(m.elementId || ''),
+            md5: cand.md5,
+            msgTime: cand.tsMs ? Math.floor(Number(cand.tsMs) / 1000) : 0,
+            chatType: String(cand.chatKey || '').startsWith('group:') ? 2 : 1,
+            peerUid: String(cand.chatKey || '').replace(/^(group|private):/, ''),
+          }, { timeoutMs: 12_000 });
+
+          if (!rawData?.ok || !rawData.rawPath || !fs.existsSync(rawData.rawPath)) continue;
+          if (Number(rawData.width) > 0 && Number(rawData.height) > 0) {
+            const ratio = rawData.width / rawData.height;
+            if (ratio < 0.38 || ratio > 2.8 || (rawData.height >= 1280 && rawData.height / rawData.width >= 1.65)) {
+              this.stickers.rejectSticker(cand.md5, { reason: 'screenshot_aspect_ratio' });
+              continue;
+            }
+          }
+          const stagedPreviewPath = this.stickers.stagePreviewForAudit(rawData.previewPath || rawData.rawPath, cand.md5);
+          if (!stagedPreviewPath) continue;
+          stagedList.push({
+            ...cand,
+            rawPath: rawData.rawPath,
+            stagedPreviewPath,
+          });
+        } catch {}
+      }
+
+      if (stagedList.length === 0) return { ok: true, audited: 0 };
+
+      const prompt = buildStickerAuditPrompt(stagedList);
+      const auditRes = await this.runtime.runStickerAuditTurn({ prompt });
+      if (!auditRes?.ok || !auditRes.assistantText) {
+        return { ok: false, error: 'sticker_audit_turn_failed', audited: 0 };
+      }
+
+      const verdicts = parseStickerAuditResponse(auditRes.assistantText);
+      const byMd5 = new Map(verdicts.map((v) => [v.md5, v]));
+      let approvedCount = 0;
+      let rejectedCount = 0;
+
+      for (const item of stagedList) {
+        const v = byMd5.get(item.md5);
+        if (!v) continue;
+        if (v.approve) {
+          const saved = this.stickers.approveSticker({
+            md5: item.md5,
+            rawPath: item.rawPath,
+            tags: v.tags.length > 0 ? v.tags : ['表情'],
+            caption: v.caption,
+            sourceChat: item.chatKey,
+            sourceUser: item.userId,
+            pinned: false,
+            maxLibrarySize: Number(stkCfg.maxLibrarySize) || 200,
+          });
+          if (saved.ok && saved.sticker) {
+            approvedCount += 1;
+            const tagLabel = saved.sticker.tags.map((t) => `#${t}`).join(' ');
+            this.controlServer?.publishEvent(
+              'sticker_collected',
+              `✨ [AI 自动偷图入库] 收藏表情包「${saved.sticker.caption || saved.sticker.md5.slice(0, 8)}」 ${tagLabel}`.trim(),
+              { md5: saved.sticker.md5, tags: saved.sticker.tags, caption: saved.sticker.caption }
+            );
+          }
+        } else {
+          this.stickers.rejectSticker(item.md5, {
+            reason: v.reason || 'filtered_by_ai',
+            caption: v.caption || '',
+          });
+          rejectedCount += 1;
+        }
+      }
+
+      return { ok: true, audited: stagedList.length, approvedCount, rejectedCount };
+    } finally {
+      for (const item of stagedList) {
+        if (item.stagedPreviewPath) {
+          try { fs.unlinkSync(item.stagedPreviewPath); } catch {}
+        }
+      }
+      this._stickerAuditing = false;
+    }
   }
 
   async testTtsVoice({ text = '', ttsOverride = null, sendToOwner = false } = {}) {
@@ -2152,6 +2446,7 @@ export class QqBotGateway {
       selfCheck: this.lastSelfCheck,
       router: { ...this.router.snapshot(), sendBudget: this.onebotHttp.sendBudget?.() },
       memory: this.memory.getStats(chatKey),
+      stickers: this.stickers.getStats(),
       control: this.controlEndpoint,
     };
   }
@@ -2219,6 +2514,13 @@ export class QqBotGateway {
       }, consInterval);
       this.consolidationTimer.unref?.();
     }
+
+    this.stickerAuditTimer = setInterval(() => {
+      if (this._started) {
+        this.processPendingStickerAudits().catch((err) => this.logger(`Sticker audit loop error: ${err?.message ?? err}`));
+      }
+    }, 35_000);
+    this.stickerAuditTimer.unref?.();
 
     this.proactiveTimer = setInterval(() => {
       this.router.checkProactiveChats().catch((err) => this.logger(`Proactive loop error: ${err?.message ?? err}`));
@@ -2366,6 +2668,7 @@ export class QqBotGateway {
     this._started = false;
     this._syncKeepDisplayAwake();
     if (this.consolidationTimer) clearInterval(this.consolidationTimer);
+    if (this.stickerAuditTimer) clearInterval(this.stickerAuditTimer);
     if (this.proactiveTimer) clearInterval(this.proactiveTimer);
     if (this.discoveryTimer) clearInterval(this.discoveryTimer);
     if (this.selfCheckInitTimer) clearTimeout(this.selfCheckInitTimer);

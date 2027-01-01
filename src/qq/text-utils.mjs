@@ -1,6 +1,8 @@
 // Text sanitization, surrogate-safe chunking, unfinished-utterance detection,
 // OneBot v11 segment parsing, and outbound sensitive-data leak prevention.
 
+import { qqFaceIdToName } from './qq-faces.mjs';
+
 export const SENSITIVE_RE = /((?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s"'<>|]+|\\\\[^\\\s"'<>|]+\\[^\s"'<>|]+|(?<![A-Za-z0-9])(?:\/home\/|\/Users\/|\/etc\/|\/var\/|\/root\/)[^\s"'<>|]*|(?:token|密码|密钥|口令|password|passwd|secret|api[_-]?key|authorization|bearer|access[_-]?key|credential)["']?(?:\s*(?:[:=：]|是|为)\s*["']?[^\s，。；、"']{3,}|\s+[A-Za-z0-9_\-./]{3,}))/i;
 
 const UNFINISHED_TAIL_RE = /(?:你知道|等一下|我跟你讲|其实吧|但是|所以说|然后|那个|就是|我想说|对了|等我|等等|我看看|还有|再说|主要是|毕竟|因为|所以|但是吧|回头说|待会|等会)$/;
@@ -132,20 +134,52 @@ export function parseOneBotMessage(event, selfId = '') {
       } else if (type === 'reply') {
         if (data.id != null) replyToMsgId = String(data.id);
       } else if (type === 'image') {
+        const subType = Number(data.subType ?? 0) === 1 ? 1 : 0;
+        const summary = String(data.summary || '');
+        const isSticker = subType === 1 || /动画表情|表情/.test(summary);
         media.push({
           type: 'image',
-          summary: data.summary || '',
+          isSticker,
+          subType,
+          summary,
           file: data.file || '',
           url: data.url || '',
           localPath: data.sourcePath || data.thumbPath || data.localPath || '',
-          md5: data.md5 || '',
+          md5: String(data.md5 || '').trim().toLowerCase(),
+          width: Number(data.picWidth || data.width || 0) || 0,
+          height: Number(data.picHeight || data.height || 0) || 0,
+          fileSize: Number(data.fileSize || 0) || 0,
           elementId: data.elementId || '',
           ntMsgId: String(data.ntMsgId || ''),
         });
-        parts.push(data.summary ? `[图片:${data.summary}]` : '[图片]');
+        if (isSticker) {
+          parts.push(summary ? `[图片:${summary}]` : '[图片:[动画表情]]');
+        } else {
+          parts.push(summary ? `[图片:${summary}]` : '[图片]');
+        }
       } else if (type === 'face') {
-        media.push({ type: 'face', id: data.id });
-        parts.push(`[表情:${data.id ?? ''}]`);
+        const faceName = qqFaceIdToName(data.id);
+        media.push({ type: 'face', id: data.id, ...(faceName ? { name: faceName } : {}) });
+        parts.push(faceName ? `[表情:${faceName}]` : `[表情:${data.id ?? ''}]`);
+      } else if (type === 'marketface') {
+        const mName = String(data.name || '商城表情').replace(/^\[|\]$/g, '').trim() || '商城表情';
+        if (data.url) {
+          media.push({
+            type: 'image',
+            isSticker: true,
+            isMarketFace: true,
+            summary: mName,
+            file: `${data.emojiId || 'marketface'}.gif`,
+            url: String(data.url),
+            localPath: '',
+            md5: String(data.emojiId || '').trim().toLowerCase(),
+            elementId: String(data.elementId || ''),
+            ntMsgId: String(data.ntMsgId || ''),
+          });
+        } else {
+          media.push({ type: 'marketface', name: mName, emojiId: String(data.emojiId || '') });
+        }
+        parts.push(`[商城表情:[${mName}]]`);
       } else if (type === 'forward') {
         const fid = String(data.id ?? '');
         if (fid) forwardIds.push(fid);

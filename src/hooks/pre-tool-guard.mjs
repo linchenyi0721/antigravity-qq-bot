@@ -87,6 +87,42 @@ function unwrapStringArg(raw) {
 const OFFLOADED_STEP_MEDIA_REL_RE = /^\d+\/media_\d+\.(?:jpg|jpeg|png|webp|gif)$/i;
 const STAGED_AUDIO_FILE_RE = /^aud_[0-9a-f]{24,64}\.(?:mp3|wav|m4a|aac|ogg|opus|flac)$/i;
 const STAGED_VIDEO_FILE_RE = /^vid_[0-9a-f]{24,64}\.(?:mp4|webm)$/i;
+const STAGED_STICKER_AUDIT_FILE_RE = /^stk_[0-9a-f]{24,64}\.(?:jpg|jpeg|png|webp)$/i;
+
+/**
+ * Permits `read_file` ONLY on Gateway-staged candidate sticker previews
+ * `<dataDir>/media/sticker-audit/stk_<hex>.(jpg|jpeg|png|webp)` during `[STICKER_AUDIT]` turns.
+ */
+export function isSafeStagedStickerAuditRead(payload, { dataDir = '' } = {}) {
+  if (!dataDir) return false;
+  const lastInput = String(payload?.lastUserInput ?? '').trim();
+  if (!lastInput.startsWith('[STICKER_AUDIT]')) return false;
+  const args = payload?.toolCall?.args ?? {};
+  for (const forbiddenOpt of ['StartLine', 'EndLine', 'ByteOffset', 'DocumentOptions', 'SpreadsheetOptions', 'AudioOptions', 'VideoOptions']) {
+    if (args?.[forbiddenOpt] !== undefined && args?.[forbiddenOpt] !== null) {
+      return false;
+    }
+  }
+  const targetRaw = unwrapStringArg(args?.Path ?? args?.path);
+  if (!targetRaw) return false;
+  const resolvedTarget = path.resolve(targetRaw);
+  const stageRoot = path.resolve(dataDir, 'media', 'sticker-audit');
+  const rel = path.relative(stageRoot, resolvedTarget);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return false;
+  const normRel = rel.replace(/\\/g, '/');
+  if (!STAGED_STICKER_AUDIT_FILE_RE.test(normRel)) return false;
+  if (fs.existsSync(resolvedTarget)) {
+    try {
+      const realTarget = fs.realpathSync(resolvedTarget);
+      const realRoot = fs.realpathSync(stageRoot);
+      const realRel = path.relative(realRoot, realTarget).replace(/\\/g, '/');
+      if (!STAGED_STICKER_AUDIT_FILE_RE.test(realRel)) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
 
 /**
  * Permits `read_file` ONLY on Gateway-staged QQ audio inspection files
@@ -333,19 +369,34 @@ export function evaluatePreToolUse(
   } = {}
 ) {
   const lastInput = String(payload?.lastUserInput ?? '');
+  const looksLikeStickerAudit = lastInput.trim().startsWith('[STICKER_AUDIT]');
   const looksLikeConsolidator =
     (managedInfo.managed && String(managedInfo.chatKey || '').startsWith('consolidate:')) ||
-    lastInput.startsWith('[SLEEP_TIME_CONSOLIDATION');
+    lastInput.startsWith('[SLEEP_TIME_CONSOLIDATION') ||
+    looksLikeStickerAudit;
 
   const looksLikeQqSession =
     managedInfo.managed ||
     looksLikeConsolidator ||
+    looksLikeStickerAudit ||
     lastInput.startsWith('[PROTOCOL]\nchat_key=') ||
     lastInput.startsWith('[DELTA chat=');
 
   // Never interfere with the user's normal Antigravity sessions
   if (!looksLikeQqSession) {
     return {};
+  }
+
+  if (looksLikeStickerAudit) {
+    const toolCall = payload?.toolCall ?? {};
+    const rawName = String(toolCall.name ?? '');
+    if (rawName === 'read_file' && isSafeStagedStickerAuditRead(payload, { dataDir })) {
+      return { decision: 'allow' };
+    }
+    return {
+      decision: 'deny',
+      reason: 'Sticker audit boundary: only read_file on staged sticker-audit previews is permitted during [STICKER_AUDIT].',
+    };
   }
 
   const effectiveChatKey = String(managedInfo?.chatKey || extractChatKeyFromInput(lastInput) || '').trim()
@@ -513,7 +564,8 @@ export function loadGuardDbStateReadOnly(
     const lastInput = String(lastUserInput ?? '');
     const isConsolidation =
       (managedInfo.managed && String(managedInfo.chatKey || '').startsWith('consolidate:')) ||
-      lastInput.startsWith('[SLEEP_TIME_CONSOLIDATION');
+      lastInput.startsWith('[SLEEP_TIME_CONSOLIDATION') ||
+      lastInput.trim().startsWith('[STICKER_AUDIT]');
     const effChat = String(managedInfo.chatKey || extractChatKeyFromInput(lastInput) || '').trim();
 
     if (!managedInfo.managed && !effChat && !isConsolidation) {

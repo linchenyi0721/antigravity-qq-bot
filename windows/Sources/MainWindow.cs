@@ -65,6 +65,7 @@ namespace AntigravityQQStudio
         private readonly List<DualTextEntry> _dualTexts = new List<DualTextEntry>();
         private Button _uiModeBtn;
         private Image _uiModeIcon;
+        private TextBlock _uiModeGlyph;
         private TextBlock _uiModeLabel;
         private ColumnDefinition _overviewGapCol;
         private ColumnDefinition _overviewDiagCol;
@@ -78,6 +79,20 @@ namespace AntigravityQQStudio
             "觉得参数太多看不懂的话，点右上角「简洁模式 / 详细模式」就能一键切换哦 ☆",
             "扫码登录再把群加进白名单，在群里 @我 就能随时聊天、看图、听语音啦 ♪",
             "有什么问题尽管交给爱音酱吧 ♪"
+        };
+        private static readonly string[] DiaryQuotes = new string[]
+        {
+            "喵呜～今天的手账页也贴好可爱贴纸啦 ✿",
+            "咕噜咕噜…摸摸头好舒服喵 ♡",
+            "右上角可以一键切换「简洁模式 / 详细模式」哦 ✿",
+            "群里有新消息的时候，团子喵会乖乖帮你盯着哒 ♡"
+        };
+        private static readonly string[] CyberQuotes = new string[]
+        {
+            "[SYS.PING] 本地神经链路延迟 < 1ms · 战术矩阵全绿",
+            "[RADAR] 正在监听 OneBot 逆向信道与四层认知记忆库...",
+            "[HUD] 右上角可一键切换 SIMPLE / PRO 战术遥测视图",
+            "[CORE] 零云端签名依赖 · 本地 NTQQ 内核直连稳定运行中"
         };
 
         private string _activeTab = "overview";
@@ -108,10 +123,15 @@ namespace AntigravityQQStudio
         private Button _modalOk;
         private TaskCompletionSource<bool> _modalTcs;
 
-        // Animated pixel sprites & stage lights
+        // Animated companions & stage lights (each skin owns its own companion or pure clean chrome!)
         private readonly DispatcherTimer _spriteTimer;
         private int _spriteFrame;
         private Image _chibiSpriteImg;
+        private TranslateTransform _mochiBobTransform;
+        private Border _mochiEyeL;
+        private Border _mochiEyeR;
+        private RotateTransform _cyberRadarRotate;
+        private Ellipse _cyberBlipDot;
         private Border _stageSkylineLayer;
         private Border _stageLightsLayer;
         private readonly Dictionary<string, TextBlock> _navArrows = new Dictionary<string, TextBlock>();
@@ -130,7 +150,7 @@ namespace AntigravityQQStudio
             _isSimpleMode = ThemeManager.LoadSavedSimpleMode();
             ThemeManager.Install(ThemeManager.LoadSavedMode());
 
-            Title = "Antigravity QQ Agent · Kira Kira Live Studio";
+            Title = GetWindowTitleForSkin();
             Width = 1280;
             Height = 820;
             MinWidth = 1080;
@@ -138,7 +158,7 @@ namespace AntigravityQQStudio
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
             SetResourceReference(BackgroundProperty, "Bd.Bg");
             SetResourceReference(ForegroundProperty, "Bd.Text");
-            FontFamily = new FontFamily("Microsoft YaHei UI, Segoe UI");
+            FontFamily = ThemeManager.Current.UseMonospaceUi ? Ui.MonoFont : Ui.SansFont;
             FontSize = 13;
             UseLayoutRounding = true;
             SnapsToDevicePixels = true;
@@ -146,6 +166,7 @@ namespace AntigravityQQStudio
             TryLoadWindowIcon();
             Content = BuildRootShell();
             InitSystemTray();
+            UpdateWindowChromeForSkin();
 
             SourceInitialized += OnWindowSourceInitialized;
             Closing += OnWindowClosing;
@@ -190,6 +211,23 @@ namespace AntigravityQQStudio
                     double[] tw = new double[] { 0.30, 0.55, 0.92, 0.65, 0.38, 0.85, 0.50, 0.72 };
                     _stageLightsLayer.Opacity = tw[_spriteFrame % tw.Length];
                 }
+                if (_mochiBobTransform != null)
+                {
+                    double[] bob = new double[] { 0, -1.5, -3.0, -1.5, 0, -1.0, -2.2, -0.8 };
+                    _mochiBobTransform.Y = bob[_spriteFrame % bob.Length];
+                    bool blink = (_spriteFrame == 3);
+                    if (_mochiEyeL != null) _mochiEyeL.Height = blink ? 1.8 : 5.5;
+                    if (_mochiEyeR != null) _mochiEyeR.Height = blink ? 1.8 : 5.5;
+                }
+                if (_cyberRadarRotate != null)
+                {
+                    _cyberRadarRotate.Angle = (_cyberRadarRotate.Angle + 36.0) % 360.0;
+                    if (_cyberBlipDot != null)
+                    {
+                        double[] pulse = new double[] { 1.0, 0.75, 0.45, 0.30, 0.55, 0.85, 1.0, 0.65 };
+                        _cyberBlipDot.Opacity = pulse[_spriteFrame % pulse.Length];
+                    }
+                }
             };
         }
 
@@ -213,6 +251,135 @@ namespace AntigravityQQStudio
                     bi.EndInit();
                     bi.Freeze();
                     Icon = bi;
+                }
+            }
+            catch { }
+        }
+
+        private static string GetWindowTitleForSkin()
+        {
+            SkinStyleKind sk = Ui.CurrentKind;
+            if (sk == SkinStyleKind.PixelStage) return "Antigravity QQ Agent · 千早爱音 Starport Studio";
+            if (sk == SkinStyleKind.AnimeDiary) return "Antigravity QQ Agent · 软萌猫咪手账屋";
+            if (sk == SkinStyleKind.CyberTerminal) return "AGY // QQ-NODE :: TACTICAL TERMINAL";
+            return "Antigravity QQ Agent · Modern Studio";
+        }
+
+        private static string GetTrayTooltipForSkin()
+        {
+            SkinStyleKind sk = Ui.CurrentKind;
+            if (sk == SkinStyleKind.PixelStage) return "Antigravity QQ Agent · 千早爱音舞台";
+            if (sk == SkinStyleKind.AnimeDiary) return "Antigravity QQ Agent · 软萌手账屋";
+            if (sk == SkinStyleKind.CyberTerminal) return "AGY // QQ-NODE :: TACTICAL";
+            return "Antigravity QQ Agent · Modern Studio";
+        }
+
+        private void UpdateWindowChromeForSkin()
+        {
+            Title = GetWindowTitleForSkin();
+            if (_trayIcon != null)
+            {
+                _trayIcon.Text = GetTrayTooltipForSkin();
+            }
+            UpdateThemeWindowIcon();
+        }
+
+        private void UpdateThemeWindowIcon()
+        {
+            try
+            {
+                SkinStyleKind sk = Ui.CurrentKind;
+                using (System.Drawing.Bitmap bmp = new System.Drawing.Bitmap(64, 64))
+                {
+                    using (System.Drawing.Graphics g = System.Drawing.Graphics.FromImage(bmp))
+                    {
+                        g.Clear(System.Drawing.Color.Transparent);
+                        if (sk == SkinStyleKind.PixelStage)
+                        {
+                            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.None;
+                            int s = 4;
+                            System.Drawing.Brush ink = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(255, 9, 11, 27));
+                            System.Drawing.Brush rim = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(255, 255, 122, 168));
+                            System.Drawing.Brush fill = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(255, 25, 28, 54));
+                            System.Drawing.Brush gem = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(255, 101, 248, 238));
+                            System.Drawing.Brush gold = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(255, 255, 214, 92));
+                            System.Drawing.Brush pink = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(255, 255, 107, 158));
+                            g.FillRectangle(ink, 2 * s, 0, 12 * s, 16 * s);
+                            g.FillRectangle(ink, 0, 2 * s, 16 * s, 12 * s);
+                            g.FillRectangle(rim, 2 * s, s, 12 * s, 14 * s);
+                            g.FillRectangle(rim, s, 2 * s, 14 * s, 12 * s);
+                            g.FillRectangle(fill, 2 * s, 2 * s, 12 * s, 12 * s);
+                            g.FillRectangle(gem, 2 * s, 2 * s, s, s);
+                            g.FillRectangle(gem, 13 * s, 2 * s, s, s);
+                            g.FillRectangle(gem, 2 * s, 13 * s, s, s);
+                            g.FillRectangle(gem, 13 * s, 13 * s, s, s);
+                            g.FillRectangle(gold, 7 * s, 4 * s, 2 * s, 8 * s);
+                            g.FillRectangle(pink, 4 * s, 7 * s, 8 * s, 2 * s);
+                            g.FillRectangle(gold, 5 * s, 5 * s, 6 * s, 6 * s);
+                            g.FillRectangle(System.Drawing.Brushes.White, 7 * s, 7 * s, 2 * s, 2 * s);
+                        }
+                        else if (sk == SkinStyleKind.AnimeDiary)
+                        {
+                            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                            using (System.Drawing.Brush bg = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(255, 255, 232, 242)))
+                            using (System.Drawing.Pen pen = new System.Drawing.Pen(System.Drawing.Color.FromArgb(255, 255, 112, 166), 4f))
+                            using (System.Drawing.Font f = new System.Drawing.Font("Segoe UI Symbol", 24f, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Pixel))
+                            using (System.Drawing.Brush fg = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(255, 255, 77, 141)))
+                            {
+                                g.FillEllipse(bg, 4, 4, 56, 56);
+                                g.DrawEllipse(pen, 4, 4, 56, 56);
+                                System.Drawing.StringFormat sf = new System.Drawing.StringFormat();
+                                sf.Alignment = System.Drawing.StringAlignment.Center;
+                                sf.LineAlignment = System.Drawing.StringAlignment.Center;
+                                g.DrawString("✿", f, fg, new System.Drawing.RectangleF(0, 2, 64, 64), sf);
+                            }
+                        }
+                        else if (sk == SkinStyleKind.CyberTerminal)
+                        {
+                            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                            using (System.Drawing.Brush bg = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(255, 6, 16, 24)))
+                            using (System.Drawing.Pen pen = new System.Drawing.Pen(System.Drawing.Color.FromArgb(255, 0, 240, 255), 3f))
+                            using (System.Drawing.Font f = new System.Drawing.Font("Consolas", 22f, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Pixel))
+                            using (System.Drawing.Brush fg = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(255, 0, 255, 157)))
+                            {
+                                g.FillRectangle(bg, 4, 4, 56, 56);
+                                g.DrawRectangle(pen, 4, 4, 56, 56);
+                                System.Drawing.StringFormat sf = new System.Drawing.StringFormat();
+                                sf.Alignment = System.Drawing.StringAlignment.Center;
+                                sf.LineAlignment = System.Drawing.StringAlignment.Center;
+                                g.DrawString(">_", f, fg, new System.Drawing.RectangleF(0, 0, 64, 64), sf);
+                            }
+                        }
+                        else
+                        {
+                            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                            using (System.Drawing.Drawing2D.LinearGradientBrush lg = new System.Drawing.Drawing2D.LinearGradientBrush(
+                                new System.Drawing.Rectangle(0, 0, 64, 64),
+                                System.Drawing.Color.FromArgb(255, 79, 124, 255),
+                                System.Drawing.Color.FromArgb(255, 139, 92, 246),
+                                45f))
+                            using (System.Drawing.Font f = new System.Drawing.Font("Segoe UI", 23f, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Pixel))
+                            {
+                                g.FillEllipse(lg, 4, 4, 56, 56);
+                                System.Drawing.StringFormat sf = new System.Drawing.StringFormat();
+                                sf.Alignment = System.Drawing.StringAlignment.Center;
+                                sf.LineAlignment = System.Drawing.StringAlignment.Center;
+                                g.DrawString("AQ", f, System.Drawing.Brushes.White, new System.Drawing.RectangleF(0, 1, 64, 64), sf);
+                            }
+                        }
+                    }
+                    using (MemoryStream ms = new MemoryStream())
+                    {
+                        bmp.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
+                        ms.Position = 0;
+                        BitmapImage bi = new BitmapImage();
+                        bi.BeginInit();
+                        bi.CacheOption = BitmapCacheOption.OnLoad;
+                        bi.StreamSource = ms;
+                        bi.EndInit();
+                        bi.Freeze();
+                        Icon = bi;
+                    }
                 }
             }
             catch { }
@@ -274,6 +441,7 @@ namespace AntigravityQQStudio
             Content = BuildRootShell();
             if (!string.IsNullOrEmpty(prevChatKey)) SetSelectedChatKey(prevChatKey);
             ApplyDwmTheme();
+            UpdateWindowChromeForSkin();
             UpdateThemeButton();
             UpdateUiModeButtonVisual();
             SwitchTab(prevTab);
@@ -366,9 +534,13 @@ namespace AntigravityQQStudio
             return b;
         }
 
-        private void PokeAnon()
+        private void PokeCompanion()
         {
-            ShowToast(AnonQuotes[_anonQuoteIdx % AnonQuotes.Length]);
+            SkinStyleKind sk = Ui.CurrentKind;
+            string[] pool = AnonQuotes;
+            if (sk == SkinStyleKind.AnimeDiary) pool = DiaryQuotes;
+            else if (sk == SkinStyleKind.CyberTerminal) pool = CyberQuotes;
+            ShowToast(pool[_anonQuoteIdx % pool.Length]);
             _anonQuoteIdx++;
         }
 
@@ -386,9 +558,13 @@ namespace AntigravityQQStudio
         {
             if (_uiModeBtn == null) return;
             bool dark = ThemeManager.Current.IsDark;
+            bool usePx = Ui.CurrentKind == SkinStyleKind.PixelStage;
+            if (_uiModeIcon != null) _uiModeIcon.Visibility = usePx ? Visibility.Visible : Visibility.Collapsed;
+            if (_uiModeGlyph != null) _uiModeGlyph.Visibility = usePx ? Visibility.Collapsed : Visibility.Visible;
             if (_isSimpleMode)
             {
                 if (_uiModeIcon != null) _uiModeIcon.Source = PixelArt.Get("modeSimple");
+                if (_uiModeGlyph != null) _uiModeGlyph.Text = Ui.CurrentKind == SkinStyleKind.CyberTerminal ? "[S]" : "✦";
                 if (_uiModeLabel != null) _uiModeLabel.Text = "简洁模式";
                 _uiModeBtn.Background = ThemeManager.Brush(BandColors.Hex(dark ? "#1F3D3A" : "#DFF7EE"));
                 _uiModeBtn.Foreground = ThemeManager.Brush(BandColors.Hex(dark ? "#83E9BD" : "#0F7A58"));
@@ -397,6 +573,7 @@ namespace AntigravityQQStudio
             else
             {
                 if (_uiModeIcon != null) _uiModeIcon.Source = PixelArt.Get("modePro");
+                if (_uiModeGlyph != null) _uiModeGlyph.Text = Ui.CurrentKind == SkinStyleKind.CyberTerminal ? "[P]" : "⚙";
                 if (_uiModeLabel != null) _uiModeLabel.Text = "详细模式";
                 _uiModeBtn.Background = ThemeManager.Brush(BandColors.Hex(dark ? "#282B54" : "#E3E6FA"));
                 _uiModeBtn.Foreground = ThemeManager.Brush(BandColors.Hex(dark ? "#9FB0FF" : "#3D4CB8"));
@@ -894,7 +1071,7 @@ namespace AntigravityQQStudio
                 logoBox.BorderBrush = ThemeManager.Brush(BandColors.Hex("#FF8EB8"));
                 logoBox.Child = new TextBlock
                 {
-                    Text = "♪",
+                    Text = "✿",
                     Foreground = ThemeManager.Brush(BandColors.Hex("#FF4D8D")),
                     FontWeight = FontWeights.Black,
                     FontSize = 18,
@@ -929,12 +1106,12 @@ namespace AntigravityQQStudio
             if (sk == SkinStyleKind.ModernGlass)
             {
                 brandTxt.Children.Add(Ui.Text("Antigravity QQ", 15, FontWeights.Bold, "Bd.Text"));
-                brandTxt.Children.Add(Ui.Text("Modern Agent Studio", 11, FontWeights.Normal, "Bd.Muted"));
+                brandTxt.Children.Add(Ui.Text(ThemeManager.Current.IsDark ? "Modern Agent Studio" : "Cloud Workspace", 11, FontWeights.Normal, "Bd.Muted"));
             }
             else if (sk == SkinStyleKind.AnimeDiary)
             {
-                brandTxt.Children.Add(Ui.Text("Anon's QQ Diary", 14.5, FontWeights.Black, "Bd.Primary"));
-                brandTxt.Children.Add(Ui.Text("♡ 千早爱音的元气手账屋", 11, FontWeights.SemiBold, "Bd.Muted"));
+                brandTxt.Children.Add(Ui.Text("Sakura Note", 14.5, FontWeights.Black, "Bd.Primary"));
+                brandTxt.Children.Add(Ui.Text("✿ 软萌猫咪手账屋", 11, FontWeights.SemiBold, "Bd.Muted"));
             }
             else if (sk == SkinStyleKind.CyberTerminal)
             {
@@ -951,7 +1128,7 @@ namespace AntigravityQQStudio
                 title.Inlines.Add(r1);
                 title.Inlines.Add(r2);
                 brandTxt.Children.Add(title);
-                TextBlock sub = Ui.Text("Starport × MyGO Studio", 10.5, FontWeights.Bold, "Bd.Muted");
+                TextBlock sub = Ui.Text("Anon × Starport Studio", 10.5, FontWeights.Bold, "Bd.Muted");
                 sub.FontFamily = Ui.MonoFont;
                 brandTxt.Children.Add(sub);
             }
@@ -1011,57 +1188,22 @@ namespace AntigravityQQStudio
             DockPanel.SetDock(navStack, Dock.Top);
             dock.Children.Add(navStack);
 
-            // Footer: Bayer Dither + Live Animated 8-Frame Chihaya Anon (千早爱音) Pixel Mascot + Status Gauges!
+            // Footer: Theme-linked Companion Widget (Modern=None/Pure, Anime=MochiCat, Cyber=RadarCore, PixelStage=ChihayaAnon) + Status Pills!
             StackPanel footer = new StackPanel { Margin = new Thickness(0, 10, 0, 0) };
             footer.Children.Add(Ui.DitherDivider(new Thickness(0, 0, 0, 6)));
 
-            DockPanel mascotStage = new DockPanel { Margin = new Thickness(2, 0, 2, 4) };
-            _chibiSpriteImg = new Image
-            {
-                Width = 64,
-                Height = 64,
-                Stretch = Stretch.Uniform,
-                SnapsToDevicePixels = true,
-                Source = PixelArt.Decode(PixelArt.ChibiFrames[0])
-            };
-            RenderOptions.SetBitmapScalingMode(_chibiSpriteImg, BitmapScalingMode.NearestNeighbor);
-            DockPanel.SetDock(_chibiSpriteImg, Dock.Right);
-            mascotStage.Children.Add(_chibiSpriteImg);
+            _chibiSpriteImg = null;
+            _mochiBobTransform = null;
+            _mochiEyeL = null;
+            _mochiEyeR = null;
+            _cyberRadarRotate = null;
+            _cyberBlipDot = null;
 
-            StackPanel cap = new StackPanel { VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(2, 0, 0, 4) };
-            if (sk == SkinStyleKind.PixelStage)
+            UIElement companionCard = BuildSidebarCompanion(sk);
+            if (companionCard != null)
             {
-                Image anonPlate = PixelArt.Icon("badgeAnon", 82, 14);
-                anonPlate.HorizontalAlignment = HorizontalAlignment.Left;
-                anonPlate.Margin = new Thickness(0, 0, 0, 3);
-                cap.Children.Add(anonPlate);
+                footer.Children.Add(companionCard);
             }
-            else if (sk == SkinStyleKind.AnimeDiary)
-            {
-                Border tag = Ui.Chip("♡ ANON TOKYO", ThemeManager.Current.Primary);
-                tag.HorizontalAlignment = HorizontalAlignment.Left;
-                cap.Children.Add(tag);
-            }
-            else if (sk == SkinStyleKind.CyberTerminal)
-            {
-                cap.Children.Add(Ui.Text("[UNIT::ANON-01]", 9.5, FontWeights.Bold, "Bd.Info"));
-            }
-            TextBlock cap1 = Ui.Text("千早爱音 · Gt.", 11.5, FontWeights.Bold, "Bd.Primary");
-            cap.Children.Add(cap1);
-            TextBlock cap2 = Ui.Text("MyGO!!!!! · 点我互动", 9.5, FontWeights.SemiBold, "Bd.Muted");
-            if (sk == SkinStyleKind.PixelStage || sk == SkinStyleKind.CyberTerminal) cap2.FontFamily = Ui.MonoFont;
-            cap.Children.Add(cap2);
-            mascotStage.Children.Add(cap);
-
-            Border mascotHit = new Border
-            {
-                Background = Brushes.Transparent,
-                Cursor = Cursors.Hand,
-                ToolTip = "千早爱音 (Chihaya Anon) · 点击互动 ♪",
-                Child = mascotStage
-            };
-            mascotHit.MouseLeftButtonUp += delegate { PokeAnon(); };
-            footer.Children.Add(mascotHit);
 
             footer.Children.Add(MakeStatusPill(out _dotQq, out _lblQq, "QQ 待检测"));
             footer.Children.Add(MakeStatusPill(out _dotWs, out _lblWs, "OneBot 等待连接"));
@@ -1071,6 +1213,270 @@ namespace AntigravityQQStudio
 
             side.Child = dock;
             return wrap;
+        }
+
+        private UIElement BuildSidebarCompanion(SkinStyleKind sk)
+        {
+            // ModernGlass & ModernLight stay 100% pure & character-free for universal users!
+            if (sk == SkinStyleKind.ModernGlass)
+            {
+                return null;
+            }
+
+            DockPanel stage = new DockPanel { Margin = new Thickness(2, 0, 2, 4) };
+            StackPanel cap = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(2, 0, 0, 2) };
+            string tipText;
+
+            if (sk == SkinStyleKind.PixelStage)
+            {
+                _chibiSpriteImg = new Image
+                {
+                    Width = 64,
+                    Height = 64,
+                    Stretch = Stretch.Uniform,
+                    SnapsToDevicePixels = true,
+                    Source = PixelArt.Decode(PixelArt.ChibiFrames[0])
+                };
+                RenderOptions.SetBitmapScalingMode(_chibiSpriteImg, BitmapScalingMode.NearestNeighbor);
+                DockPanel.SetDock(_chibiSpriteImg, Dock.Right);
+                stage.Children.Add(_chibiSpriteImg);
+
+                Image anonPlate = PixelArt.Icon("badgeAnon", 82, 14);
+                anonPlate.HorizontalAlignment = HorizontalAlignment.Left;
+                anonPlate.Margin = new Thickness(0, 0, 0, 3);
+                cap.Children.Add(anonPlate);
+                cap.Children.Add(Ui.Text("千早爱音 · Gt.", 11.5, FontWeights.Bold, "Bd.Primary"));
+                TextBlock sub = Ui.Text("MyGO!!!!! · 点我互动", 9.5, FontWeights.SemiBold, "Bd.Muted");
+                sub.FontFamily = Ui.MonoFont;
+                cap.Children.Add(sub);
+                tipText = "千早爱音 (Chihaya Anon) · 点击互动 ♪";
+            }
+            else if (sk == SkinStyleKind.AnimeDiary)
+            {
+                UIElement mochi = BuildMochiCatWidget();
+                DockPanel.SetDock(mochi, Dock.Right);
+                stage.Children.Add(mochi);
+
+                Border tag = Ui.Chip("✿ SAKURA MOCHI", ThemeManager.Current.Primary);
+                tag.HorizontalAlignment = HorizontalAlignment.Left;
+                tag.Margin = new Thickness(0, 0, 0, 3);
+                cap.Children.Add(tag);
+                cap.Children.Add(Ui.Text("糯米团子喵 · 看板", 11.5, FontWeights.Bold, "Bd.Primary"));
+                cap.Children.Add(Ui.Text("软萌手账 · 点我摸摸头", 9.5, FontWeights.SemiBold, "Bd.Muted"));
+                tipText = "糯米团子喵 · 点击摸摸头 ✿";
+            }
+            else
+            {
+                UIElement radar = BuildCyberRadarWidget();
+                DockPanel.SetDock(radar, Dock.Right);
+                stage.Children.Add(radar);
+
+                cap.Children.Add(Ui.Text("[CORE::AEGIS-09]", 9.5, FontWeights.Bold, "Bd.Info"));
+                cap.Children.Add(Ui.Text("TACTICAL AI CORE", 11, FontWeights.Black, "Bd.Primary"));
+                TextBlock sub = Ui.Text("RADAR LOCK · 点击自检脉冲", 9, FontWeights.SemiBold, "Bd.Muted");
+                sub.FontFamily = Ui.MonoFont;
+                cap.Children.Add(sub);
+                tipText = "AEGIS-09 战术核心 · 点击发送神经脉冲";
+            }
+
+            stage.Children.Add(cap);
+            Border hit = new Border
+            {
+                Background = Brushes.Transparent,
+                Cursor = Cursors.Hand,
+                ToolTip = tipText,
+                Child = stage
+            };
+            hit.MouseLeftButtonUp += delegate { PokeCompanion(); };
+            return hit;
+        }
+
+        private UIElement BuildMochiCatWidget()
+        {
+            Canvas c = new Canvas { Width = 58, Height = 56, ClipToBounds = false };
+            _mochiBobTransform = new TranslateTransform(0, 0);
+
+            Ellipse shadow = new Ellipse
+            {
+                Width = 36,
+                Height = 6,
+                Fill = ThemeManager.Brush(Color.FromArgb(42, 236, 95, 148))
+            };
+            Canvas.SetLeft(shadow, 11);
+            Canvas.SetTop(shadow, 48);
+            c.Children.Add(shadow);
+
+            Canvas cat = new Canvas { Width = 58, Height = 54, RenderTransform = _mochiBobTransform };
+            Brush pinkBorder = ThemeManager.Brush(BandColors.Hex("#FF8EB8"));
+            Brush innerEar = ThemeManager.Brush(BandColors.Hex("#FFB7D1"));
+            Brush bodyFill = Brushes.White;
+
+            Polygon earL = new Polygon
+            {
+                Points = new PointCollection(new Point[] { new Point(11, 22), new Point(14, 7), new Point(25, 17) }),
+                Fill = bodyFill,
+                Stroke = pinkBorder,
+                StrokeThickness = 2
+            };
+            Polygon earLIn = new Polygon
+            {
+                Points = new PointCollection(new Point[] { new Point(14, 19), new Point(15.5, 11), new Point(22, 17) }),
+                Fill = innerEar
+            };
+            Polygon earR = new Polygon
+            {
+                Points = new PointCollection(new Point[] { new Point(33, 17), new Point(44, 7), new Point(47, 22) }),
+                Fill = bodyFill,
+                Stroke = pinkBorder,
+                StrokeThickness = 2
+            };
+            Polygon earRIn = new Polygon
+            {
+                Points = new PointCollection(new Point[] { new Point(36, 17), new Point(42.5, 11), new Point(44, 19) }),
+                Fill = innerEar
+            };
+            cat.Children.Add(earL);
+            cat.Children.Add(earLIn);
+            cat.Children.Add(earR);
+            cat.Children.Add(earRIn);
+
+            Border body = new Border
+            {
+                Width = 44,
+                Height = 33,
+                CornerRadius = new CornerRadius(19, 19, 15, 15),
+                Background = bodyFill,
+                BorderBrush = pinkBorder,
+                BorderThickness = new Thickness(2)
+            };
+            Canvas.SetLeft(body, 7);
+            Canvas.SetTop(body, 16);
+            cat.Children.Add(body);
+
+            TextBlock flower = new TextBlock
+            {
+                Text = "✿",
+                FontSize = 11.5,
+                FontWeight = FontWeights.Black,
+                Foreground = ThemeManager.Brush(BandColors.Hex("#FF4D8D"))
+            };
+            Canvas.SetLeft(flower, 8);
+            Canvas.SetTop(flower, 12);
+            cat.Children.Add(flower);
+
+            Ellipse cheekL = new Ellipse { Width = 7.5, Height = 4.2, Fill = ThemeManager.Brush(Color.FromArgb(95, 255, 99, 155)) };
+            Canvas.SetLeft(cheekL, 12);
+            Canvas.SetTop(cheekL, 33);
+            Ellipse cheekR = new Ellipse { Width = 7.5, Height = 4.2, Fill = ThemeManager.Brush(Color.FromArgb(95, 255, 99, 155)) };
+            Canvas.SetLeft(cheekR, 38.5);
+            Canvas.SetTop(cheekR, 33);
+            cat.Children.Add(cheekL);
+            cat.Children.Add(cheekR);
+
+            Brush eyeBrush = ThemeManager.Brush(BandColors.Hex("#592A41"));
+            _mochiEyeL = new Border { Width = 4.6, Height = 5.5, CornerRadius = new CornerRadius(2.5), Background = eyeBrush };
+            Canvas.SetLeft(_mochiEyeL, 18.5);
+            Canvas.SetTop(_mochiEyeL, 27.5);
+            _mochiEyeR = new Border { Width = 4.6, Height = 5.5, CornerRadius = new CornerRadius(2.5), Background = eyeBrush };
+            Canvas.SetLeft(_mochiEyeR, 35);
+            Canvas.SetTop(_mochiEyeR, 27.5);
+            cat.Children.Add(_mochiEyeL);
+            cat.Children.Add(_mochiEyeR);
+
+            TextBlock mouth = new TextBlock
+            {
+                Text = "ω",
+                FontSize = 10.5,
+                FontWeight = FontWeights.Bold,
+                Foreground = ThemeManager.Brush(BandColors.Hex("#D94E82"))
+            };
+            Canvas.SetLeft(mouth, 25);
+            Canvas.SetTop(mouth, 29.5);
+            cat.Children.Add(mouth);
+
+            Border pawL = new Border
+            {
+                Width = 9,
+                Height = 5.5,
+                CornerRadius = new CornerRadius(3),
+                Background = ThemeManager.Brush(BandColors.Hex("#FFF0F6")),
+                BorderBrush = pinkBorder,
+                BorderThickness = new Thickness(1.5)
+            };
+            Canvas.SetLeft(pawL, 15);
+            Canvas.SetTop(pawL, 45.5);
+            Border pawR = new Border
+            {
+                Width = 9,
+                Height = 5.5,
+                CornerRadius = new CornerRadius(3),
+                Background = ThemeManager.Brush(BandColors.Hex("#FFF0F6")),
+                BorderBrush = pinkBorder,
+                BorderThickness = new Thickness(1.5)
+            };
+            Canvas.SetLeft(pawR, 34);
+            Canvas.SetTop(pawR, 45.5);
+            cat.Children.Add(pawL);
+            cat.Children.Add(pawR);
+
+            c.Children.Add(cat);
+            return c;
+        }
+
+        private UIElement BuildCyberRadarWidget()
+        {
+            Canvas c = new Canvas { Width = 54, Height = 54 };
+            Brush cyan = ThemeManager.Brush(BandColors.Hex("#00F0FF"));
+            Brush emerald = ThemeManager.Brush(BandColors.Hex("#00FF9D"));
+            Brush gridStroke = ThemeManager.Brush(Color.FromArgb(72, 0, 240, 255));
+
+            Ellipse outer = new Ellipse
+            {
+                Width = 48,
+                Height = 48,
+                Fill = ThemeManager.Brush(BandColors.Hex("#040C14")),
+                Stroke = cyan,
+                StrokeThickness = 1.5
+            };
+            Canvas.SetLeft(outer, 3);
+            Canvas.SetTop(outer, 3);
+            c.Children.Add(outer);
+
+            Ellipse mid = new Ellipse { Width = 28, Height = 28, Stroke = gridStroke, StrokeThickness = 1 };
+            Canvas.SetLeft(mid, 13);
+            Canvas.SetTop(mid, 13);
+            c.Children.Add(mid);
+
+            c.Children.Add(new Line { X1 = 5, Y1 = 27, X2 = 49, Y2 = 27, Stroke = gridStroke, StrokeThickness = 1 });
+            c.Children.Add(new Line { X1 = 27, Y1 = 5, X2 = 27, Y2 = 49, Stroke = gridStroke, StrokeThickness = 1 });
+
+            _cyberRadarRotate = new RotateTransform(0, 27, 27);
+            Canvas sweep = new Canvas { Width = 54, Height = 54, RenderTransform = _cyberRadarRotate };
+            Polygon wedge = new Polygon
+            {
+                Points = new PointCollection(new Point[] { new Point(27, 27), new Point(27, 5), new Point(44, 12) }),
+                Fill = ThemeManager.Brush(Color.FromArgb(56, 0, 255, 157))
+            };
+            sweep.Children.Add(wedge);
+            sweep.Children.Add(new Line { X1 = 27, Y1 = 27, X2 = 27, Y2 = 5, Stroke = emerald, StrokeThickness = 1.8 });
+            c.Children.Add(sweep);
+
+            _cyberBlipDot = new Ellipse { Width = 4.5, Height = 4.5, Fill = emerald };
+            Canvas.SetLeft(_cyberBlipDot, 35);
+            Canvas.SetTop(_cyberBlipDot, 15);
+            c.Children.Add(_cyberBlipDot);
+
+            Ellipse blip2 = new Ellipse { Width = 3.5, Height = 3.5, Fill = cyan, Opacity = 0.75 };
+            Canvas.SetLeft(blip2, 15);
+            Canvas.SetTop(blip2, 34);
+            c.Children.Add(blip2);
+
+            Ellipse core = new Ellipse { Width = 5.5, Height = 5.5, Fill = cyan };
+            Canvas.SetLeft(core, 24.25);
+            Canvas.SetTop(core, 24.25);
+            c.Children.Add(core);
+
+            return c;
         }
 
         private Border MakeStatusPill(out Ellipse dot, out TextBlock label, string text)
@@ -1249,10 +1655,22 @@ namespace AntigravityQQStudio
 
             // One-click Simple / Detailed (简洁 / 详细) UI Mode Toggle Button!
             StackPanel modeContent = new StackPanel { Orientation = Orientation.Horizontal };
+            bool usePxModeIco = Ui.CurrentKind == SkinStyleKind.PixelStage;
             _uiModeIcon = PixelArt.Icon(_isSimpleMode ? "modeSimple" : "modePro", 14, 14);
             _uiModeIcon.Margin = new Thickness(0, 0, 5, 0);
             _uiModeIcon.VerticalAlignment = VerticalAlignment.Center;
+            _uiModeIcon.Visibility = usePxModeIco ? Visibility.Visible : Visibility.Collapsed;
             modeContent.Children.Add(_uiModeIcon);
+            _uiModeGlyph = new TextBlock
+            {
+                Text = _isSimpleMode ? (Ui.CurrentKind == SkinStyleKind.CyberTerminal ? "[S]" : "✦") : (Ui.CurrentKind == SkinStyleKind.CyberTerminal ? "[P]" : "⚙"),
+                FontSize = 11.5,
+                FontWeight = FontWeights.Bold,
+                Margin = new Thickness(0, 0, 5, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Visibility = usePxModeIco ? Visibility.Collapsed : Visibility.Visible
+            };
+            modeContent.Children.Add(_uiModeGlyph);
             _uiModeLabel = new TextBlock { Text = _isSimpleMode ? "简洁模式" : "详细模式", VerticalAlignment = VerticalAlignment.Center };
             modeContent.Children.Add(_uiModeLabel);
             _uiModeBtn = Ui.Btn("", null);

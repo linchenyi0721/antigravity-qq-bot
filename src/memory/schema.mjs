@@ -241,6 +241,32 @@ export function openMemoryDatabase(dbPath) {
 
     CREATE INDEX IF NOT EXISTS idx_affinity_events_user_ts
       ON affinity_events(user_id, ts_ms DESC);
+
+    -- Collected & imported QQ animated stickers / meme gallery + MD5 semantic vision cache
+    CREATE TABLE IF NOT EXISTS stickers (
+      md5 TEXT PRIMARY KEY,
+      status TEXT NOT NULL DEFAULT 'candidate',
+      file_name TEXT NOT NULL DEFAULT '',
+      ext TEXT NOT NULL DEFAULT 'gif',
+      mime_type TEXT NOT NULL DEFAULT 'image/gif',
+      width INTEGER NOT NULL DEFAULT 0,
+      height INTEGER NOT NULL DEFAULT 0,
+      file_size INTEGER NOT NULL DEFAULT 0,
+      tags TEXT NOT NULL DEFAULT '',
+      caption TEXT NOT NULL DEFAULT '',
+      reject_reason TEXT NOT NULL DEFAULT '',
+      source_chat TEXT NOT NULL DEFAULT '',
+      source_user TEXT NOT NULL DEFAULT '',
+      pinned INTEGER NOT NULL DEFAULT 0,
+      seen_count INTEGER NOT NULL DEFAULT 1,
+      used_count INTEGER NOT NULL DEFAULT 0,
+      last_used_ms INTEGER NOT NULL DEFAULT 0,
+      created_ms INTEGER NOT NULL,
+      updated_ms INTEGER NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_stickers_status
+      ON stickers(status, pinned DESC, used_count DESC, updated_ms DESC);
   `);
 
   db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)`).run(String(SCHEMA_VERSION));

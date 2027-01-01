@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { qqFaceIdToName, splitTextWithQqFaces } from './qq-faces.mjs';
 import { rateWindow } from './rate-window.mjs';
 import { auditOutboundText, mdToPlain, splitForQQ } from './text-utils.mjs';
 
@@ -231,6 +232,7 @@ export class SafeOneBotHttpClient {
     replyToMsgId = null,
     atUserId = null,
     imagePath = null,
+    stickerItem = null,
     voiceItem = null,
     nowMs = Date.now(),
   }) {
@@ -243,10 +245,14 @@ export class SafeOneBotHttpClient {
       return { ok: false, error: `Refused: ${chatKey} is in whitelist (listen-only), not selected for speaking.` };
     }
 
+    const allowSystemFaces = this.config?.stickers?.allowSystemFaces !== false;
     const rawList = messages == null ? [] : (Array.isArray(messages) ? messages : [messages]);
     const cleanBubbles = [];
     for (const item of rawList) {
-      const plain = mdToPlain(String(item ?? ''));
+      let plain = mdToPlain(String(item ?? ''));
+      if (!allowSystemFaces && (plain.includes('[表情') || /\[CQ:face/i.test(plain))) {
+        plain = plain.replace(/(?:\[表情[:：]\s*[^\]\s]{1,16}\s*\]|\[CQ:face,id=[^\]]*\])/gi, '').replace(/ {2,}/g, ' ').trim();
+      }
       if (!plain) continue;
       const audit = auditOutboundText(plain, [...this.knownSecrets]);
       if (!audit.ok) {
@@ -266,7 +272,8 @@ export class SafeOneBotHttpClient {
     }
 
     const cleanImagePath = imagePath ? String(imagePath).trim() : '';
-    if (cleanBubbles.length === 0 && !cleanImagePath && !cleanVoicePath) {
+    const cleanStickerPath = stickerItem?.path ? String(stickerItem.path).trim() : '';
+    if (cleanBubbles.length === 0 && !cleanImagePath && !cleanStickerPath && !cleanVoicePath) {
       return { ok: false, error: 'Nothing to send after plain-text sanitization.' };
     }
 
@@ -293,7 +300,9 @@ export class SafeOneBotHttpClient {
         segments.push({ type: 'at', data: { qq: String(atUserId).trim() } });
         segments.push({ type: 'text', data: { text: ' ' } });
       }
-      segments.push({ type: 'text', data: { text: cleanBubbles[i] } });
+      const bubbleSegs = splitTextWithQqFaces(cleanBubbles[i], { allowFaces: allowSystemFaces });
+      if (bubbleSegs.length === 0) continue;
+      segments.push(...bubbleSegs);
 
       const payload = parsed.kind === 'group'
         ? { group_id: Number(parsed.id), message: segments }
@@ -313,7 +322,8 @@ export class SafeOneBotHttpClient {
       }
       this.sendTimestamps.push(Date.now());
       sentIds.push(data?.message_id != null ? String(data.message_id) : null);
-      sentTexts.push(cleanBubbles[i]);
+      const renderedText = bubbleSegs.map((s) => (s.type === 'face' ? `[表情:${qqFaceIdToName(s.data.id) || s.data.id}]` : s.data.text)).join('');
+      sentTexts.push(renderedText);
     }
 
     let sentImage = false;
@@ -344,6 +354,51 @@ export class SafeOneBotHttpClient {
           sentTexts,
           sentImage: false,
           error: `Image send failed: ${err?.message ?? String(err)}`,
+        };
+      }
+    }
+
+    let sentSticker = false;
+    if (cleanStickerPath) {
+      const rl = this._checkSendRateLimit(nowMs + (cleanBubbles.length + (sentImage ? 1 : 0)) * 100);
+      if (!rl.ok) {
+        return { ok: sentIds.length > 0, partial: sentIds.length > 0, sentIds, sentTexts, sentSticker: false, error: rl.error };
+      }
+      if ((cleanBubbles.length > 0 || sentImage) && this.paceMs > 0) {
+        await new Promise((r) => setTimeout(r, Math.min(550, this.paceMs)));
+      }
+      const stickerUri = pathToFileURL(path.resolve(cleanStickerPath)).href;
+      const stickerSegs = [];
+      if (cleanBubbles.length === 0 && replyToMsgId != null && String(replyToMsgId).trim() !== '') {
+        stickerSegs.push({ type: 'reply', data: { id: String(replyToMsgId).trim() } });
+      }
+      stickerSegs.push({
+        type: 'image',
+        data: {
+          file: stickerUri,
+          path: cleanStickerPath,
+          subType: 1,
+          summary: '[动画表情]',
+        },
+      });
+      const stkPayload = parsed.kind === 'group'
+        ? { group_id: Number(parsed.id), message: stickerSegs }
+        : { user_id: Number(parsed.id), message: stickerSegs };
+      try {
+        const stkData = await this.call(action, stkPayload, { timeoutMs: 25_000 });
+        this.sendTimestamps.push(Date.now());
+        sentIds.push(stkData?.message_id != null ? String(stkData.message_id) : null);
+        const label = String(stickerItem?.label || stickerItem?.caption || stickerItem?.tags || '动画表情').trim();
+        sentTexts.push(`[动画表情:${label}]`);
+        sentSticker = true;
+      } catch (err) {
+        return {
+          ok: sentIds.length > 0,
+          partial: sentIds.length > 0,
+          sentIds,
+          sentTexts,
+          sentSticker: false,
+          error: `Sticker send failed: ${err?.message ?? String(err)}`,
         };
       }
     }
@@ -397,6 +452,7 @@ export class SafeOneBotHttpClient {
       sentIds,
       sentTexts,
       ...(sentImage ? { sentImage: true } : {}),
+      ...(sentSticker ? { sentSticker: true } : {}),
       ...(sentVoice ? { sentVoice: true } : {}),
     };
   }

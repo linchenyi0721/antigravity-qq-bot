@@ -125,15 +125,16 @@ export function createQqHubMcpServer({
     instructions: 'Lean QQ chat & 4-tier cognitive memory hub. Use qq_send to speak in QQ; use memory_recall/memory_mutate for durable memory.',
   });
 
-  // 1. Unified Send Tool (plain text, burst, voice PTT, reply, @mention, poke, CUA shot)
+  // 1. Unified Send Tool (plain text, burst, sticker meme, voice PTT, reply, @mention, poke, CUA shot)
   server.registerTool({
     name: 'qq_send',
-    description: 'Send text, voice, pic, poke.',
+    description: 'Send QQ text/sticker/voice/poke.',
     inputSchema: {
       type: 'object',
       properties: {
         chat_key: { type: 'string' },
-        messages: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] },
+        messages: {},
+        sticker: { type: 'string' },
         voice_text: { type: 'string' },
         reply_to_msg_id: { type: 'string' },
         at_user_id: { type: 'string' },
@@ -186,7 +187,7 @@ export function createQqHubMcpServer({
   // 2. On-Demand Deeper Context Tool (history, members, forward, image, video, audio, file, url)
   server.registerTool({
     name: 'qq_context',
-    description: 'Get history, members, image, video, audio, file, URL.',
+    description: 'Get history, members, media, file, URL.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -359,7 +360,7 @@ export function createQqHubMcpServer({
   // 3. Hybrid Cognitive Memory Recall Tool
   server.registerTool({
     name: 'memory_recall',
-    description: 'Search facts, traits, logs.',
+    description: 'Recall facts/logs.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -397,7 +398,7 @@ export function createQqHubMcpServer({
   // 4. Hermes + Mem0 + Graphiti Structured Memory & Affinity Mutation Tool
   server.registerTool({
     name: 'memory_mutate',
-    description: 'Edit facts, blocks, cards, affinity.',
+    description: 'Edit memory/affinity.',
     inputSchema: {
       type: 'object',
       properties: {

@@ -489,7 +489,7 @@ export class AntigravityRuntimeAdapter {
     if ((!force && !this.config.runtime.archiveRetiredEpisodes) || !this.lsAddress || !this.csrfToken) {
       return { archivedCount: 0 };
     }
-    const BOT_TITLE_RE = /^QQ (?:group:|private:|Memory Consolidate\b)/;
+    const BOT_TITLE_RE = /^QQ (?:group:|private:|Memory Consolidate\b|Sticker Audit\b)/;
     const staleIds = [];
     let pageToken = '';
     for (let page = 0; page < 5; page += 1) {
@@ -737,6 +737,47 @@ export class AntigravityRuntimeAdapter {
     return {
       ok, confirmedMutations: transcript.confirmedMutations || 0, pendingMutations: transcript.pendingMutations || 0,
       conversationId: created.conversationId, usedProfile: created.usedProfile, waitRes,
+    };
+  }
+
+  async runStickerAuditTurn({ prompt, tokensEst = 420, appDataDir }) {
+    const startMs = Date.now();
+    const deadline = startMs + 75_000;
+    const model = this.config.runtime.model || 'gemini-helium-low';
+    const created = await this._createConversation({
+      prompt,
+      model,
+      title: 'QQ Sticker Audit',
+      deadline,
+      profile: this.config.runtime.responderProfile || 'qq-responder',
+    });
+    const ep = this.memory.createEpisode({
+      chatKey: 'consolidate:sticker_audit',
+      conversationId: created.conversationId,
+      frozenCoreHash: 'sticker_audit',
+      promptTokensEst: tokensEst,
+    });
+    let waitRes;
+    let transcript;
+    try {
+      waitRes = await this.waitForIdle(created.conversationId, {
+        timeoutMs: Math.max(0, deadline - Date.now()),
+        turnIndex: 1,
+        appDataDir,
+      });
+      transcript = extractTurnTranscript(created.conversationId, 1, { appDataDir });
+    } finally {
+      const archive = this._retire(ep);
+      const remaining = Math.min(1800, deadline - Date.now());
+      if (remaining > 0) await withDeadline(archive, remaining).catch(() => {});
+    }
+    const idleOk = waitRes?.state === 'RUN_STATE_IDLE' || waitRes?.state === 'RUN_STATE_IDLE_TRANSCRIPT';
+    const ok = Boolean(waitRes?.completed && idleOk && !transcript?.terminalError);
+    return {
+      ok,
+      assistantText: String(transcript?.assistantText || '').trim(),
+      conversationId: created.conversationId,
+      latencyMs: Date.now() - startMs,
     };
   }
 }

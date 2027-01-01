@@ -60,11 +60,11 @@ function makeStarfield(isDark, c1Hex, c2Hex, c3Hex, c4Hex) {
 }
 
 export const SKIN_CATALOG = Object.freeze([
-  { id: 'modern-glass', label: '✦ 现代极简毛玻璃 (深色圆角)', summary: '大圆角暗色卡片 · 柔和阴影 · 极简现代字体', isDark: true, swatch: '#4F7CFF' },
-  { id: 'anime-diary', label: '🌸 二次元清新圆润手账 (胶囊贴纸)', summary: '波点手账底纸 · 胶囊糖果按钮 · 粉白圆润贴纸', isDark: false, swatch: '#FF639B' },
-  { id: 'cyber-terminal', label: '⚡ 赛博机甲极客终端 (霓虹网格)', summary: '战术准星切角框 · 蓝图扫描网格 · 纯等宽控制台', isDark: true, swatch: '#00F0FF' },
-  { id: 'pixel-stage', label: '👾 16-Bit 像素星港舞台 (复古RPG)', summary: '直角宝石像素框 · 3D 凹凸按键 · 像素天际线', isDark: true, swatch: '#FF6B9E' },
-  { id: 'modern-light', label: '☀ 现代极简云白 (护眼浅色)', summary: '清爽纯白圆角卡片 · 苹果/Win11 现代桌面质感', isDark: false, swatch: '#3B66F5' },
+  { id: 'modern-glass', label: '✦ 现代极简毛玻璃 (深色纯净)', summary: '大圆角暗色卡片 · 柔和阴影 · 纯净无二次元小人', isDark: true, swatch: '#4F7CFF' },
+  { id: 'anime-diary', label: '🌸 软萌猫咪手账 (粉白贴纸)', summary: '波点手账底纸 · 胶囊糖果按钮 · 软萌团子喵挂件', isDark: false, swatch: '#FF639B' },
+  { id: 'cyber-terminal', label: '⚡ 赛博机甲终端 (战术雷达)', summary: '战术准星切角框 · 蓝图扫描网格 · 动态战术雷达核心', isDark: true, swatch: '#00F0FF' },
+  { id: 'pixel-stage', label: '🎸 千早爱音 · 像素星港舞台 (MyGO专属)', summary: '千早爱音8帧像素小人 · 星港舞台天际线 · 复古RPG宝石框', isDark: true, swatch: '#FF6B9E' },
+  { id: 'modern-light', label: '☀ 现代极简云白 (护眼纯净)', summary: '清爽纯白圆角卡片 · 现代桌面质感 · 纯净无小人', isDark: false, swatch: '#3B66F5' },
 ]);
 
 const PIXEL_STAGE_VARS = [
@@ -214,7 +214,7 @@ export function renderStyles() {
   ::-webkit-scrollbar-thumb { background: var(--card-edge); border-radius: 0 !important; border: 2px solid var(--bg); }
   ::-webkit-scrollbar-thumb:hover { background: var(--primary2); }
 
-  /* ---------- Pixel Icons ---------- */
+  /* ---------- Pixel Icons vs Non-Pixel Skin Vector Glyphs ---------- */
   .px-ico {
     display: inline-block; width: 16px; height: 16px; flex-shrink: 0;
     image-rendering: pixelated; image-rendering: crisp-edges;
@@ -222,6 +222,13 @@ export function renderStyles() {
     vertical-align: -3px;
   }
   .px-ico.sm { width: 14px; height: 14px; vertical-align: -2px; }
+  .ui-glyph { display: inline-block; font-style: normal; font-weight: 800; line-height: 1; flex-shrink: 0; }
+  :root[data-skin="pixel-stage"] .ui-glyph { display: none !important; }
+  :root:not([data-skin="pixel-stage"]) .px-ico { display: none !important; }
+  :root:not([data-skin="pixel-stage"]) .only-pixel { display: none !important; }
+  :root:not([data-skin="anime-diary"]) .only-anime { display: none !important; }
+  :root:not([data-skin="cyber-terminal"]) .only-cyber { display: none !important; }
+  :root:not([data-skin="modern-glass"]):not([data-skin="modern-light"]) .only-modern { display: none !important; }
 
   /* ---------- Shell & Pixel Starport Sidebar ---------- */
   .shell { display: grid; grid-template-columns: 256px 1fr; height: 100vh; overflow: hidden; }
@@ -538,16 +545,41 @@ export function renderStyles() {
      4 DISTINCT ARCHITECTURAL SKIN OVERRIDES (Geometry, Radii, Materials, Chrome)
      ========================================================================= */
 
-  /* 1. Modern Fluent Glass (modern-glass & modern-light) */
+  /* 1. Modern Fluent Glass (modern-glass & modern-light) — 100% pure & character-free */
   :root[data-skin="modern-glass"] body, :root[data-skin="modern-light"] body { background-repeat: no-repeat; background-attachment: fixed; }
   :root[data-skin="modern-glass"] .stage-strip, :root[data-skin="modern-light"] .stage-strip,
   :root[data-skin="modern-glass"] .penlights, :root[data-skin="modern-light"] .penlights,
   :root[data-skin="modern-glass"] .brand-meta, :root[data-skin="modern-light"] .brand-meta,
+  :root[data-skin="modern-glass"] .mascot-stage, :root[data-skin="modern-light"] .mascot-stage,
   :root[data-skin="modern-glass"] .anon-plate, :root[data-skin="modern-light"] .anon-plate,
   :root[data-skin="modern-glass"] .page-title .sub, :root[data-skin="modern-light"] .page-title .sub,
   :root[data-skin="modern-glass"] .main::before, :root[data-skin="modern-light"] .main::before,
   :root[data-skin="modern-glass"] .main::after, :root[data-skin="modern-light"] .main::after,
   :root[data-skin="modern-glass"] .bubble.out::after, :root[data-skin="modern-light"] .bubble.out::after { display: none !important; }
+  :root:not([data-skin="pixel-stage"]) .thought-box::after { display: none !important; }
+  :root:not([data-skin="pixel-stage"]) .speaker,
+  :root:not([data-skin="pixel-stage"]) .bubble .who {
+    background-image: none !important; padding: 0 12px !important; border-bottom: 1px solid var(--border) !important;
+  }
+  :root:not([data-skin="pixel-stage"]) .toast::before {
+    background: var(--primary) !important; width: 8px; height: 8px; border-radius: 50%;
+  }
+  :root:not([data-skin="pixel-stage"]) .thought-box,
+  :root:not([data-skin="pixel-stage"]) .trace-list,
+  :root:not([data-skin="pixel-stage"]) .feed,
+  :root:not([data-skin="pixel-stage"]) .qr-stage {
+    border-image: none !important; border: 1.5px solid var(--border) !important;
+  }
+  :root[data-skin="modern-glass"] .thought-box, :root[data-skin="modern-light"] .thought-box,
+  :root[data-skin="modern-glass"] .trace-list, :root[data-skin="modern-light"] .trace-list,
+  :root[data-skin="modern-glass"] .feed, :root[data-skin="modern-light"] .feed,
+  :root[data-skin="modern-glass"] .qr-stage, :root[data-skin="modern-light"] .qr-stage {
+    border-radius: 14px !important; box-shadow: 0 6px 20px var(--pixel-shadow) !important;
+  }
+  :root[data-skin="anime-diary"] .thought-box, :root[data-skin="anime-diary"] .trace-list,
+  :root[data-skin="anime-diary"] .feed, :root[data-skin="anime-diary"] .qr-stage {
+    border-radius: 18px !important; box-shadow: 0 6px 16px var(--pixel-shadow) !important;
+  }
   :root[data-skin="modern-glass"] .sidebar, :root[data-skin="modern-light"] .sidebar { background-image: none; border-right: 1px solid var(--border); box-shadow: none; }
   :root[data-skin="modern-glass"] .topbar, :root[data-skin="modern-light"] .topbar { border-bottom: 1px solid var(--border); box-shadow: none; }
   :root[data-skin="modern-glass"] .logo, :root[data-skin="modern-light"] .logo { border-radius: 10px !important; border: 0; background: linear-gradient(135deg, var(--primary), var(--primary2)); box-shadow: 0 4px 12px var(--pixel-shadow); }
@@ -861,7 +893,15 @@ export function renderStyles() {
   .toast::before { content: ""; width: 14px; height: 14px; background: var(--px-star) center/contain no-repeat; image-rendering: pixelated; flex-shrink: 0; }
   .toast.show { opacity: 1; transform: none; }
 
-  /* ---------- Sprite & Stage Animations ---------- */
+  /* ---------- Sprite, Companion & Stage Animations ---------- */
+  .mochi-cat-svg { width: 58px; height: 56px; flex-shrink: 0; animation: bob-slow 2.2s ease-in-out infinite; }
+  .mochi-cat-svg .mochi-eyes { transform-origin: 29px 29px; animation: mochi-blink 3.8s infinite; }
+  .cyber-radar-svg { width: 54px; height: 54px; flex-shrink: 0; filter: drop-shadow(0 0 6px rgba(0, 240, 255, 0.25)); }
+  .cyber-radar-svg .radar-sweep { transform-origin: 27px 27px; animation: radar-spin 2.4s linear infinite; }
+  .cyber-radar-svg .radar-blip { animation: radar-pulse 1.6s ease-in-out infinite; }
+  @keyframes mochi-blink { 0%, 44%, 50%, 100% { transform: scaleY(1); } 47% { transform: scaleY(0.22); } }
+  @keyframes radar-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+  @keyframes radar-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.28; } }
   @keyframes chibi-sheet { from { background-position: 0 0; } to { background-position: -512px 0; } }
   @keyframes starbeat-sheet { from { background-position: 0 0; } to { background-position: -272px 0; } }
   @keyframes bob-slow { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-4px); } }

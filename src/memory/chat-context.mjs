@@ -22,13 +22,14 @@ export function resolveChatFrame(memory, config, { chatKey, personaText = '', bo
     .filter((id) => id && isChatAllowed(config, 'private:' + id)).sort();
   const groupCore = memory.getCoreBlock(chatKey, 'group_core').content;
   const workingNotes = memory.getCoreBlock(chatKey, 'working_notes').content;
+  const allowSystemFaces = config.stickers?.allowSystemFaces !== false;
   const coreHash = digest([
     'chat-flow-v1', chatKey, botSelfId, personaText, groupCore, workingNotes, [...sharedGroups].sort(), allowedDmUsers,
-    config.deny?.users, config.allow?.speakGroups,
+    config.deny?.users, config.allow?.speakGroups, allowSystemFaces,
     config.ownerQQ, config.runtime?.ownerReadOtherDms, config.runtime?.mode, config.runtime?.model,
     config.runtime?.directLlm?.model, config.runtime?.allowComputerUse, config.runtime?.computerUseAllowOwnerGroupAt,
   ]);
-  return { chatKey, botSelfId, personaText, groupCore, workingNotes, sharedGroups, allowedDmUsers, coreHash };
+  return { chatKey, botSelfId, personaText, groupCore, workingNotes, sharedGroups, allowedDmUsers, allowSystemFaces, coreHash };
 }
 
 function speakerCardsForChat(memory, chatKey, sharedGroups, ids) {

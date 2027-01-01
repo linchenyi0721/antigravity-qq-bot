@@ -729,3 +729,294 @@ test('Multimodal QQ video watching: NTQQ videoElement conversion, MP4/WebM stagi
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Sticker & meme system: QQ face translation, AI auto-steal safety audit, 0-token MD5 semantic cache, delete+blacklist, cooldown/sendMode, and picSubType=1 send', async () => {
+  const { ntRecordToOneBotEvent, oneBotSegmentsToNtElements, MsgCache } = await import('../src/qq/native-ntqq/onebot-converter.mjs');
+  const { parseOneBotMessage } = await import('../src/qq/text-utils.mjs');
+  const { splitTextWithQqFaces, qqFaceIdToName } = await import('../src/qq/qq-faces.mjs');
+  const { evaluatePreToolUse } = await import('../src/hooks/pre-tool-guard.mjs');
+  const { QqBotGateway } = await import('../src/gateway/index.mjs');
+
+  // 1) Bidirectional QQ yellow faces
+  assert.equal(qqFaceIdToName(5), '流泪');
+  assert.equal(qqFaceIdToName(277), '汪汪');
+  const faceSegs = splitTextWithQqFaces('笑死我了[表情:斜眼笑]别串了[表情:汪汪]');
+  assert.deepEqual(faceSegs, [
+    { type: 'text', data: { text: '笑死我了' } },
+    { type: 'face', data: { id: '178' } },
+    { type: 'text', data: { text: '别串了' } },
+    { type: 'face', data: { id: '277' } },
+  ]);
+  assert.deepEqual(splitTextWithQqFaces('笑死我了[表情:斜眼笑]别串了[表情:汪汪]', { allowFaces: false }), [
+    { type: 'text', data: { text: '笑死我了别串了' } },
+  ]);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-sticker-test-'));
+  try {
+    // Build a valid 160x160 animated GIF89a header (>128 bytes) so GIF bytes are preserved losslessly!
+    const gifBuf = Buffer.alloc(180, 0x21);
+    gifBuf.write('GIF89a', 0, 'ascii');
+    gifBuf.writeUInt16LE(160, 6);
+    gifBuf.writeUInt16LE(160, 8);
+    const rawGifPath = path.join(tmpDir, 'anon_smug.gif');
+    fs.writeFileSync(rawGifPath, gifBuf);
+
+    // Build a tiny valid PNG preview for audit staging
+    const pngPreviewPath = path.join(tmpDir, 'anon_smug_prev.png');
+    const pngBuf = Buffer.alloc(160, 0);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(pngBuf, 0);
+    pngBuf.writeUInt32BE(160, 16);
+    pngBuf.writeUInt32BE(160, 20);
+    fs.writeFileSync(pngPreviewPath, pngBuf);
+
+    const badSelfiePath = path.join(tmpDir, 'bad_selfie.png');
+    const badBuf = Buffer.from(pngBuf);
+    badBuf[150] = 0x7f;
+    fs.writeFileSync(badSelfiePath, badBuf);
+
+    // 2) NTQQ inbound picSubType=1 -> [动画表情] & outbound subType=1 -> picSubType=1
+    const cache = new MsgCache();
+    const stkEvt = ntRecordToOneBotEvent({
+      msgId: '7725090000000000111',
+      chatType: 2,
+      peerUid: '200000001',
+      senderUin: '100002',
+      senderUid: 'u_peer',
+      msgTime: 1700000300,
+      elements: [
+        {
+          elementId: '7725090000000000110',
+          elementType: 2,
+          picElement: {
+            picSubType: 1,
+            fileName: 'b1b2c3d4e5f60718293a4b5c6d7e8f91.gif',
+            md5HexStr: 'b1b2c3d4e5f60718293a4b5c6d7e8f91',
+            picWidth: 160,
+            picHeight: 160,
+            fileSize: 180,
+            summary: '[动画表情]',
+          },
+        },
+        {
+          elementId: '7725090000000000112',
+          elementType: 6,
+          faceElement: { faceIndex: 277 },
+        },
+      ],
+    }, { selfUin: '999999', msgCache: cache });
+
+    const parsed = parseOneBotMessage(stkEvt, '999999');
+    assert.equal(parsed.content, '[图片:[动画表情]][表情:汪汪]');
+    assert.equal(parsed.media[0].isSticker, true);
+
+    const outNtEls = oneBotSegmentsToNtElements([
+      { type: 'image', data: { path: rawGifPath, subType: 1, summary: '[动画表情]' } },
+    ]);
+    assert.equal(outNtEls.length, 1);
+    assert.equal(outNtEls[0].picElement.picSubType, 1);
+    assert.equal(outNtEls[0].picElement.picType, 2000); // GIF preserved!
+
+    // 3) Gateway AI sticker collection + safety rejection + 0-token MD5 semantic cache + outbound cooldown
+    const mem = new CognitiveMemoryEngine(':memory:');
+    const cfg = deepMerge(DEFAULT_CONFIG, {
+      ownerQQ: '100001',
+      allow: { groups: ['200000001'], speakGroups: ['200000001'], private: ['100001'] },
+      stickers: {
+        enabled: true,
+        autoCollect: true,
+        minSeenToCollect: 1,
+        replyProbability: 1.0,
+        cooldownSec: 60,
+        sendMode: 'mixed',
+        maxLibrarySize: 50,
+      },
+      _meta: { dbPath: ':memory:', dataDir: tmpDir, personaPath: '' },
+    });
+
+    const sentPayloads = [];
+    const gw = new QqBotGateway({ config: cfg, memoryEngine: mem, logger: () => {} });
+    gw.onebotHttp.setWsActionCaller(async (action, params) => {
+      if (action === 'get_raw_sticker') {
+        if (params.md5 === 'b1b2c3d4e5f60718293a4b5c6d7e8f91') {
+          return {
+            handled: true,
+            data: { ok: true, rawPath: rawGifPath, previewPath: pngPreviewPath, md5: params.md5, width: 160, height: 160, fileSize: 180 },
+          };
+        }
+        return {
+          handled: true,
+          data: { ok: true, rawPath: badSelfiePath, previewPath: badSelfiePath, md5: params.md5, width: 160, height: 160, fileSize: 160 },
+        };
+      }
+      if (action === 'send_group_msg' || action === 'send_private_msg') {
+        sentPayloads.push({ action, params });
+        return { handled: true, data: { message_id: 88000 + sentPayloads.length } };
+      }
+      return { handled: false };
+    });
+
+    // Mock AI vision auditor approving the anime meme and rejecting the personal selfie
+    let capturedAuditPrompt = '';
+    gw.runtime.runStickerAuditTurn = async ({ prompt }) => {
+      capturedAuditPrompt = prompt;
+      return {
+        ok: true,
+        assistantText: JSON.stringify([
+          { md5: 'b1b2c3d4e5f60718293a4b5c6d7e8f91', approve: true, tags: ['得意', '叉腰'], caption: '粉发少女叉腰得意笑' },
+          { md5: 'c2c3d4e5f60718293a4b5c6d7e8f9122', approve: false, reason: '真人自拍隐私保护', caption: '路人自拍照' },
+        ]),
+      };
+    };
+
+    try {
+      // Simulate 3 incoming stickers: 1 funny anime GIF, 1 personal selfie, and 1 tall 1080x2400 phone screenshot
+      gw.reverseWs.emit('message', {
+        chatKey: 'group:200000001',
+        msgId: '501',
+        userId: '100002',
+        senderName: 'PeerA',
+        isSelf: false,
+        content: '[动画表情]',
+        media: [{ type: 'image', isSticker: true, subType: 1, md5: 'b1b2c3d4e5f60718293a4b5c6d7e8f91', width: 160, height: 160, fileSize: 180 }],
+        tsMs: Date.now(),
+      });
+      gw.reverseWs.emit('message', {
+        chatKey: 'group:200000001',
+        msgId: '502',
+        userId: '100002',
+        senderName: 'PeerA',
+        isSelf: false,
+        content: '[动画表情]',
+        media: [{ type: 'image', isSticker: true, subType: 1, md5: 'c2c3d4e5f60718293a4b5c6d7e8f9122', width: 160, height: 160, fileSize: 160 }],
+        tsMs: Date.now(),
+      });
+      gw.reverseWs.emit('message', {
+        chatKey: 'group:200000001',
+        msgId: '503',
+        userId: '100002',
+        senderName: 'PeerA',
+        isSelf: false,
+        content: '[动画表情]',
+        media: [{ type: 'image', isSticker: true, subType: 1, md5: 'd3d4e5f60718293a4b5c6d7e8f912233', width: 1080, height: 2400, fileSize: 220000 }],
+        tsMs: Date.now(),
+      });
+
+      // Phone screenshot (1080x2400) was filtered out in 0 tokens before even entering _pendingStickerQueue!
+      assert.equal(gw._pendingStickerQueue.has('d3d4e5f60718293a4b5c6d7e8f912233'), false);
+      assert.equal(gw._pendingStickerQueue.size, 2);
+
+      // Run background AI sticker audit
+      gw.router.stopAll();
+      const auditOut = await gw.processPendingStickerAudits();
+      assert.equal(auditOut.ok, true);
+      assert.equal(auditOut.approvedCount, 1);
+      assert.equal(auditOut.rejectedCount, 1);
+      assert.match(capturedAuditPrompt, /^\[STICKER_AUDIT\]/);
+
+      // Verify PreToolUse allows read_file on sticker-audit preview ONLY during [STICKER_AUDIT] and blocks qq_send
+      const fakeAuditStage = path.join(tmpDir, 'media', 'sticker-audit', 'stk_0123456789abcdef0123456789abcdef.png');
+      const allowAuditRead = evaluatePreToolUse({
+        conversationId: 'conv-stk-audit',
+        lastUserInput: '[STICKER_AUDIT]\nCandidates...',
+        toolCall: { name: 'read_file', args: { Path: fakeAuditStage } },
+      }, { config: cfg, dataDir: tmpDir });
+      assert.equal(allowAuditRead.decision, 'allow');
+
+      const denyAuditSend = evaluatePreToolUse({
+        conversationId: 'conv-stk-audit',
+        lastUserInput: '[STICKER_AUDIT]\nCandidates...',
+        toolCall: { name: 'mcp_qq-agent_qq-hub_qq_send', args: { chat_key: 'group:200000001', messages: 'hi' } },
+      }, { config: cfg, dataDir: tmpDir });
+      assert.equal(denyAuditSend.decision, 'deny');
+
+      // Verify approved GIF preserved raw GIF89a magic bytes on disk!
+      const approved = gw.stickers.getByMd5('b1b2c3d4e5f60718293a4b5c6d7e8f91');
+      assert.equal(approved.status, 'approved');
+      assert.equal(approved.ext, 'gif');
+      assert.equal(fs.readFileSync(approved.filePath).subarray(0, 6).toString('ascii'), 'GIF89a');
+
+      // 4) Next time someone sends the same sticker MD5, 0-token semantic cache enriches content immediately!
+      gw.reverseWs.emit('message', {
+        chatKey: 'group:200000001',
+        msgId: '504',
+        userId: '100003',
+        senderName: 'PeerB',
+        isSelf: false,
+        content: '[动画表情]',
+        media: [{ type: 'image', isSticker: true, subType: 1, md5: 'b1b2c3d4e5f60718293a4b5c6d7e8f91', width: 160, height: 160, fileSize: 180 }],
+        tsMs: Date.now() + 1000,
+      });
+      const latestMsg = mem.getRecentMessages('group:200000001', { limit: 1 })[0];
+      assert.match(latestMsg.content, /\[动画表情: 粉发少女叉腰得意笑 #得意\/叉腰\]/);
+
+      // 5) Outbound qq_send(sticker='得意') sends native subType=1 animated sticker, then enforces 60s cooldown!
+      gw._activeStickerWakes.set('group:200000001', { mode: 'mixed', asked: false });
+      const send1 = await gw.handleMcpSend({
+        chat_key: 'group:200000001',
+        messages: ['哼 交给我吧[表情:斜眼笑]'],
+        sticker: '得意',
+      });
+      assert.equal(send1.ok, true);
+      assert.equal(send1.sentSticker, true);
+      assert.equal(sentPayloads.length, 2); // 1 text+face bubble + 1 subType=1 sticker bubble
+      assert.equal(sentPayloads[0].params.message.some((s) => s.type === 'face' && s.data.id === '178'), true);
+      assert.equal(sentPayloads[1].params.message[0].type, 'image');
+      assert.equal(sentPayloads[1].params.message[0].data.subType, 1);
+
+      // Immediate second send within 60s cooldown sends text ONLY and suppresses duplicate sticker spam
+      const send2 = await gw.handleMcpSend({
+        chat_key: 'group:200000001',
+        messages: ['第二句不刷图[表情包:得意]'],
+      });
+      assert.equal(send2.ok, true);
+      assert.equal( Boolean(send2.sentSticker), false);
+      assert.equal(sentPayloads.length, 3);
+      // Inline [表情包:得意] was cleanly stripped so raw tag never leaked into QQ text!
+      assert.equal(sentPayloads[2].params.message[0].data.text, '第二句不刷图');
+
+      // 5b) Disabling allowSystemFaces strips outbound [表情:xxx] yellow faces while keeping pure text clean
+      const { buildEpisodeFrame } = await import('../src/memory/prompt-packer.mjs');
+      assert.match(buildEpisodeFrame({ chatKey: 'group:200000001', allowSystemFaces: false }).text, /yellow faces.*DISABLED/);
+      cfg.stickers.allowSystemFaces = false;
+      const sendNoFace = await gw.handleMcpSend({
+        chat_key: 'group:200000001',
+        messages: ['纯文字不带黄豆[表情:斜眼笑][CQ:face,id=277]'],
+      });
+      assert.equal(sendNoFace.ok, true);
+      assert.equal(sentPayloads.length, 4);
+      assert.equal(sentPayloads[3].params.message.some((s) => s.type === 'face'), false);
+      assert.equal(sentPayloads[3].params.message[0].data.text, '纯文字不带黄豆');
+      const sendOnlyDisabledFace = await gw.handleMcpSend({
+        chat_key: 'group:200000001',
+        messages: ['[表情:斜眼笑]'],
+      });
+      assert.equal(sendOnlyDisabledFace.ok, false);
+      assert.equal(sentPayloads.length, 4);
+      cfg.stickers.allowSystemFaces = true;
+
+      // 6) Deleting a sticker deletes its disk file AND permanently blacklists its MD5 against re-stealing!
+      const delRes = gw.stickers.blockAndDeleteSticker('b1b2c3d4e5f60718293a4b5c6d7e8f91');
+      assert.equal(delRes.ok, true);
+      assert.equal(fs.existsSync(approved.filePath), false);
+      const reInspected = gw.stickers.inspectIncomingMessage({
+        chatKey: 'group:200000001',
+        msgId: '505',
+        userId: '100001',
+        content: '[动画表情]',
+        media: [{ type: 'image', isSticker: true, subType: 1, md5: 'b1b2c3d4e5f60718293a4b5c6d7e8f91', width: 160, height: 160, fileSize: 180 }],
+        isOwner: true,
+        stickersConfig: cfg.stickers,
+      });
+      assert.equal(reInspected.candidates.length, 0);
+
+      // 7) MCP tool count === 5 and schemaTokensEst < 1000
+      assert.equal(gw.mcpBundle.server.listToolsPayload().length, 5);
+      assert.equal(gw.mcpBundle.schemaTokensEst < 1000, true, `Schema tokens ${gw.mcpBundle.schemaTokensEst} >= 1000`);
+    } finally {
+      gw.router.stopAll();
+      mem.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

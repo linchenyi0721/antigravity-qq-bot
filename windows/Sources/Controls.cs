@@ -817,7 +817,15 @@ namespace AntigravityQQStudio
 
             if (k == SkinStyleKind.PixelStage || k == SkinStyleKind.CyberTerminal)
             {
-                string tagText = k == SkinStyleKind.CyberTerminal ? ("// " + (sub ?? "").ToUpperInvariant()) : (sub ?? "").ToUpperInvariant();
+                string tagText;
+                if (k == SkinStyleKind.CyberTerminal)
+                {
+                    tagText = "// " + CyberSubForIcon(iconKey, sub);
+                }
+                else
+                {
+                    tagText = (sub ?? "").ToUpperInvariant();
+                }
                 Border subPlate = Chip(tagText, band);
                 subPlate.Margin = new Thickness(12, 0, 0, 0);
                 sp.Children.Add(subPlate);
@@ -826,6 +834,21 @@ namespace AntigravityQQStudio
             wrap.Children.Add(sp);
             wrap.Children.Add(DitherDivider(new Thickness(0)));
             return wrap;
+        }
+
+        private static string CyberSubForIcon(string iconKey, string fallback)
+        {
+            switch (iconKey)
+            {
+                case "overview": return "SYS.TELEMETRY";
+                case "qqlogin": return "AUTH.GATEWAY";
+                case "traces": return "NEURAL.TRACES";
+                case "memory": return "MEM.MATRIX";
+                case "persona": return "PERSONA.CORE";
+                case "settings": return "NODE.CONFIG";
+                case "simulator": return "CTX.SANDBOX";
+                default: return (fallback ?? "ONLINE").ToUpperInvariant();
+            }
         }
 
         public static Border Well(UIElement child)

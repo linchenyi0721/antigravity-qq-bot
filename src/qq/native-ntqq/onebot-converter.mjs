@@ -96,6 +96,13 @@ export function readImageInfo(buf, filePath = '') {
       } else if (chunk === 'VP8 ' && buf.length >= 30) {
         width = buf.readUInt16LE(26) & 0x3fff;
         height = buf.readUInt16LE(28) & 0x3fff;
+      } else if (chunk === 'VP8L' && buf.length >= 25 && buf[20] === 0x2f) {
+        const b1 = buf[21];
+        const b2 = buf[22];
+        const b3 = buf[23];
+        const b4 = buf[24];
+        width = 1 + (b1 | ((b2 & 0x3f) << 8));
+        height = 1 + (((b2 >> 6) & 0x03) | (b3 << 2) | ((b4 & 0x0f) << 10));
       }
     }
   } else if (filePath) {
@@ -126,6 +133,7 @@ export function buildNtPicElementFromPath(
     original = false,
     md5Override = '',
     summary = '',
+    picSubType = 0,
   } = {}
 ) {
   const cleanPath = resolveLocalFileUri(rawPath);
@@ -154,7 +162,7 @@ export function buildNtPicElementFromPath(
     elementType: 2,
     elementId: '',
     picElement: {
-      picSubType: 0,
+      picSubType: Number(picSubType) === 1 ? 1 : 0,
       fileName,
       fileSize: info.fileSize,
       picWidth: info.picWidth,
@@ -579,6 +587,7 @@ export function ntRecordToOneBotEvent(record, {
           if (v) { thumbPath = String(v); break; }
         }
       }
+      const subType = Number(pe.picSubType || 0) === 1 ? 1 : 0;
       segments.push({
         type: 'image',
         data: {
@@ -586,10 +595,14 @@ export function ntRecordToOneBotEvent(record, {
           url,
           sourcePath: String(pe.sourcePath || ''),
           thumbPath,
-          md5: String(pe.md5HexStr || ''),
+          md5: String(pe.md5HexStr || '').trim().toLowerCase(),
           elementId: String(el.elementId || ''),
           ntMsgId: String(record.msgId || ''),
-          summary: String(pe.summary || ''),
+          summary: String(pe.summary || (subType === 1 ? '[动画表情]' : '')),
+          subType,
+          picWidth: Number(pe.picWidth || 0) || 0,
+          picHeight: Number(pe.picHeight || 0) || 0,
+          fileSize: Number(pe.fileSize || 0) || 0,
         },
       });
     } else if (type === 3 && el.fileElement) {
@@ -663,10 +676,20 @@ export function ntRecordToOneBotEvent(record, {
       });
     } else if (type === 11 && el.marketFaceElement) {
       const mfe = el.marketFaceElement;
-      const faceName = String(mfe.faceName || mfe.summary || '商城表情').trim();
+      const faceName = String(mfe.faceName || mfe.summary || '商城表情').replace(/^\[|\]$/g, '').trim() || '商城表情';
+      const emojiId = String(mfe.emojiId || '').trim().toLowerCase();
+      const cdnUrl = /^[0-9a-f]{16,64}$/.test(emojiId)
+        ? `https://gxh.vip.qq.com/club/item/parcel/item/${emojiId.slice(0, 2)}/${emojiId.slice(0, 32)}/raw300.gif`
+        : '';
       segments.push({
-        type: 'text',
-        data: { text: faceName.startsWith('[') ? faceName : `[表情:${faceName}]` },
+        type: 'marketface',
+        data: {
+          name: faceName,
+          emojiId,
+          url: cdnUrl,
+          elementId: String(el.elementId || ''),
+          ntMsgId: String(record.msgId || ''),
+        },
       });
     } else if (type === 16 || el.multiForwardMsgElement) {
       const mfe = el.multiForwardMsgElement || {};
@@ -721,6 +744,7 @@ export function ntRecordToOneBotEvent(record, {
     if (s.type === 'video') return `[CQ:video,file=${s.data.file}]`;
     if (s.type === 'file') return `[CQ:file,name=${s.data.name || s.data.file}]`;
     if (s.type === 'face') return `[CQ:face,id=${s.data.id}]`;
+    if (s.type === 'marketface') return `[商城表情:${s.data.name || ''}]`;
     if (s.type === 'forward') return `[CQ:forward,id=${s.data.id}]`;
     return '';
   }).join('');
@@ -858,13 +882,15 @@ export function oneBotSegmentsToNtElements(message, {
         },
       });
     } else if (type === 'image') {
+      const subType = Number(data.subType ?? data.picSubType ?? 0) === 1 ? 1 : 0;
       const picEl = buildNtPicElementFromPath(data.path || data.file || '', {
         targetPath: data.resolvedPath || null,
         thumbPaths: data.thumbPaths || null,
         thumbFileSize: data.thumbFileSize || 0,
         original: Boolean(data.original ?? false),
         md5Override: data.md5HexStr || '',
-        summary: data.summary || '',
+        summary: data.summary || (subType === 1 ? '[动画表情]' : ''),
+        picSubType: subType,
       });
       if (picEl) elements.push(picEl);
     } else if (type === 'record') {

@@ -10,6 +10,8 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using Microsoft.Win32;
 
 namespace AntigravityQQStudio
 {
@@ -22,6 +24,7 @@ namespace AntigravityQQStudio
         private static readonly string[] TtsProviderValues = new string[] { "edge-neural", "gpt-sovits", "windows-sapi" };
         private static readonly string[] TtsEdgeVoiceIds = new string[] { "zh-CN-XiaoyiNeural", "zh-CN-XiaoxiaoNeural", "zh-CN-XiaoshuangNeural", "ja-JP-NanamiNeural" };
         private static readonly string[] TtsLangValues = new string[] { "zh", "ja", "auto" };
+        private static readonly string[] StickerSendModeValues = new string[] { "mixed", "pure_only", "with_text" };
 
         private TextBox _cfgOwnerBox, _cfgGroupsBox, _cfgPrivateBox, _cfgDenyUsersBox, _cfgBotNamesBox;
         private ComboBox _cfgModelBox, _cfgConsModelBox, _cfgTransportCombo;
@@ -35,6 +38,12 @@ namespace AntigravityQQStudio
         private StackPanel _boxTtsEdge, _boxTtsSovits;
         private TextBlock _ttsPreviewStatus;
         private MediaPlayer _ttsMediaPlayer;
+        private CheckBox _cfgStkEnabledChk, _cfgStkAllowFacesChk, _cfgStkAutoCollectChk;
+        private Slider _cfgStkProb, _cfgStkCooldown;
+        private TextBlock _cfgStkProbLbl, _cfgStkCooldownLbl, _stkStatsLbl, _stkStatusText;
+        private ComboBox _cfgStkSendModeCombo;
+        private TextBox _cfgStkMaxLibBox, _stkImportPathBox, _stkSearchBox;
+        private WrapPanel _stkGalleryWrap;
         private WrapPanel _cuaChips;
         private TextBlock _cuaHint;
         private StackPanel _settingsSpeakPanel;
@@ -84,8 +93,8 @@ namespace AntigravityQQStudio
             }
             RefreshSkinSwatchesVisual();
             page.Children.Add(DualCard(
-                "🎨 界面视觉皮肤切换（4 大独立 UI 风格：圆角毛玻璃 / 二次元手账 / 赛博终端 / 像素舞台）",
-                "🎨 界面视觉皮肤架构引擎 (圆角、材质、按钮、阴影、背景与排版整体变形)",
+                "🎨 界面主题与看板挂件切换（纯净无小人 / 软萌团子喵 / 赛博战术雷达 / 千早爱音像素舞台）",
+                "🎨 界面主题与专属看板引擎 (布局材质、标题品牌、像素舞台与左下角看板挂件整套联动切换)",
                 BandColors.Mujica, skinWrap, null));
 
             // ----- Engine & CUA health (Pro Only) -----
@@ -232,7 +241,7 @@ namespace AntigravityQQStudio
             md.Children.Add(ProOnly(_cfgCuaChk));
             md.Children.Add(ProOnly(_cfgCuaGroupChk));
 
-            TextBlock mmTip = Ui.Muted("提示：机器人已原生支持「看群聊图片/表情包」、「听 QQ 语音条 / MP3」与「发 QQ 语音条」♪");
+            TextBlock mmTip = Ui.Muted("提示：机器人已原生支持「看图片/视频听原声/拆合并转发」、「AI 自动偷表情包斗图」、「听语音条/MP3」与「发 QQ 语音条」♪");
             mmTip.Margin = new Thickness(0, 10, 0, 0);
             mmTip.LineHeight = 19;
             md.Children.Add(SimpleOnly(mmTip));
@@ -251,7 +260,7 @@ namespace AntigravityQQStudio
             _cfgTtsProviderCombo = Ui.Combo(0, false, new string[]
             {
                 "内置微软神经网络少女音（免配置开箱即用）",
-                "GPT-SoVITS 原声克隆（接入千早爱音语音模型）",
+                "GPT-SoVITS 本地原声克隆（接入任意角色语音模型）",
                 "本地系统离线语音 (Windows SAPI)"
             });
             _cfgTtsProviderCombo.SelectedIndex = 0;
@@ -285,7 +294,7 @@ namespace AntigravityQQStudio
                 Ui.Field("GPT-SoVITS 服务地址", _cfgSovitsUrlBox),
                 Ui.Field("合成语种", _cfgSovitsLangCombo), 2, 1));
             _cfgSovitsRefBox = Ui.Input("", 0);
-            _boxTtsSovits.Children.Add(Ui.Field("参考音频路径 (.wav，可选，填爱音 3~10 秒干声路径即可克隆)", _cfgSovitsRefBox));
+            _boxTtsSovits.Children.Add(Ui.Field("参考音频路径 (.wav，可选，填角色 3~10 秒干声路径即可克隆)", _cfgSovitsRefBox));
             _cfgSovitsPromptBox = Ui.Input("", 0);
             _boxTtsSovits.Children.Add(Ui.Field("参考音频对应台词 (可选)", _cfgSovitsPromptBox));
             _cfgTtsFallbackChk = new CheckBox { Content = "GPT-SoVITS 未启动时自动回退微软少女音（防止发不出消息）", IsChecked = true };
@@ -293,7 +302,10 @@ namespace AntigravityQQStudio
             ttsL.Children.Add(_boxTtsSovits);
 
             StackPanel ttsR = new StackPanel();
-            _ttsPreviewBox = Ui.Input("你好呀！我是千早爱音，今天也要一起开心聊天哦！", 0);
+            string defaultTtsSample = Ui.CurrentKind == SkinStyleKind.PixelStage
+                ? "你好呀！我是千早爱音，今天也要一起开心聊天哦！"
+                : "你好呀！今天也要一起开心聊天哦！";
+            _ttsPreviewBox = Ui.Input(defaultTtsSample, 0);
             ttsR.Children.Add(Ui.Field("快速试听 & 一键发测试语音条", _ttsPreviewBox));
             WrapPanel ttsBtns = Ui.Row();
             Button btnListen = Ui.Btn("▶ 本机试听音色", "primary");
@@ -311,8 +323,112 @@ namespace AntigravityQQStudio
             _cfgTtsEnabledChk = new CheckBox { Content = "启用发送 QQ 语音条", IsChecked = true, Margin = new Thickness(0) };
             page.Children.Add(DualCard(
                 "QQ 语音条发送与少女音色（对她说「发个语音 / 说句话听听」即可触发）",
-                "TTS 原生 QQ 语音条引擎 (微软神经网络少女音 + GPT-SoVITS 爱音原声克隆接口)",
+                "TTS 原生 QQ 语音条引擎 (微软神经网络少女音 + GPT-SoVITS 本地原声克隆)",
                 BandColors.Pasupare, Ui.Columns(ttsL, ttsR, 1.15, 1), _cfgTtsEnabledChk));
+
+            // ----- QQ Native Animated Stickers, System Yellow Faces, AI Auto-Steal & Visual Gallery Card -----
+            StackPanel stkL = new StackPanel();
+            _cfgStkAllowFacesChk = new CheckBox
+            {
+                Content = "允许发送 QQ 自带表情（系统小黄豆，如斜眼笑 / 汪汪；关闭后绝不发小黄豆）",
+                IsChecked = true,
+                Margin = new Thickness(0, 0, 0, 6)
+            };
+            stkL.Children.Add(_cfgStkAllowFacesChk);
+            _cfgStkAutoCollectChk = new CheckBox
+            {
+                Content = "启用 AI 自动审图偷表情包（自动过滤涉黄/引战/二维码/真人隐私照与长截图）",
+                IsChecked = true,
+                Margin = new Thickness(0, 0, 0, 8)
+            };
+            stkL.Children.Add(_cfgStkAutoCollectChk);
+            stkL.Children.Add(Ui.Columns(
+                BuildSliderField("平时发表情包积极度概率 (0~1)", out _cfgStkProb, out _cfgStkProbLbl),
+                BuildIntSliderField("斗图冷却秒数 (0~300s 防刷屏)", 0, 300, 5, "s", out _cfgStkCooldown, out _cfgStkCooldownLbl),
+                1, 1));
+
+            _cfgStkSendModeCombo = Ui.Combo(0, false, new string[]
+            {
+                "图文混发 + 偶尔单甩纯表情包（推荐 · 最像真人）",
+                "仅单甩纯表情包（不挂在文字后面，斗图感最强）",
+                "仅配在文字回复后面（不单独只发一张图）"
+            });
+            _cfgStkSendModeCombo.SelectedIndex = 0;
+            _cfgStkMaxLibBox = Ui.Input("200", 0);
+            stkL.Children.Add(Ui.Columns(
+                Ui.Field("纯图 / 图文混发风格", _cfgStkSendModeCombo),
+                ProOnly(Ui.Field("图库最大容量", _cfgStkMaxLibBox)),
+                2, 1));
+
+            DockPanel stkImpRow = new DockPanel { Margin = new Thickness(0, 2, 12, 6) };
+            StackPanel stkImpBtns = new StackPanel { Orientation = Orientation.Horizontal };
+            Button btnPickFiles = Ui.SmallBtn("+ 选择图片导入...", null);
+            btnPickFiles.Click += async delegate { await PickAndImportStickerFilesAsync(); };
+            stkImpBtns.Children.Add(btnPickFiles);
+            Button btnImpPath = Ui.SmallBtn("导入路径", null);
+            btnImpPath.Margin = new Thickness(0);
+            btnImpPath.Click += async delegate { await ImportStickerDirectoryPathAsync(); };
+            stkImpBtns.Children.Add(btnImpPath);
+            DockPanel.SetDock(stkImpBtns, Dock.Right);
+            stkImpRow.Children.Add(stkImpBtns);
+            _stkImportPathBox = Ui.Input("", 0);
+            _stkImportPathBox.Margin = new Thickness(0, 0, 8, 0);
+            stkImpRow.Children.Add(_stkImportPathBox);
+            stkL.Children.Add(Ui.Field("手动导入本地表情包图片或文件夹（可选）", stkImpRow));
+
+            _stkStatusText = Ui.Muted("提示：开启 AI 自动偷图后，群里或私聊好玩的动画表情会在空闲时自动识图打标签入库；点右侧表情卡片上的「删」会同时拉黑该图，永远不会再重复偷进来。");
+            _stkStatusText.LineHeight = 19;
+            _stkStatusText.Margin = new Thickness(0, 4, 12, 0);
+            stkL.Children.Add(_stkStatusText);
+
+            StackPanel stkR = new StackPanel();
+            DockPanel stkTopBar = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
+            WrapPanel stkActBtns = Ui.Row();
+            Button btnStkTest = Ui.SmallBtn("★ 发测试表情包到管理员 QQ", "primary");
+            btnStkTest.Click += async delegate { await TestStickerSendAsync(""); };
+            stkActBtns.Children.Add(btnStkTest);
+            Button btnStkRefresh = Ui.SmallBtn("刷新 / 立即审图", null);
+            btnStkRefresh.Margin = new Thickness(0);
+            btnStkRefresh.Click += async delegate { await AuditAndReloadStickersAsync(); };
+            stkActBtns.Children.Add(btnStkRefresh);
+            DockPanel.SetDock(stkActBtns, Dock.Right);
+            stkTopBar.Children.Add(stkActBtns);
+            _stkStatsLbl = Ui.Text("已入库 0 张 · 待审 0 张", 12, FontWeights.Black, "Bd.Primary");
+            _stkStatsLbl.VerticalAlignment = VerticalAlignment.Center;
+            stkTopBar.Children.Add(_stkStatsLbl);
+            stkR.Children.Add(stkTopBar);
+
+            DockPanel stkFilterRow = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
+            Button btnStkFilter = Ui.SmallBtn("筛选", null);
+            btnStkFilter.Margin = new Thickness(6, 0, 0, 0);
+            btnStkFilter.Click += async delegate { await LoadStickerGalleryAsync(); };
+            DockPanel.SetDock(btnStkFilter, Dock.Right);
+            stkFilterRow.Children.Add(btnStkFilter);
+            _stkSearchBox = Ui.Input("", 0);
+            _stkSearchBox.KeyDown += async delegate(object sender, KeyEventArgs ke)
+            {
+                if (ke.Key == Key.Enter) await LoadStickerGalleryAsync();
+            };
+            stkFilterRow.Children.Add(_stkSearchBox);
+            stkR.Children.Add(Ui.Field("按情绪标签或画面关键词筛选（如：得意、急了、问号）", stkFilterRow));
+
+            _stkGalleryWrap = new WrapPanel();
+            ScrollViewer stkScroll = new ScrollViewer
+            {
+                Content = _stkGalleryWrap,
+                MaxHeight = 270,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+            };
+            Border stkWell = Ui.Well(stkScroll);
+            stkWell.Margin = new Thickness(0);
+            stkR.Children.Add(stkWell);
+
+            _cfgStkEnabledChk = new CheckBox { Content = "启用表情包收发与斗图", IsChecked = true, Margin = new Thickness(0) };
+            page.Children.Add(DualCard(
+                "表情包斗图与 AI 自动偷图（自动把好玩的群友表情包审图入库，随时预览删改）",
+                "原生 QQ 动画表情收发引擎 (AI 视觉安全审图偷图 + MD5 零 Token 语义缓存 + 概率/冷却/混发控制)",
+                BandColors.Hhw, Ui.Columns(stkL, stkR, 1.05, 1.15), _cfgStkEnabledChk));
 
             WrapPanel saveRow = Ui.Row();
             saveRow.Margin = new Thickness(0, 0, 0, 20);
@@ -374,6 +490,26 @@ namespace AntigravityQQStudio
             Slider s = new Slider { Minimum = 0, Maximum = 1, SmallChange = 0.05, LargeChange = 0.1, TickFrequency = 0.05, IsSnapToTickEnabled = true };
             TextBlock capturedV = v;
             s.ValueChanged += delegate { capturedV.Text = s.Value.ToString("0.00", CultureInfo.InvariantCulture); };
+            row.Children.Add(s);
+            slider = s;
+            valueLbl = v;
+            return Ui.Field(label, row);
+        }
+
+        private FrameworkElement BuildIntSliderField(string label, double min, double max, double step, string unitSuffix, out Slider slider, out TextBlock valueLbl)
+        {
+            DockPanel row = new DockPanel();
+            TextBlock v = Ui.Text("0" + unitSuffix, 12.5, FontWeights.Black, "Bd.Primary");
+            v.TextWrapping = TextWrapping.NoWrap;
+            Border vb = new Border { CornerRadius = new CornerRadius(ThemeManager.Current.InputRadius), BorderThickness = new Thickness(1), Padding = new Thickness(8, 2, 8, 2), Margin = new Thickness(10, 0, 0, 0), Child = v, VerticalAlignment = VerticalAlignment.Center };
+            vb.SetResourceReference(Border.BackgroundProperty, "Bd.BarTrack");
+            vb.SetResourceReference(Border.BorderBrushProperty, "Bd.CardEdge");
+            DockPanel.SetDock(vb, Dock.Right);
+            row.Children.Add(vb);
+            Slider s = new Slider { Minimum = min, Maximum = max, SmallChange = step, LargeChange = step * 3, TickFrequency = step, IsSnapToTickEnabled = true };
+            TextBlock capturedV = v;
+            string capUnit = unitSuffix ?? "";
+            s.ValueChanged += delegate { capturedV.Text = Math.Round(s.Value).ToString(CultureInfo.InvariantCulture) + capUnit; };
             row.Children.Add(s);
             slider = s;
             valueLbl = v;
@@ -492,6 +628,22 @@ namespace AntigravityQQStudio
                     int langIdx = Array.IndexOf(TtsLangValues, BackendClient.GetStr(gs, "textLang", "zh"));
                     _cfgSovitsLangCombo.SelectedIndex = langIdx >= 0 ? langIdx : 0;
                     SyncTtsProviderVisibility();
+
+                    Dictionary<string, object> stk = BackendClient.GetObj(cfg, "stickers");
+                    if (_cfgStkEnabledChk != null)
+                    {
+                        _cfgStkEnabledChk.IsChecked = BackendClient.GetBool(stk, "enabled", true);
+                        if (_cfgStkAllowFacesChk != null) _cfgStkAllowFacesChk.IsChecked = BackendClient.GetBool(stk, "allowSystemFaces", true);
+                        _cfgStkAutoCollectChk.IsChecked = BackendClient.GetBool(stk, "autoCollect", true);
+                        _cfgStkProb.Value = BackendClient.GetDouble(stk, "replyProbability", 0.28);
+                        _cfgStkProbLbl.Text = _cfgStkProb.Value.ToString("0.00", CultureInfo.InvariantCulture);
+                        _cfgStkCooldown.Value = BackendClient.GetInt(stk, "cooldownSec", 45);
+                        _cfgStkCooldownLbl.Text = Math.Round(_cfgStkCooldown.Value).ToString(CultureInfo.InvariantCulture) + "s";
+                        int smIdx = Array.IndexOf(StickerSendModeValues, BackendClient.GetStr(stk, "sendMode", "mixed"));
+                        _cfgStkSendModeCombo.SelectedIndex = smIdx >= 0 ? smIdx : 0;
+                        _cfgStkMaxLibBox.Text = BackendClient.GetInt(stk, "maxLibrarySize", 200).ToString(CultureInfo.InvariantCulture);
+                        await LoadStickerGalleryAsync();
+                    }
                 }
 
                 // Pick a sensible default chat key on first launch.
@@ -635,6 +787,7 @@ namespace AntigravityQQStudio
                 patch["runtime"] = rt;
                 patch["social"] = social;
                 patch["tts"] = BuildTtsPatchFromUi();
+                patch["stickers"] = BuildStickersPatchFromUi();
 
                 Dictionary<string, object> r = await _client.RequestJsonAsync(_client.GatewayBase, "/api/config", "POST", patch, 6000);
                 if (BackendClient.GetBool(r, "ok", false))
@@ -746,6 +899,293 @@ namespace AntigravityQQStudio
                 _ttsPreviewStatus.Text = "⚠️ 试听异常：" + ex.Message;
                 ShowToast("语音试听失败: " + ex.Message);
             }
+        }
+
+        private Dictionary<string, object> BuildStickersPatchFromUi()
+        {
+            Dictionary<string, object> stk = new Dictionary<string, object>();
+            if (_cfgStkEnabledChk == null) return stk;
+            int smIdx = _cfgStkSendModeCombo != null ? _cfgStkSendModeCombo.SelectedIndex : 0;
+            int maxLib;
+            if (!int.TryParse((_cfgStkMaxLibBox.Text ?? "").Trim(), out maxLib) || maxLib < 20) maxLib = 200;
+            stk["enabled"] = _cfgStkEnabledChk.IsChecked == true;
+            stk["allowSystemFaces"] = _cfgStkAllowFacesChk == null || _cfgStkAllowFacesChk.IsChecked == true;
+            stk["autoCollect"] = _cfgStkAutoCollectChk.IsChecked == true;
+            stk["replyProbability"] = Math.Round(Math.Max(0.0, Math.Min(1.0, _cfgStkProb.Value)), 2);
+            stk["cooldownSec"] = (int)Math.Round(Math.Max(0.0, Math.Min(600.0, _cfgStkCooldown.Value)));
+            stk["sendMode"] = (smIdx >= 0 && smIdx < StickerSendModeValues.Length) ? StickerSendModeValues[smIdx] : "mixed";
+            stk["maxLibrarySize"] = maxLib;
+            return stk;
+        }
+
+        private async Task LoadStickerGalleryAsync()
+        {
+            if (_stkGalleryWrap == null) return;
+            try
+            {
+                string q = _stkSearchBox != null ? (_stkSearchBox.Text ?? "").Trim() : "";
+                string path = "/api/stickers?status=approved&limit=100&query=" + Uri.EscapeDataString(q);
+                Dictionary<string, object> res = await _client.RequestJsonAsync(_client.GatewayBase, path, "GET", null, 6000);
+                if (!BackendClient.GetBool(res, "ok", false)) return;
+
+                Dictionary<string, object> st = BackendClient.GetObj(res, "stats");
+                int approved = BackendClient.GetInt(st, "approved", 0);
+                int blocked = BackendClient.GetInt(st, "blocked", 0);
+                int pending = BackendClient.GetInt(res, "pendingAuditCount", 0);
+                if (_stkStatsLbl != null)
+                {
+                    _stkStatsLbl.Text = string.Format(CultureInfo.InvariantCulture, "已入库 {0} 张 · 待审 {1} 张 · 已拉黑 {2} 张", approved, pending, blocked);
+                }
+
+                _stkGalleryWrap.Children.Clear();
+                ArrayList list = BackendClient.GetList(res, "stickers");
+                if (list.Count == 0)
+                {
+                    TextBlock empty = Ui.Muted("图库暂时还是空的～开启左侧「AI 自动审图偷表情包」后她在聊天里看到好玩的图会自动收进来，也可以点左侧「+ 选择图片导入...」喂给她 ♪");
+                    empty.Margin = new Thickness(6);
+                    empty.LineHeight = 19;
+                    _stkGalleryWrap.Children.Add(empty);
+                    return;
+                }
+
+                for (int i = 0; i < list.Count; i++)
+                {
+                    Dictionary<string, object> it = list[i] as Dictionary<string, object>;
+                    if (it == null) continue;
+                    string md5 = BackendClient.GetStr(it, "md5", "");
+                    if (string.IsNullOrEmpty(md5)) continue;
+                    string caption = BackendClient.GetStr(it, "caption", "");
+                    string tagsText = BackendClient.GetStr(it, "tagsText", "");
+                    string srcChat = BackendClient.GetStr(it, "sourceChat", "");
+                    int usedCnt = BackendClient.GetInt(it, "usedCount", 0);
+
+                    StackPanel cardInner = new StackPanel();
+                    Border imgBox = new Border
+                    {
+                        Height = 86,
+                        CornerRadius = new CornerRadius(6),
+                        Margin = new Thickness(0, 0, 0, 4),
+                        ClipToBounds = true
+                    };
+                    imgBox.SetResourceReference(Border.BackgroundProperty, "Bd.BarTrack");
+                    try
+                    {
+                        string imgUrl = _client.GatewayBase + "/api/stickers/image?md5=" + Uri.EscapeDataString(md5)
+                            + "&token=" + Uri.EscapeDataString(_client.ControlToken ?? "");
+                        BitmapImage bi = new BitmapImage();
+                        bi.BeginInit();
+                        bi.UriSource = new Uri(imgUrl, UriKind.Absolute);
+                        bi.CacheOption = BitmapCacheOption.OnLoad;
+                        bi.DecodePixelWidth = 140;
+                        bi.EndInit();
+                        Image img = new Image
+                        {
+                            Source = bi,
+                            Stretch = Stretch.Uniform,
+                            MaxHeight = 82,
+                            HorizontalAlignment = HorizontalAlignment.Center,
+                            VerticalAlignment = VerticalAlignment.Center
+                        };
+                        imgBox.Child = img;
+                    }
+                    catch { }
+                    cardInner.Children.Add(imgBox);
+
+                    TextBlock capLbl = Ui.Text(string.IsNullOrEmpty(caption) ? ("表情 " + (md5.Length >= 6 ? md5.Substring(0, 6) : md5)) : caption, 11, FontWeights.Bold, "Bd.Text");
+                    capLbl.TextTrimming = TextTrimming.CharacterEllipsis;
+                    capLbl.TextWrapping = TextWrapping.NoWrap;
+                    capLbl.ToolTip = string.IsNullOrEmpty(caption) ? md5 : caption;
+                    cardInner.Children.Add(capLbl);
+
+                    TextBox tagBox = Ui.Input(tagsText, 0);
+                    tagBox.FontSize = 11;
+                    tagBox.Padding = new Thickness(5, 2, 5, 2);
+                    tagBox.Margin = new Thickness(0, 4, 0, 4);
+                    tagBox.ToolTip = "编辑情绪/梗标签（逗号分隔，回车或移开焦点自动保存）";
+                    string capMd5 = md5;
+                    string origTags = tagsText;
+                    TextBox capturedBox = tagBox;
+                    tagBox.LostFocus += async delegate
+                    {
+                        string curVal = (capturedBox.Text ?? "").Trim();
+                        if (curVal != origTags)
+                        {
+                            origTags = curVal;
+                            await UpdateStickerTagsAsync(capMd5, curVal);
+                        }
+                    };
+                    tagBox.KeyDown += async delegate(object s, KeyEventArgs ke)
+                    {
+                        if (ke.Key == Key.Enter)
+                        {
+                            string curVal = (capturedBox.Text ?? "").Trim();
+                            origTags = curVal;
+                            await UpdateStickerTagsAsync(capMd5, curVal);
+                        }
+                    };
+                    cardInner.Children.Add(tagBox);
+
+                    DockPanel botRow = new DockPanel();
+                    StackPanel miniBtns = new StackPanel { Orientation = Orientation.Horizontal };
+                    Button bTest = Ui.SmallBtn("测", null);
+                    bTest.Padding = new Thickness(5, 1, 5, 1);
+                    bTest.FontSize = 10.5;
+                    bTest.ToolTip = "发这张表情包到管理员私聊测试";
+                    bTest.Click += async delegate { await TestStickerSendAsync(capMd5); };
+                    miniBtns.Children.Add(bTest);
+
+                    Button bDel = Ui.SmallBtn("删", "danger");
+                    bDel.Padding = new Thickness(5, 1, 5, 1);
+                    bDel.FontSize = 10.5;
+                    bDel.Margin = new Thickness(0);
+                    bDel.ToolTip = "删除并拉黑（以后不再重复偷入这张图）";
+                    bDel.Click += async delegate { await DeleteStickerItemAsync(capMd5); };
+                    miniBtns.Children.Add(bDel);
+                    DockPanel.SetDock(miniBtns, Dock.Right);
+                    botRow.Children.Add(miniBtns);
+
+                    TextBlock metaLbl = Ui.Muted((srcChat == "local_import" ? "导入" : "偷图") + "·" + usedCnt.ToString(CultureInfo.InvariantCulture) + "次");
+                    metaLbl.FontSize = 10;
+                    metaLbl.VerticalAlignment = VerticalAlignment.Center;
+                    botRow.Children.Add(metaLbl);
+                    cardInner.Children.Add(botRow);
+
+                    Border itemCard = new Border
+                    {
+                        Width = 148,
+                        CornerRadius = new CornerRadius(ThemeManager.Current.InputRadius),
+                        BorderThickness = new Thickness(1),
+                        Padding = new Thickness(6),
+                        Margin = new Thickness(0, 0, 8, 8),
+                        Child = cardInner
+                    };
+                    itemCard.SetResourceReference(Border.BackgroundProperty, "Bd.KeyBg");
+                    itemCard.SetResourceReference(Border.BorderBrushProperty, "Bd.CardEdge");
+                    _stkGalleryWrap.Children.Add(itemCard);
+                }
+            }
+            catch { }
+        }
+
+        private async Task UpdateStickerTagsAsync(string md5, string tags)
+        {
+            try
+            {
+                Dictionary<string, object> body = new Dictionary<string, object>();
+                body["md5"] = md5;
+                body["tags"] = tags;
+                Dictionary<string, object> r = await _client.RequestJsonAsync(_client.GatewayBase, "/api/stickers/update", "POST", body, 5000);
+                if (BackendClient.GetBool(r, "ok", false)) ShowToast("表情包标签已更新 ★");
+            }
+            catch { }
+        }
+
+        private async Task DeleteStickerItemAsync(string md5)
+        {
+            try
+            {
+                Dictionary<string, object> body = new Dictionary<string, object>();
+                body["md5"] = md5;
+                Dictionary<string, object> r = await _client.RequestJsonAsync(_client.GatewayBase, "/api/stickers/delete", "POST", body, 5000);
+                if (BackendClient.GetBool(r, "ok", false))
+                {
+                    ShowToast("已删除并拉黑该表情包（不会再重复偷入）");
+                    await LoadStickerGalleryAsync();
+                }
+            }
+            catch { }
+        }
+
+        private async Task PickAndImportStickerFilesAsync()
+        {
+            try
+            {
+                OpenFileDialog dlg = new OpenFileDialog();
+                dlg.Title = "选择要导入的表情包图片（支持多选 GIF / PNG / JPG / WebP）";
+                dlg.Filter = "表情包图片 (*.gif;*.png;*.jpg;*.jpeg;*.webp)|*.gif;*.png;*.jpg;*.jpeg;*.webp|所有文件 (*.*)|*.*";
+                dlg.Multiselect = true;
+                if (dlg.ShowDialog(this) != true) return;
+
+                int okCount = 0;
+                string[] files = dlg.FileNames;
+                for (int i = 0; i < files.Length; i++)
+                {
+                    Dictionary<string, object> body = new Dictionary<string, object>();
+                    body["path"] = files[i];
+                    Dictionary<string, object> r = await _client.RequestJsonAsync(_client.GatewayBase, "/api/stickers/import", "POST", body, 10000);
+                    if (BackendClient.GetBool(r, "ok", false)) okCount += BackendClient.GetInt(r, "importedCount", 1);
+                }
+                ShowToast("已成功导入 " + okCount.ToString(CultureInfo.InvariantCulture) + " 张表情包 ★");
+                await LoadStickerGalleryAsync();
+            }
+            catch (Exception ex)
+            {
+                ShowToast("导入表情包失败: " + ex.Message);
+            }
+        }
+
+        private async Task ImportStickerDirectoryPathAsync()
+        {
+            string p = _stkImportPathBox != null ? (_stkImportPathBox.Text ?? "").Trim() : "";
+            if (string.IsNullOrEmpty(p)) { ShowToast("请先输入本地表情包文件夹或图片路径（或点「+ 选择图片导入...」）"); return; }
+            try
+            {
+                Dictionary<string, object> body = new Dictionary<string, object>();
+                body["path"] = p;
+                Dictionary<string, object> r = await _client.RequestJsonAsync(_client.GatewayBase, "/api/stickers/import", "POST", body, 15000);
+                if (!BackendClient.GetBool(r, "ok", false))
+                {
+                    ShowToast("导入失败: " + BackendClient.GetStr(r, "error", ""));
+                    return;
+                }
+                int cnt = BackendClient.GetInt(r, "importedCount", 1);
+                _stkImportPathBox.Text = "";
+                ShowToast("已成功导入 " + cnt.ToString(CultureInfo.InvariantCulture) + " 张表情包 ★");
+                await LoadStickerGalleryAsync();
+            }
+            catch (Exception ex)
+            {
+                ShowToast("导入失败: " + ex.Message);
+            }
+        }
+
+        private async Task TestStickerSendAsync(string md5)
+        {
+            if (_stkStatusText != null) _stkStatusText.Text = "正在向管理员私聊发送原生无边框 QQ 动画表情...";
+            try
+            {
+                Dictionary<string, object> body = new Dictionary<string, object>();
+                body["md5"] = md5 ?? "";
+                body["stickersOverride"] = BuildStickersPatchFromUi();
+                Dictionary<string, object> r = await _client.RequestJsonAsync(_client.GatewayBase, "/api/stickers/test", "POST", body, 25000);
+                if (!BackendClient.GetBool(r, "ok", false))
+                {
+                    string err = BackendClient.GetStr(r, "error", "发送失败");
+                    if (_stkStatusText != null) _stkStatusText.Text = "⚠️ " + err;
+                    ShowToast("表情包测试失败: " + err);
+                    return;
+                }
+                string ck = BackendClient.GetStr(r, "sentToChatKey", "管理员私聊");
+                if (_stkStatusText != null) _stkStatusText.Text = "✅ 已向 " + ck + " 发送原生无边框 QQ 动画表情！打开手机/电脑 QQ 即可查看 ♪";
+                ShowToast("已发送测试 QQ 动画表情到管理员私聊 ★");
+                await LoadStickerGalleryAsync();
+            }
+            catch (Exception ex)
+            {
+                if (_stkStatusText != null) _stkStatusText.Text = "⚠️ 测试异常：" + ex.Message;
+                ShowToast("表情包测试失败: " + ex.Message);
+            }
+        }
+
+        private async Task AuditAndReloadStickersAsync()
+        {
+            try
+            {
+                await _client.RequestJsonAsync(_client.GatewayBase, "/api/stickers/audit-now", "POST", new Dictionary<string, object>(), 25000);
+                await LoadStickerGalleryAsync();
+                ShowToast("表情包图库已刷新 ★");
+            }
+            catch { }
         }
     }
 }

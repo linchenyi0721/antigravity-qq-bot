@@ -1,11 +1,24 @@
-// Static HTML skeleton of the Starport Nights × BanG Dream! 16-Bit Pixel RPG Live Studio WebUI.
-// Features Chihaya Anon (千早爱音) 8-frame pixel mascot & 1-click Simple/Detailed (简洁/详细) mode switch.
+// Static HTML skeleton of the Multi-Architecture Antigravity QQ Agent Studio WebUI.
+// Adapts brand header, icons, subtitles, and interactive companion widgets across 5 skins:
+//   - modern-glass / modern-light: pure minimalist workspace (zero anime mascot)
+//   - anime-diary: Sakura Note + animated Sakura Mochi Cat (糯米团子喵)
+//   - cyber-terminal: AGY // QQ-NODE + animated Tactical AI Radar Core (AEGIS-09)
+//   - pixel-stage: Chihaya Anon (千早爱音) 8-frame pixel mascot + Starport × MyGO RPG Stage
 
 import { BAND_COLORS as B, SKIN_CATALOG, TAB_BANDS as T } from './theme.mjs';
 import { pxUri } from './pixel-art.mjs';
 
+const UI_GLYPHS = Object.freeze({
+  overview: '◉', qqlogin: '◈', traces: '◇', memory: '❖', persona: '✦', settings: '⚙', simulator: '▷',
+  refresh: '↻', shield: '✓', mute: '♪', moon: '☾', star: '✦', globe: '↗', pen: '✎',
+  modeSimple: '✦', modePro: '⚙',
+});
+
 function pxImg(key, cls = 'px-ico', idAttr = '') {
-  return `<img${idAttr ? ` id="${idAttr}"` : ''} class="${cls}" src="${pxUri(key)}" alt="" aria-hidden="true" />`;
+  const glyph = UI_GLYPHS[key] || '•';
+  const glyphId = idAttr ? ` id="${idAttr}Glyph"` : '';
+  return `<img${idAttr ? ` id="${idAttr}"` : ''} class="${cls}" src="${pxUri(key)}" alt="" aria-hidden="true" />`
+    + `<i${glyphId} class="ui-glyph" aria-hidden="true">${glyph}</i>`;
 }
 
 function dualLabel(simpleText, proText) {
@@ -38,19 +51,40 @@ export function renderBody(safeDefault) {
 <div class="shell">
   <aside class="sidebar">
     <div class="brand">
-      <div class="brand-top">
+      <div class="brand-top only-modern">
+        <div class="logo"><span style="color:#FFF;font-weight:900;font-size:14.5px;letter-spacing:.02em">AQ</span></div>
+        <div style="min-width:0">
+          <div class="brand-title">Antigravity QQ</div>
+          <div class="brand-sub" id="brandModernSub" style="text-transform:none">Modern Agent Studio</div>
+        </div>
+      </div>
+      <div class="brand-top only-anime">
+        <div class="logo" style="background:#FFE0EC"><span style="color:#FF4D8D;font-weight:900;font-size:18px">✿</span></div>
+        <div style="min-width:0">
+          <div class="brand-title" style="color:var(--primary)">Sakura Note</div>
+          <div class="brand-sub" style="text-transform:none">✿ 软萌猫咪手账屋</div>
+        </div>
+      </div>
+      <div class="brand-top only-cyber">
+        <div class="logo" style="border-color:var(--primary)"><span style="color:var(--primary);font-family:var(--pixel-font);font-weight:900;font-size:14px">&gt;_</span></div>
+        <div style="min-width:0">
+          <div class="brand-title" style="color:var(--primary)">AGY // QQ-NODE</div>
+          <div class="brand-sub">SYS.MATRIX :: ONLINE</div>
+        </div>
+      </div>
+      <div class="brand-top only-pixel">
         <div class="logo"><div class="logo-star"></div></div>
         <div style="min-width:0">
           <div class="brand-title">ANTIGRAVITY <span class="bang">QQ</span></div>
-          <div class="brand-sub">Starport × MyGO Studio</div>
+          <div class="brand-sub">Anon × Starport Studio</div>
         </div>
       </div>
-      <div class="brand-meta">
+      <div class="brand-meta only-pixel">
         <span class="brand-sub">★ KIRA-KIRA STAGE</span>
         <span class="lv-plate" title="LIVE LV.999"></span>
       </div>
     </div>
-    <div class="penlights" aria-hidden="true">
+    <div class="penlights only-pixel" aria-hidden="true">
       <i style="--c:${B.popipa}"></i><i style="--c:${B.hhw}"></i><i style="--c:${B.pasupare}"></i><i style="--c:${B.morfonica}"></i><i style="--c:${B.roselia}"></i>
     </div>
     ${navBtn('overview', 'overview', '运行总览', '总览与实时事件', true)}
@@ -62,13 +96,58 @@ export function renderBody(safeDefault) {
     ${navBtn('simulator', 'simulator', '上下文沙盒调试', '上下文沙盒调试', false, true)}
 
     <div class="side-footer">
-      <div class="mascot-stage" onclick="pokeAnon()" title="千早爱音 (Chihaya Anon) · 点击互动 ♪">
+      <div class="mascot-stage only-pixel" onclick="pokeCompanion()" title="千早爱音 (Chihaya Anon) · 点击互动 ♪">
         <div class="mascot-caption">
           <span class="anon-plate"></span>
           <b>千早爱音 · Gt.</b>
           <span>MyGO!!!!! · 点我互动</span>
         </div>
         <div class="chibi-sprite" aria-hidden="true"></div>
+      </div>
+      <div class="mascot-stage only-anime" onclick="pokeCompanion()" title="糯米团子喵 · 点击摸摸头 ✿">
+        <div class="mascot-caption" style="font-family:var(--font)">
+          <span class="tag pink" style="margin-bottom:3px">✿ SAKURA MOCHI</span>
+          <b>糯米团子喵 · 看板</b>
+          <span>软萌手账 · 点我摸摸头</span>
+        </div>
+        <svg class="mochi-cat-svg" viewBox="0 0 58 56" aria-hidden="true">
+          <ellipse cx="29" cy="51" rx="18" ry="3" fill="rgba(236,95,148,0.22)" />
+          <polygon points="11,22 14,7 25,17" fill="#FFFFFF" stroke="#FF8EB8" stroke-width="2" stroke-linejoin="round" />
+          <polygon points="14,19 15.5,11 22,17" fill="#FFB7D1" />
+          <polygon points="33,17 44,7 47,22" fill="#FFFFFF" stroke="#FF8EB8" stroke-width="2" stroke-linejoin="round" />
+          <polygon points="36,17 42.5,11 44,19" fill="#FFB7D1" />
+          <rect x="7" y="16" width="44" height="33" rx="17" fill="#FFFFFF" stroke="#FF8EB8" stroke-width="2" />
+          <text x="8" y="21" font-size="11" font-weight="900" fill="#FF4D8D">✿</text>
+          <ellipse cx="16" cy="35" rx="3.8" ry="2.2" fill="rgba(255,99,155,0.38)" />
+          <ellipse cx="42" cy="35" rx="3.8" ry="2.2" fill="rgba(255,99,155,0.38)" />
+          <g class="mochi-eyes">
+            <rect x="18.5" y="27.5" width="4.6" height="5.5" rx="2.3" fill="#592A41" />
+            <rect x="35" y="27.5" width="4.6" height="5.5" rx="2.3" fill="#592A41" />
+          </g>
+          <text x="29" y="38" text-anchor="middle" font-size="11" font-weight="800" fill="#D94E82">ω</text>
+          <rect x="15" y="45.5" width="9" height="5.5" rx="2.8" fill="#FFF0F6" stroke="#FF8EB8" stroke-width="1.5" />
+          <rect x="34" y="45.5" width="9" height="5.5" rx="2.8" fill="#FFF0F6" stroke="#FF8EB8" stroke-width="1.5" />
+        </svg>
+      </div>
+      <div class="mascot-stage only-cyber" onclick="pokeCompanion()" title="AEGIS-09 战术核心 · 点击发送神经脉冲">
+        <div class="mascot-caption">
+          <span style="color:var(--info);font-weight:800">[CORE::AEGIS-09]</span>
+          <b style="font-family:var(--pixel-font)">TACTICAL AI CORE</b>
+          <span>RADAR LOCK · 点击脉冲</span>
+        </div>
+        <svg class="cyber-radar-svg" viewBox="0 0 54 54" aria-hidden="true">
+          <circle cx="27" cy="27" r="23.5" fill="#040C14" stroke="#00F0FF" stroke-width="1.5" />
+          <circle cx="27" cy="27" r="14" fill="none" stroke="rgba(0,240,255,0.30)" stroke-width="1" />
+          <line x1="5" y1="27" x2="49" y2="27" stroke="rgba(0,240,255,0.28)" stroke-width="1" />
+          <line x1="27" y1="5" x2="27" y2="49" stroke="rgba(0,240,255,0.28)" stroke-width="1" />
+          <g class="radar-sweep">
+            <polygon points="27,27 27,5 44,12" fill="rgba(0,255,157,0.24)" />
+            <line x1="27" y1="27" x2="27" y2="5" stroke="#00FF9D" stroke-width="1.8" />
+          </g>
+          <circle class="radar-blip" cx="37" cy="17" r="2.3" fill="#00FF9D" />
+          <circle cx="17" cy="36" r="1.8" fill="#00F0FF" opacity="0.78" />
+          <circle cx="27" cy="27" r="2.8" fill="#00F0FF" />
+        </svg>
       </div>
       <div class="pill"><span class="dot" id="dotQq"></span><span id="lblQq">QQ 检测中...</span></div>
       <div class="pill"><span class="dot" id="dotOneBot"></span><span id="lblOneBot">连接检查中...</span></div>
@@ -102,7 +181,7 @@ export function renderBody(safeDefault) {
     <div class="content">
       <!-- TAB: OVERVIEW -->
       <section class="tab active" id="tab-overview" style="--band:${T.overview}">
-        <div class="page-title"><h2>${pxImg('overview')} ${dualLabel('运行总览与最近聊天', '总览与实时事件')}</h2><span class="sub">STAGE MONITOR · LV.999</span></div>
+        <div class="page-title"><h2>${pxImg('overview')} ${dualLabel('运行总览与最近聊天', '总览与实时事件')}</h2><span class="sub only-pixel">STAGE MONITOR · LV.999</span><span class="sub only-cyber">// SYS.TELEMETRY</span></div>
 
         <div class="card pink-frame simple-only" style="--band:${B.popipa}">
           <h3>
@@ -172,7 +251,7 @@ export function renderBody(safeDefault) {
 
       <!-- TAB: QQ LOGIN -->
       <section class="tab" id="tab-qqlogin" style="--band:${T.qqlogin}">
-        <div class="page-title"><h2>${pxImg('qqlogin')} ${dualLabel('QQ 扫码登录与群聊开关', 'QQ 账号与登录')}</h2><span class="sub">BACKSTAGE PASS</span></div>
+        <div class="page-title"><h2>${pxImg('qqlogin')} ${dualLabel('QQ 扫码登录与群聊开关', 'QQ 账号与登录')}</h2><span class="sub only-pixel">BACKSTAGE PASS</span><span class="sub only-cyber">// AUTH.GATEWAY</span></div>
         <div class="grid2">
           <div class="card pink-frame" style="text-align:center;--band:${B.popipa}">
             <h3><span>${dualLabel('手机 QQ 扫码登录', '自研无头 NTQQ 扫码登录')}</span><span class="tag teal" id="ntqqStateTag">检测中...</span></h3>
@@ -206,7 +285,7 @@ export function renderBody(safeDefault) {
 
       <!-- TAB: TRACES (Pro Only) -->
       <section class="tab" id="tab-traces" style="--band:${T.traces}">
-        <div class="page-title"><h2>${pxImg('traces')} 思考过程与上下文</h2><span class="sub">BACKSTAGE TRACES</span></div>
+        <div class="page-title"><h2>${pxImg('traces')} 思考过程与上下文</h2><span class="sub only-pixel">BACKSTAGE TRACES</span><span class="sub only-cyber">// NEURAL.TRACES</span></div>
         <div class="row" style="margin-bottom:12px">
           <select id="traceKindFilter" style="width:185px" onchange="loadTraces()">
             <option value="">全部回合 (聊天+整理)</option>
@@ -227,7 +306,7 @@ export function renderBody(safeDefault) {
 
       <!-- TAB: MEMORY -->
       <section class="tab" id="tab-memory" style="--band:${T.memory}">
-        <div class="page-title"><h2>${pxImg('memory')} ${dualLabel('记忆与群友好感度', '四层记忆管理')}</h2><span class="sub">MEMORY CARTRIDGE</span></div>
+        <div class="page-title"><h2>${pxImg('memory')} ${dualLabel('记忆与群友好感度', '四层记忆管理')}</h2><span class="sub only-pixel">MEMORY CARTRIDGE</span><span class="sub only-cyber">// MEM.MATRIX</span></div>
         <div class="subtabs" id="memSubtabs" style="--band:${T.memory}">
           <button class="subtab active" data-mem="core" onclick="memSubTab('core')">★ ${dualLabel('群印象笔记', '核心记忆')}</button>
           <button class="subtab" data-mem="facts" onclick="memSubTab('facts')">◆ ${dualLabel('记住的事', '双时态事实')}</button>
@@ -332,7 +411,7 @@ export function renderBody(safeDefault) {
 
       <!-- TAB: PERSONA -->
       <section class="tab" id="tab-persona" style="--band:${T.persona}">
-        <div class="page-title"><h2>${pxImg('persona')} ${dualLabel('人设与说话性格', '人格设定工作室')}</h2><span class="sub">CHARACTER SHEET</span></div>
+        <div class="page-title"><h2>${pxImg('persona')} ${dualLabel('人设与说话性格', '人格设定工作室')}</h2><span class="sub only-pixel">CHARACTER SHEET</span><span class="sub only-cyber">// PERSONA.CORE</span></div>
         <div class="preset-bar simple-only" style="margin-top:0;margin-bottom:14px">
           <span class="muted" style="font-weight:800">不知道怎么写？一键套用性格模板再改改名字即可：</span>
           <button class="btn sec sm" onclick="applyPersonaPreset('anon')">♪ 元气女高吉他手 (爱音风)</button>
@@ -358,9 +437,9 @@ export function renderBody(safeDefault) {
 
       <!-- TAB: SETTINGS -->
       <section class="tab" id="tab-settings" style="--band:${T.settings}">
-        <div class="page-title"><h2>${pxImg('settings')} ${dualLabel('常用设置（皮肤、管理员、群名单与说话频率）', 'QQ 与系统配置')}</h2><span class="sub">MIXING CONSOLE</span></div>
+        <div class="page-title"><h2>${pxImg('settings')} ${dualLabel('常用设置（皮肤、管理员、群名单与说话频率）', 'QQ 与系统配置')}</h2><span class="sub only-pixel">MIXING CONSOLE</span><span class="sub only-cyber">// NODE.CONFIG</span></div>
         <div class="card" style="--band:${B.mujica}">
-          <h3><span>🎨 界面视觉皮肤切换（4 大独立 UI 风格：圆角毛玻璃 / 二次元手账 / 赛博终端 / 像素舞台）</span></h3>
+          <h3><span>🎨 界面主题与看板挂件切换（纯净无小人 / 软萌团子喵 / 赛博战术雷达 / 千早爱音像素舞台）</span></h3>
           <div class="skin-bar" id="skinSwatchBar">
             ${SKIN_CATALOG.map((s) => `<button type="button" class="skin-pill" data-skin-id="${s.id}" onclick="applySkin('${s.id}')" style="flex-direction:column;align-items:flex-start;gap:3px;padding:8px 13px"><span class="row" style="gap:7px"><span class="skin-dot" style="background:${s.swatch}"></span><strong>${s.label}</strong></span><span class="muted" style="font-size:11px">${s.summary}</span></button>`).join('')}
           </div>
@@ -480,7 +559,7 @@ export function renderBody(safeDefault) {
 
         <div class="card pink-frame" style="--band:${B.pasupare}">
           <h3>
-            <span>${dualLabel('QQ 语音条发送与少女音色（对她说「发个语音 / 说句话听听」即可触发）', 'TTS 原生 QQ 语音条引擎 (微软神经网络少女音 + GPT-SoVITS 爱音原声克隆接口)')}</span>
+            <span>${dualLabel('QQ 语音条发送与少女音色（对她说「发个语音 / 说句话听听」即可触发）', 'TTS 原生 QQ 语音条引擎 (微软神经网络少女音 + GPT-SoVITS 本地原声克隆)')}</span>
             <span>${sw('cfgTtsEnabled', '启用发送 QQ 语音条')}</span>
           </h3>
           <div class="grid2">
@@ -497,7 +576,7 @@ export function renderBody(safeDefault) {
                   <label class="muted">语音合成引擎</label>
                   <select id="cfgTtsProvider" class="mt8" onchange="syncTtsProviderUi()">
                     <option value="edge-neural">内置微软神经网络少女音（免配置开箱即用）</option>
-                    <option value="gpt-sovits">GPT-SoVITS 原声克隆（接入千早爱音语音模型）</option>
+                    <option value="gpt-sovits">GPT-SoVITS 本地原声克隆（接入任意角色语音模型）</option>
                     <option value="windows-sapi">本地系统离线语音 (Windows SAPI)</option>
                   </select>
                 </div>
@@ -522,22 +601,76 @@ export function renderBody(safeDefault) {
                     <select id="cfgSovitsLang" class="mt8"><option value="zh">中文 (zh)</option><option value="ja">日语 (ja)</option><option value="auto">自动 (auto)</option></select>
                   </div>
                 </div>
-                <label class="muted mt12" style="display:block">参考音频路径 (.wav，可选，填爱音 3~10 秒干声路径即可零样本克隆)</label>
-                <input id="cfgSovitsRef" class="mt8" placeholder="例如: D:\VoiceModels\anon_ref.wav（若服务端已设默认角色可留空）" />
+                <label class="muted mt12" style="display:block">参考音频路径 (.wav，可选，填角色 3~10 秒干声路径即可零样本克隆)</label>
+                <input id="cfgSovitsRef" class="mt8" placeholder="例如: D:\VoiceModels\ref_voice.wav（若服务端已设默认角色可留空）" />
                 <label class="muted mt12" style="display:block">参考音频对应台词 (可选)</label>
-                <input id="cfgSovitsPrompt" class="mt8" placeholder="参考音频里爱音说的那句话" />
+                <input id="cfgSovitsPrompt" class="mt8" placeholder="参考音频里说的那句话" />
                 <div class="mt8 pro-only">${sw('cfgTtsFallback', 'GPT-SoVITS 未启动时自动回退微软少女音（防止发不出消息）')}</div>
               </div>
             </div>
 
             <div>
               <label class="muted">快速试听 &amp; 一键发测试语音条</label>
-              <input id="ttsPreviewText" class="mt8" value="你好呀！我是千早爱音，今天也要一起开心聊天哦！" placeholder="输入一句想让她读出来的台词..." />
+              <input id="ttsPreviewText" class="mt8" value="你好呀！今天也要一起开心聊天哦！" placeholder="输入一句想让她读出来的台词..." />
               <div class="row mt12">
                 <button type="button" class="btn peri" onclick="previewTtsAudio(false)">▶ 本机试听音色</button>
                 <button type="button" class="btn sec" onclick="previewTtsAudio(true)">★ 发测试语音到管理员 QQ</button>
               </div>
               <div class="muted mt12" id="ttsPreviewStatus" style="line-height:1.65">提示：在群里或私聊对她说「发个语音」「说句话听听」「唱一句」，她就会用真实 QQ 语音条回复你（不是传音频文件，是点开直接听的原生声波语音条 ♪）。</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" style="--band:${B.hhw}">
+          <h3>
+            <span>${dualLabel('表情包斗图与 AI 自动偷图（自动把好玩的群友表情包审图入库，随时删改）', '原生 QQ 动画表情收发引擎 (AI 视觉安全审图偷图 + MD5 零 Token 语义缓存 + 概率/冷却控制)')}</span>
+            <span>${sw('cfgStkEnabled', '启用表情包收发与斗图')}</span>
+          </h3>
+          <div class="grid2">
+            <div>
+              <div>${sw('cfgStkAllowFaces', '允许发送 QQ 自带表情（系统小黄豆，如斜眼笑 / 汪汪；关闭后绝不发小黄豆）')}</div>
+              <div>${sw('cfgStkAutoCollect', '启用 AI 自动审图偷表情包（自动过滤涉黄/引战/二维码/真人隐私照与长截图）')}</div>
+              <div class="row mt12">
+                ${range('cfgStkProb', '平时发表情包积极度概率 (0 ~ 1，对方斗图时自动加成)', 0, 1, 0.05)}
+                ${range('cfgStkCooldown', '同一窗口斗图冷却秒数 (0 ~ 300s 防连环刷图)', 0, 300, 5)}
+              </div>
+              <div class="row mt12">
+                <div style="flex:2;min-width:220px">
+                  <label class="muted">纯图 / 图文混发风格</label>
+                  <select id="cfgStkSendMode" class="mt8">
+                    <option value="mixed">图文混发 + 偶尔单甩纯表情包（推荐 · 最像真人）</option>
+                    <option value="pure_only">仅单甩纯表情包（不挂在文字后面，斗图感最强）</option>
+                    <option value="with_text">仅配在文字回复后面（不单独只发一张图）</option>
+                  </select>
+                </div>
+                <div class="pro-only" style="flex:1;min-width:130px">
+                  <label class="muted">图库最大容量</label>
+                  <input id="cfgStkMaxLib" type="number" min="20" max="1000" class="mt8" />
+                </div>
+              </div>
+              <div class="row mt12">
+                <input id="stkImportPath" placeholder="可选：粘贴本地表情包文件夹或图片路径一键导入..." style="flex:1;min-width:200px" />
+                <button type="button" class="btn sec sm" onclick="importStickersByPath()">导入本地路径</button>
+              </div>
+              <div class="muted mt8" id="stkStatusHint" style="line-height:1.6">提示：开启 AI 自动偷图后，群里或私聊出现好玩的动画表情会在空闲时自动识图打标签入库；点右侧「删并拉黑」后永远不会再重复偷同一张图。</div>
+            </div>
+
+            <div>
+              <div class="row" style="justify-content:space-between;align-items:center">
+                <span class="muted" id="stkStatsSummary" style="font-weight:800">正在加载表情包图库...</span>
+                <span class="row">
+                  <input type="file" id="stkUploadInput" accept=".gif,.png,.jpg,.jpeg,.webp" multiple style="display:none" onchange="uploadStickerFiles(this)" />
+                  <button type="button" class="btn sec sm" onclick="document.getElementById('stkUploadInput').click()">+ 上传表情包</button>
+                  <button type="button" class="btn peri sm" onclick="testStickerToOwner('')">★ 发测试表情包到管理员 QQ</button>
+                  <button type="button" class="btn sec sm" onclick="auditAndReloadStickers()">刷新图库</button>
+                </span>
+              </div>
+              <div class="row mt8">
+                <input id="stkSearchInput" placeholder="按情绪标签或画面关键词筛选（如：得意、急了、问号）..." style="flex:1" oninput="loadStickerGallery()" />
+              </div>
+              <div id="stkGalleryBox" class="mt8" style="max-height:290px;overflow:auto;display:grid;grid-template-columns:repeat(auto-fill,minmax(155px,1fr));gap:8px;padding:4px">
+                <div class="muted">暂无已收集的表情包</div>
+              </div>
             </div>
           </div>
         </div>
@@ -550,7 +683,7 @@ export function renderBody(safeDefault) {
 
       <!-- TAB: SIMULATOR (Pro Only) -->
       <section class="tab" id="tab-simulator" style="--band:${T.simulator}">
-        <div class="page-title"><h2>${pxImg('simulator')} 上下文沙盒调试</h2><span class="sub">REHEARSAL ROOM</span></div>
+        <div class="page-title"><h2>${pxImg('simulator')} 上下文沙盒调试</h2><span class="sub only-pixel">REHEARSAL ROOM</span><span class="sub only-cyber">// CTX.SANDBOX</span></div>
         <div class="card" style="--band:${B.mygo}">
           <h3><span>上下文装配预览 &amp; 记忆沙盒（0 Token 预览真实发给模型的 Prompt）</span></h3>
           <div class="row">

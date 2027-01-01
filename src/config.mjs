@@ -165,6 +165,21 @@ export const DEFAULT_CONFIG = Object.freeze({
       voice: 'alloy',
     },
   },
+  stickers: {
+    enabled: true,
+    // 是否允许发送 QQ 自带系统小黄豆表情（如 [表情:斜眼笑]、[表情:汪汪]；关闭后仅剥离出站小黄豆，不影响接收识别与动画表情包）
+    allowSystemFaces: true,
+    // AI 自动审图偷表情包（群聊/私聊出现好玩的动画表情时自动识图筛查打标签入库）
+    autoCollect: true,
+    minSeenToCollect: 1,
+    // 平时聊天发表情包的积极度概率 (0 ~ 1)
+    replyProbability: 0.28,
+    // 同一会话发表情包的冷却秒数（防连环刷图）
+    cooldownSec: 45,
+    // 'mixed': 图文混发 + 偶尔单甩纯表情包 | 'pure_only': 仅单甩纯表情包 | 'with_text': 仅配在文字回复后发送
+    sendMode: 'mixed',
+    maxLibrarySize: 200,
+  },
   personaPath: 'persona.md',
 });
 

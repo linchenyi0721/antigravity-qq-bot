@@ -72,11 +72,11 @@ function clientMain() {
 
   // ---------------- Multi-Architecture Skin Engine & Simple/Detailed (简洁/详细) UI mode ----------------
   const SKINS = {
-    'modern-glass': { label: '✦ 现代极简毛玻璃 (深色圆角)', mode: 'dark' },
-    'anime-diary': { label: '🌸 二次元清新圆润手账 (胶囊贴纸)', mode: 'light' },
-    'cyber-terminal': { label: '⚡ 赛博机甲极客终端 (霓虹网格)', mode: 'dark' },
-    'pixel-stage': { label: '👾 16-Bit 像素星港舞台 (复古RPG)', mode: 'dark' },
-    'modern-light': { label: '☀ 现代极简云白 (护眼浅色)', mode: 'light' },
+    'modern-glass': { label: '✦ 现代极简毛玻璃 (深色纯净)', mode: 'dark', title: 'Antigravity QQ Agent · Modern Studio' },
+    'anime-diary': { label: '🌸 软萌猫咪手账 (粉白贴纸)', mode: 'light', title: 'Antigravity QQ Agent · 软萌猫咪手账屋' },
+    'cyber-terminal': { label: '⚡ 赛博机甲终端 (战术雷达)', mode: 'dark', title: 'AGY // QQ-NODE :: TACTICAL TERMINAL' },
+    'pixel-stage': { label: '🎸 千早爱音 · 像素星港舞台 (MyGO专属)', mode: 'dark', title: 'Antigravity QQ Agent · 千早爱音 Starport Studio' },
+    'modern-light': { label: '☀ 现代极简云白 (护眼纯净)', mode: 'light', title: 'Antigravity QQ Agent · Modern Studio' },
   };
   const SKIN_ORDER = Object.keys(SKINS);
   function normalizeSkin(raw) {
@@ -93,6 +93,16 @@ function clientMain() {
     const meta = SKINS[id];
     document.documentElement.setAttribute('data-skin', id);
     document.documentElement.setAttribute('data-theme', meta.mode);
+    document.title = meta.title;
+    const modSub = $('brandModernSub');
+    if (modSub) modSub.textContent = id === 'modern-light' ? 'Cloud Workspace' : 'Modern Agent Studio';
+    const ttsSample = $('ttsPreviewText');
+    if (ttsSample) {
+      const genericSample = '你好呀！今天也要一起开心聊天哦！';
+      const anonSample = '你好呀！我是千早爱音，今天也要一起开心聊天哦！';
+      if (id === 'pixel-stage' && ttsSample.value === genericSample) ttsSample.value = anonSample;
+      else if (id !== 'pixel-stage' && ttsSample.value === anonSample) ttsSample.value = genericSample;
+    }
     const sel = $('skinSelect');
     if (sel) sel.value = id;
     document.querySelectorAll('[data-skin-id]').forEach((el) => el.classList.toggle('active', el.dataset.skinId === id));
@@ -100,7 +110,7 @@ function clientMain() {
       localStorage.setItem('bdSkin', id);
       localStorage.setItem('bdTheme', meta.mode);
     } catch {}
-    if (!silent) toast('🎨 皮肤已切换为：' + meta.label);
+    if (!silent) toast('🎨 主题已切换为：' + meta.label);
     return id;
   }
   function cycleTheme() {
@@ -111,8 +121,8 @@ function clientMain() {
   function initTheme() {
     const qs = new URLSearchParams(location.search);
     const fromUrl = qs.get('skin') || qs.get('theme');
-    let saved = 'anon-starport';
-    try { saved = localStorage.getItem('bdSkin') || localStorage.getItem('bdTheme') || 'anon-starport'; } catch {}
+    let saved = 'modern-glass';
+    try { saved = localStorage.getItem('bdSkin') || localStorage.getItem('bdTheme') || 'modern-glass'; } catch {}
     applySkin(fromUrl || saved, true);
   }
 
@@ -121,8 +131,10 @@ function clientMain() {
     document.documentElement.setAttribute('data-ui-mode', m);
     const lbl = $('lblUiMode');
     const ico = $('icoUiMode');
+    const gl = $('icoUiModeGlyph');
     if (lbl) lbl.textContent = m === 'simple' ? '简洁模式' : '详细模式';
     if (ico && typeof PX_MODE_ICONS === 'object') ico.src = m === 'simple' ? PX_MODE_ICONS.simple : PX_MODE_ICONS.pro;
+    if (gl) gl.textContent = m === 'simple' ? '✦' : '⚙';
     const btn = $('btnUiMode');
     if (btn) btn.title = m === 'simple'
       ? '当前：简洁模式（仅展示日常核心功能，点击一键切换到详细开发者模式）'
@@ -149,7 +161,7 @@ function clientMain() {
     applyUiMode(fromUrl || saved);
   }
 
-  // ---------------- Chihaya Anon (千早爱音) interactive pixel mascot ----------------
+  // ---------------- Theme-linked interactive companions ----------------
   const ANON_LINES = [
     '★ ANON TOKYO 运营中！今天也是 MyGO!!!!! 的 C 位吉他手千早爱音 ♪',
     '正在演奏《迷星叫》♪ 我的浅薄荷绿 ESP ULTRATONE Anon 超帅吧 ☆',
@@ -157,11 +169,26 @@ function clientMain() {
     '扫码登录再把群加进白名单，在群里 @我 就能随时聊天、看图、听语音啦 ♪',
     '有什么问题尽管交给爱音酱吧 ♪'
   ];
+  const DIARY_LINES = [
+    '喵呜～今天的手账页也贴好可爱贴纸啦 ✿',
+    '咕噜咕噜…摸摸头好舒服喵 ♡',
+    '右上角可以一键切换「简洁模式 / 详细模式」哦 ✿',
+    '群里有新消息的时候，团子喵会乖乖帮你盯着哒 ♡'
+  ];
+  const CYBER_LINES = [
+    '[SYS.PING] 本地神经链路延迟 < 1ms · 战术矩阵全绿',
+    '[RADAR] 正在监听 OneBot 逆向信道与四层认知记忆库...',
+    '[HUD] 右上角可一键切换 SIMPLE / PRO 战术遥测视图',
+    '[CORE] 零云端签名依赖 · 本地 NTQQ 内核直连稳定运行中'
+  ];
   let anonIdx = 0;
-  function pokeAnon() {
-    toast(ANON_LINES[anonIdx % ANON_LINES.length]);
+  function pokeCompanion() {
+    const skin = normalizeSkin(document.documentElement.getAttribute('data-skin'));
+    const pool = skin === 'anime-diary' ? DIARY_LINES : (skin === 'cyber-terminal' ? CYBER_LINES : ANON_LINES);
+    toast(pool[anonIdx % pool.length]);
     anonIdx++;
   }
+  const pokeAnon = pokeCompanion;
 
   // ---------------- custom confirm modal ----------------
   function bdConfirm(message, title = '确认操作', okText = '确定') {
@@ -921,6 +948,20 @@ function clientMain() {
     $('cfgSovitsPrompt').value = gs.promptText || '';
     $('cfgSovitsLang').value = gs.textLang || 'zh';
     syncTtsProviderUi();
+
+    const stk = c.stickers || {};
+    if ($('cfgStkEnabled')) {
+      $('cfgStkEnabled').checked = stk.enabled !== false;
+      if ($('cfgStkAllowFaces')) $('cfgStkAllowFaces').checked = stk.allowSystemFaces !== false;
+      $('cfgStkAutoCollect').checked = stk.autoCollect !== false;
+      $('cfgStkProb').value = stk.replyProbability ?? 0.28;
+      $('cfgStkCooldown').value = stk.cooldownSec ?? 45;
+      $('cfgStkSendMode').value = stk.sendMode || 'mixed';
+      $('cfgStkMaxLib').value = stk.maxLibrarySize ?? 200;
+      syncRange('cfgStkProb');
+      syncRange('cfgStkCooldown');
+      loadStickerGallery();
+    }
     refreshCuaHealth();
   }
   function syncTtsProviderUi() {
@@ -945,6 +986,116 @@ function clientMain() {
         textLang: $('cfgSovitsLang').value,
       },
     };
+  }
+  function collectStickersPatch() {
+    if (!$('cfgStkEnabled')) return undefined;
+    return {
+      enabled: $('cfgStkEnabled').checked,
+      allowSystemFaces: $('cfgStkAllowFaces') ? $('cfgStkAllowFaces').checked : true,
+      autoCollect: $('cfgStkAutoCollect').checked,
+      replyProbability: Number($('cfgStkProb').value),
+      cooldownSec: Math.max(0, Number($('cfgStkCooldown').value) || 0),
+      sendMode: $('cfgStkSendMode').value || 'mixed',
+      maxLibrarySize: Math.max(20, Number($('cfgStkMaxLib').value) || 200),
+    };
+  }
+  async function loadStickerGallery() {
+    const box = $('stkGalleryBox');
+    if (!box) return;
+    const q = ($('stkSearchInput') && $('stkSearchInput').value.trim()) || '';
+    const r = await api('/api/stickers?status=approved&limit=120&query=' + encodeURIComponent(q));
+    if (!r || !r.ok) return;
+    const st = r.stats || {};
+    if ($('stkStatsSummary')) {
+      $('stkStatsSummary').textContent = '已入库 ' + (st.approved || 0) + ' 张 · 待审 ' + (r.pendingAuditCount || 0) + ' 张 · 已拉黑 ' + (st.blocked || 0) + ' 张';
+    }
+    const list = r.stickers || [];
+    if (list.length === 0) {
+      box.innerHTML = '<div class="muted" style="grid-column:1/-1;padding:10px">图库暂时还是空的～开启左侧「AI 自动审图偷表情包」后她在聊天里看到好玩的图会自动收进来，也可以点右上角「+ 上传表情包」直接喂给她 ♪</div>';
+      return;
+    }
+    box.innerHTML = list.map((it) => {
+      const imgUrl = '/api/stickers/image?md5=' + encodeURIComponent(it.md5) + '&token=' + encodeURIComponent(token);
+      const tagStr = (it.tags || []).join(',');
+      const srcLabel = it.sourceChat === 'local_import' ? '本地导入' : 'AI偷图';
+      return '<div style="border:1px solid var(--edge,rgba(255,255,255,0.14));border-radius:10px;padding:7px;background:rgba(0,0,0,0.14);display:flex;flex-direction:column;gap:5px">'
+        + '<div style="height:92px;display:flex;align-items:center;justify-content:center;background:rgba(255,255,255,0.04);border-radius:7px;overflow:hidden">'
+        + '<img src="' + esc(imgUrl) + '" style="max-width:100%;max-height:88px;object-fit:contain" loading="lazy" /></div>'
+        + '<div style="font-size:11.5px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="' + esc(it.caption || it.md5) + '">' + esc(it.caption || ('表情 ' + it.md5.slice(0, 6))) + '</div>'
+        + '<input value="' + esc(tagStr) + '" placeholder="标签(逗号隔开)" style="font-size:11px;padding:3px 6px" data-stk-tag="' + esc(it.md5) + '" onchange="saveStickerTagInput(this)" />'
+        + '<div class="row" style="justify-content:space-between;font-size:10.5px">'
+        + '<span class="muted">' + esc(srcLabel) + ' · 用' + (it.usedCount || 0) + '次</span>'
+        + '<span class="row" style="gap:4px">'
+        + '<button type="button" class="btn sec sm" style="padding:2px 6px;font-size:10.5px" data-act="stk-test" data-id="' + esc(it.md5) + '">发测试</button>'
+        + '<button type="button" class="btn danger sm" style="padding:2px 6px;font-size:10.5px" data-act="stk-del" data-id="' + esc(it.md5) + '">删</button>'
+        + '</span></div></div>';
+    }).join('');
+  }
+  async function saveStickerTagInput(inp) {
+    const md5 = inp && inp.getAttribute('data-stk-tag');
+    if (!md5) return;
+    const r = await api('/api/stickers/update', { method: 'POST', body: JSON.stringify({ md5, tags: inp.value }) });
+    toast(r && r.ok ? '已更新表情包标签 ★' : '更新标签失败');
+  }
+  async function deleteStickerItem(md5) {
+    const r = await api('/api/stickers/delete', { method: 'POST', body: JSON.stringify({ md5 }) });
+    if (r && r.ok) {
+      toast('已删除并拉黑该表情包（不会再重复偷入）');
+      loadStickerGallery();
+    }
+  }
+  async function testStickerToOwner(md5) {
+    const stEl = $('stkStatusHint');
+    if (stEl) stEl.textContent = '正在向管理员私聊发送测试 QQ 动画表情...';
+    const r = await api('/api/stickers/test', {
+      method: 'POST',
+      body: JSON.stringify({ md5: md5 || '', stickersOverride: collectStickersPatch() }),
+    });
+    if (!r || !r.ok) {
+      const msg = (r && r.error) || '发送失败';
+      if (stEl) stEl.textContent = '⚠️ ' + msg;
+      toast('表情包测试失败: ' + msg);
+      return;
+    }
+    if (stEl) stEl.textContent = '✅ 已向管理员私聊 (' + r.sentToChatKey + ') 发送原生无边框 QQ 动画表情！';
+    toast('已发送测试表情包到管理员私聊 ★');
+    loadStickerGallery();
+  }
+  async function importStickersByPath() {
+    const p = ($('stkImportPath') && $('stkImportPath').value.trim()) || '';
+    if (!p) return toast('请先填写本地表情包文件夹或图片路径 ♪');
+    const r = await api('/api/stickers/import', { method: 'POST', body: JSON.stringify({ path: p }) });
+    if (!r || !r.ok) return toast('导入失败: ' + ((r && r.error) || ''));
+    toast('成功导入 ' + (r.importedCount || 1) + ' 张表情包 ★');
+    $('stkImportPath').value = '';
+    loadStickerGallery();
+  }
+  async function uploadStickerFiles(inputEl) {
+    const files = Array.from((inputEl && inputEl.files) || []);
+    if (files.length === 0) return;
+    let okCount = 0;
+    for (const f of files.slice(0, 40)) {
+      const b64 = await new Promise((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => resolve('');
+        reader.readAsDataURL(f);
+      });
+      if (!b64) continue;
+      const r = await api('/api/stickers/import', {
+        method: 'POST',
+        body: JSON.stringify({ base64: b64, fileName: f.name }),
+      });
+      if (r && r.ok) okCount += 1;
+    }
+    inputEl.value = '';
+    toast('已上传入库 ' + okCount + ' 张表情包 ★');
+    loadStickerGallery();
+  }
+  async function auditAndReloadStickers() {
+    await api('/api/stickers/audit-now', { method: 'POST', body: '{}' });
+    await loadStickerGallery();
+    toast('表情包图库已刷新 ★');
   }
   let activePreviewAudio = null;
   async function previewTtsAudio(sendToOwner) {
@@ -1012,6 +1163,7 @@ function clientMain() {
         },
       },
       tts: collectTtsPatch(),
+      stickers: collectStickersPatch(),
     };
     const r = await api('/api/config', { method: 'POST', body: JSON.stringify(patch) });
     toast(r.ok ? '配置已保存并热生效 ★' : '保存失败: ' + r.error);
@@ -1040,7 +1192,7 @@ function clientMain() {
   // ---------------- live feed / SSE ----------------
   const EVT_COLOR = {
     message_in: BAND.popipa, message_out: BAND.pasupare, send: BAND.pasupare, turn_start: BAND.morfonica,
-    turn_done: BAND.pasupare, consolidate_done: BAND.hhw, episodes_swept: BAND.morfonica, selfcheck: BAND.ras, error: BAND.afterglow, warn: BAND.hhw,
+    turn_done: BAND.pasupare, consolidate_done: BAND.hhw, sticker_collected: BAND.hhw, episodes_swept: BAND.morfonica, selfcheck: BAND.ras, error: BAND.afterglow, warn: BAND.hhw,
   };
   function feedRowHtml(ev) {
     const c = EVT_COLOR[ev.type] || (String(ev.type || '').includes('error') ? BAND.afterglow : BAND.roselia);
@@ -1061,6 +1213,7 @@ function clientMain() {
           const evt = JSON.parse(e.data);
           appendFeed(evt);
           if (evt.type === 'turn_done' || evt.type === 'message_in') refreshAll();
+          if (evt.type === 'sticker_collected' && isTabActive('settings')) loadStickerGallery();
         } catch {}
       };
     } catch {}
@@ -1096,6 +1249,8 @@ function clientMain() {
     else if (act === 'forget') forgetFact(el.dataset.id);
     else if (act === 'aff') adjustAffinity(el.dataset.id, Number(el.dataset.delta));
     else if (act === 'slang-del') deleteSlangItem(el.dataset.term);
+    else if (act === 'stk-del') deleteStickerItem(el.dataset.id);
+    else if (act === 'stk-test') testStickerToOwner(el.dataset.id);
     else if (act === 'card-save') saveMemberCard(el.dataset.id, el.dataset.name);
     else if (act === 'persona-restore') restorePersona(el.dataset.name);
   });
@@ -1105,12 +1260,14 @@ function clientMain() {
 
   // expose handlers used by inline attributes
   Object.assign(window, {
-    switchTab, memSubTab, applySkin, cycleTheme, toggleUiMode, pokeAnon, applyPersonaPreset, setTalkPreset,
+    switchTab, memSubTab, applySkin, cycleTheme, toggleUiMode, pokeCompanion, pokeAnon, applyPersonaPreset, setTalkPreset,
     refreshAll, runSelfCheckNow, sweepEpisodesNow, toggleGlobalMute, runConsolidate, clearFeed,
     ntqqGetQr, ntqqRefresh, ntqqRefreshGroups, setAllGroupsSpeak, renderSettingsSpeakCheckboxes, draftSelectAllSpeak,
     loadTraces, loadMemoryTab, saveCore, toggleAddFact, submitNewFact,
     saveAffinityForm, submitSlang, doRecall, updatePersonaMetrics, loadPersonaTab, savePersona, refreshCuaHealth,
-    saveSettings, syncRange, syncTtsProviderUi, previewTtsAudio, simPreview,
+    saveSettings, syncRange, syncTtsProviderUi, previewTtsAudio,
+    loadStickerGallery, saveStickerTagInput, importStickersByPath, uploadStickerFiles, auditAndReloadStickers, testStickerToOwner,
+    simPreview,
   });
 
   initTheme();

@@ -1,4 +1,4 @@
-// BanG Dream! "Kira Kira Doki Doki" Live Studio — Antigravity QQ-Agent Management WebUI.
+// Antigravity QQ-Agent Multi-Architecture Management Studio WebUI.
 // Zero build step, zero npm deps, zero CDN: server-side ESM assembles one self-contained
 // HTML page from src/gateway/webui/{theme,markup,client}.mjs.
 
@@ -14,12 +14,12 @@ function resolveDefaultChatKey(input) {
 export function renderManagementWebUi(defaultChatKey = 'group:123456789') {
   const safeDefault = resolveDefaultChatKey(defaultChatKey).replace(/[<>"'&]/g, '');
   return `<!doctype html>
-<html lang="zh-CN" data-theme="dark" data-ui-mode="simple">
+<html lang="zh-CN" data-skin="modern-glass" data-theme="dark" data-ui-mode="simple">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <meta name="color-scheme" content="light dark" />
-<title>Antigravity QQ Agent · Live Studio</title>
+<title>Antigravity QQ Agent · Modern Studio</title>
 <style>${renderStyles()}</style>
 </head>
 <body>

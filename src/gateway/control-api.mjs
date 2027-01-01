@@ -1,6 +1,8 @@
+import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -460,8 +462,9 @@ export class ControlApiServer {
 
         if (req.method === 'POST' && url.pathname === '/api/mcp/send') {
           const body = JSON.parse((await readBody(req)) || '{}');
-          // Strip internal _forceVoice flag on external HTTP requests so only internal testTtsVoice can force it
+          // Strip internal force flags on external HTTP requests
           delete body._forceVoice;
+          delete body._forceSticker;
           const out = await this.gateway.handleMcpSend(body);
           return sendJson(res, out.ok ? 200 : 400, out);
         }
@@ -470,6 +473,118 @@ export class ControlApiServer {
           const body = JSON.parse((await readBody(req)) || '{}');
           const out = await this.gateway.testTtsVoice(body);
           return sendJson(res, out.ok ? 200 : 400, out);
+        }
+
+        if (req.method === 'GET' && url.pathname === '/api/stickers') {
+          const status = url.searchParams.get('status') || 'approved';
+          const query = url.searchParams.get('query') || '';
+          const limit = Number(url.searchParams.get('limit') || 120) || 120;
+          const items = this.gateway.stickers.listStickers({ status, query, limit }).map((it) => {
+            const copy = { ...it };
+            delete copy.filePath;
+            return copy;
+          });
+          return sendJson(res, 200, {
+            ok: true,
+            stats: this.gateway.stickers.getStats(),
+            pendingAuditCount: this.gateway._pendingStickerQueue?.size || 0,
+            auditing: Boolean(this.gateway._stickerAuditing),
+            stickers: items,
+          });
+        }
+
+        if (req.method === 'GET' && url.pathname === '/api/stickers/image') {
+          const md5 = String(url.searchParams.get('md5') || '').trim().toLowerCase();
+          const item = this.gateway.stickers.getByMd5(md5);
+          if (!item || !item.filePath || !fs.existsSync(item.filePath)) {
+            return sendJson(res, 404, { ok: false, error: 'Sticker image not found' });
+          }
+          const buf = fs.readFileSync(item.filePath);
+          res.writeHead(200, {
+            'content-type': item.mimeType || 'image/gif',
+            'content-length': buf.length,
+            'cache-control': 'private, max-age=3600',
+          });
+          res.end(buf);
+          return;
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/stickers/update') {
+          const body = JSON.parse((await readBody(req)) || '{}');
+          const out = this.gateway.stickers.updateStickerMeta(body.md5, {
+            tags: body.tags !== undefined ? body.tags : null,
+            caption: body.caption !== undefined ? body.caption : null,
+            pinned: body.pinned !== undefined ? Boolean(body.pinned) : null,
+          });
+          return sendJson(res, out.ok ? 200 : 400, {
+            ...out,
+            sticker: out.sticker ? { ...out.sticker, filePath: undefined } : undefined,
+          });
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/stickers/delete') {
+          const body = JSON.parse((await readBody(req)) || '{}');
+          const out = this.gateway.stickers.blockAndDeleteSticker(body.md5);
+          if (out.ok) {
+            this.publishEvent('sticker_deleted', `已删除并拉黑表情包 ${String(body.md5 || '').slice(0, 8)}（后续不会再次自动偷入）`);
+          }
+          return sendJson(res, out.ok ? 200 : 400, out);
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/stickers/import') {
+          const body = JSON.parse((await readBody(req, 12 * 1024 * 1024)) || '{}');
+          const maxLibrarySize = Number(this.gateway.config?.stickers?.maxLibrarySize) || 200;
+          if (body.base64) {
+            const rawB64 = String(body.base64).replace(/^data:[^;]+;base64,/i, '');
+            const buf = Buffer.from(rawB64, 'base64');
+            if (buf.length < 128 || buf.length > 8 * 1024 * 1024) {
+              return sendJson(res, 400, { ok: false, error: '图片大小需在 128B ~ 8MB 之间' });
+            }
+            const origName = path.basename(String(body.fileName || 'sticker.gif')).replace(/[^A-Za-z0-9_\u4e00-\u9fa5.-]/g, '_');
+            const ext = /\.(?:gif|png|jpe?g|webp)$/i.exec(origName)?.[0] || '.gif';
+            const tmpPath = path.join(os.tmpdir(), `agy_stk_up_${crypto.randomBytes(6).toString('hex')}_${origName.endsWith(ext) ? origName : origName + ext}`);
+            try {
+              fs.writeFileSync(tmpPath, buf);
+              const out = this.gateway.stickers.importLocalFile(tmpPath, {
+                tags: body.tags || '',
+                caption: body.caption || '',
+                pinned: body.pinned !== false,
+                maxLibrarySize,
+              });
+              if (out.ok && out.sticker) {
+                delete out.sticker.filePath;
+              }
+              return sendJson(res, out.ok ? 200 : 400, out);
+            } finally {
+              try { fs.unlinkSync(tmpPath); } catch {}
+            }
+          }
+          const targetPath = String(body.path || '').trim();
+          if (!targetPath) {
+            return sendJson(res, 400, { ok: false, error: '请提供本地图片或文件夹路径' });
+          }
+          const out = this.gateway.stickers.importDirectory(targetPath, {
+            pinned: body.pinned !== false,
+            maxLibrarySize,
+          });
+          if (out.ok && Array.isArray(out.stickers)) {
+            out.stickers = out.stickers.map((s) => ({ ...s, filePath: undefined }));
+          }
+          if (out.ok) {
+            this.publishEvent('sticker_imported', `已从本地导入 ${out.importedCount || 0} 张表情包`);
+          }
+          return sendJson(res, out.ok ? 200 : 400, out);
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/stickers/test') {
+          const body = JSON.parse((await readBody(req)) || '{}');
+          const out = await this.gateway.testSendSticker(body);
+          return sendJson(res, out.ok ? 200 : 400, out);
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/stickers/audit-now') {
+          const out = await this.gateway.processPendingStickerAudits({ maxBatch: 4 });
+          return sendJson(res, 200, out);
         }
 
         if (req.method === 'POST' && url.pathname === '/api/mcp/image') {

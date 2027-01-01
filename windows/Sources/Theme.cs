@@ -399,11 +399,11 @@ namespace AntigravityQQStudio
 
         public static readonly SkinSpec[] Skins = new SkinSpec[]
         {
-            new SkinSpec("modern-glass", "✦ 现代毛玻璃", "✦ 现代极简毛玻璃 (深色圆角)", "大圆角暗色卡片 · 柔和阴影 · 极简现代字体", BandColors.Hex("#4F7CFF")),
-            new SkinSpec("anime-diary", "🌸 二次元手账", "🌸 二次元清新圆润手账 (胶囊贴纸)", "波点手账底纸 · 胶囊糖果按钮 · 粉白圆润贴纸", BandColors.Hex("#FF639B")),
-            new SkinSpec("cyber-terminal", "⚡ 赛博机甲", "⚡ 赛博机甲极客终端 (霓虹网格)", "战术准星切角框 · 蓝图扫描网格 · 纯等宽控制台", BandColors.Hex("#00F0FF")),
-            new SkinSpec("pixel-stage", "👾 像素舞台", "👾 16-Bit 像素星港舞台 (复古RPG)", "直角宝石像素框 · 3D 凹凸按键 · 像素天际线", BandColors.Hex("#FF6B9E")),
-            new SkinSpec("modern-light", "☀ 现代极简白", "☀ 现代极简云白 (护眼浅色)", "清爽纯白圆角卡片 · 苹果/Win11 现代桌面质感", BandColors.Hex("#3B66F5"))
+            new SkinSpec("modern-glass", "✦ 现代毛玻璃", "✦ 现代极简毛玻璃 (深色纯净)", "大圆角暗色卡片 · 柔和阴影 · 纯净无二次元小人", BandColors.Hex("#4F7CFF")),
+            new SkinSpec("anime-diary", "🌸 萌喵手账", "🌸 软萌猫咪手账 (粉白贴纸)", "波点手账底纸 · 胶囊糖果按钮 · 软萌团子喵挂件", BandColors.Hex("#FF639B")),
+            new SkinSpec("cyber-terminal", "⚡ 赛博机甲", "⚡ 赛博机甲终端 (战术雷达)", "战术准星切角框 · 蓝图扫描网格 · 动态战术雷达核心", BandColors.Hex("#00F0FF")),
+            new SkinSpec("pixel-stage", "🎸 千早爱音舞台", "🎸 千早爱音 · 像素星港舞台 (MyGO专属)", "千早爱音8帧像素小人 · 星港舞台天际线 · 复古RPG宝石框", BandColors.Hex("#FF6B9E")),
+            new SkinSpec("modern-light", "☀ 现代极简白", "☀ 现代极简云白 (护眼纯净)", "清爽纯白圆角卡片 · 现代桌面质感 · 纯净无小人", BandColors.Hex("#3B66F5"))
         };
 
         private static ThemeTokens _current = ThemeTokens.ModernGlassDark();

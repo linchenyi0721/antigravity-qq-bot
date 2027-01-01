@@ -374,27 +374,70 @@ namespace AntigravityQQStudio
             }
         }
 
-        // Authentic Starport V4 9-slice RPG Story Dialogue Box with Speaker Header + LIVE LV.999 Plate + Pixel Speech Tail!
+        // Theme-adaptive Thinking Box: 9-slice RPG Dialogue + LV.999 + Pixel Tail ONLY in PixelStage;
+        // clean modern card, cute diary note, or tactical HUD trace block in the other 4 themes!
         private UIElement BuildThoughtBox(string speaker, string meta, string body)
         {
+            SkinStyleKind sk = Ui.CurrentKind;
             StackPanel boxBody = new StackPanel();
             DockPanel hdr = new DockPanel();
-            Image lvPlate = PixelArt.Icon("badgeLv999", 78, 13);
-            DockPanel.SetDock(lvPlate, Dock.Right);
-            hdr.Children.Add(lvPlate);
+            if (sk == SkinStyleKind.PixelStage)
+            {
+                Image lvPlate = PixelArt.Icon("badgeLv999", 78, 13);
+                DockPanel.SetDock(lvPlate, Dock.Right);
+                hdr.Children.Add(lvPlate);
+            }
+            else
+            {
+                string badgeText = sk == SkinStyleKind.CyberTerminal ? "[TRACE.STEP]" : (sk == SkinStyleKind.AnimeDiary ? "✿ 思考便签" : "THINKING");
+                Border chip = Ui.Chip(badgeText, sk == SkinStyleKind.AnimeDiary ? ThemeManager.Current.Primary : BandColors.ForTab("traces"));
+                chip.Margin = new Thickness(0);
+                DockPanel.SetDock(chip, Dock.Right);
+                hdr.Children.Add(chip);
+            }
 
             StackPanel spk = new StackPanel { Orientation = Orientation.Horizontal };
-            Image heart = PixelArt.Icon("heart", 13, 13);
-            heart.Margin = new Thickness(0, 0, 7, 0);
-            spk.Children.Add(heart);
-            TextBlock spkTxt = Ui.Text(speaker, 11.5, FontWeights.Black, "Bd.Text");
-            spkTxt.FontFamily = Ui.MonoFont;
+            if (sk == SkinStyleKind.PixelStage)
+            {
+                Image heart = PixelArt.Icon("heart", 13, 13);
+                heart.Margin = new Thickness(0, 0, 7, 0);
+                spk.Children.Add(heart);
+            }
+            else if (sk == SkinStyleKind.AnimeDiary)
+            {
+                spk.Children.Add(new TextBlock
+                {
+                    Text = "♡ ",
+                    Foreground = ThemeManager.Brush(ThemeManager.Current.Primary),
+                    FontWeight = FontWeights.Bold,
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+            }
+            else if (sk == SkinStyleKind.CyberTerminal)
+            {
+                spk.Children.Add(new TextBlock
+                {
+                    Text = "// ",
+                    FontFamily = Ui.MonoFont,
+                    Foreground = ThemeManager.Brush(ThemeManager.Current.Primary),
+                    FontWeight = FontWeights.Black,
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+            }
+            else
+            {
+                Border dot = Ui.Lamp(BandColors.ForTab("traces"), 7);
+                dot.Margin = new Thickness(0, 0, 7, 0);
+                spk.Children.Add(dot);
+            }
+            TextBlock spkTxt = Ui.Text(speaker, 11.5, sk == SkinStyleKind.ModernGlass ? FontWeights.Bold : FontWeights.Black, "Bd.Text");
+            if (sk == SkinStyleKind.PixelStage || sk == SkinStyleKind.CyberTerminal) spkTxt.FontFamily = Ui.MonoFont;
             spk.Children.Add(spkTxt);
             hdr.Children.Add(spk);
 
             Border hdrBar = new Border
             {
-                Padding = new Thickness(10, 5, 10, 6),
+                Padding = new Thickness(12, 6, 12, 6),
                 BorderThickness = new Thickness(0, 0, 0, 1),
                 Child = hdr
             };
@@ -415,20 +458,25 @@ namespace AntigravityQQStudio
                 BorderThickness = new Thickness(0),
                 Background = Brushes.Transparent,
                 Padding = new Thickness(0),
-                FontFamily = Ui.MonoFont,
+                FontFamily = sk == SkinStyleKind.AnimeDiary ? Ui.SansFont : Ui.MonoFont,
                 FontSize = 12
             };
             content.SetResourceReference(TextBox.ForegroundProperty, "Bd.CodeText");
             inner.Children.Add(content);
             boxBody.Children.Add(inner);
 
-            Grid framed = Ui.PixelFrame(boxBody, BandColors.Roselia, BandColors.Popipa, "Bd.Card2", new Thickness(0));
+            Color rimCol = sk == SkinStyleKind.PixelStage ? BandColors.Roselia : ThemeManager.Current.BorderStrong;
+            Color gemCol = sk == SkinStyleKind.PixelStage ? BandColors.Popipa : BandColors.ForTab("traces");
+            Grid framed = Ui.PixelFrame(boxBody, rimCol, gemCol, "Bd.Card2", new Thickness(0));
             StackPanel wrap = new StackPanel { Margin = new Thickness(0, 8, 0, 12) };
             wrap.Children.Add(framed);
-            Image tail = PixelArt.Icon("tail", 20, 12);
-            tail.HorizontalAlignment = HorizontalAlignment.Right;
-            tail.Margin = new Thickness(0, -2, 22, 0);
-            wrap.Children.Add(tail);
+            if (sk == SkinStyleKind.PixelStage)
+            {
+                Image tail = PixelArt.Icon("tail", 20, 12);
+                tail.HorizontalAlignment = HorizontalAlignment.Right;
+                tail.Margin = new Thickness(0, -2, 22, 0);
+                wrap.Children.Add(tail);
+            }
             return wrap;
         }
     }

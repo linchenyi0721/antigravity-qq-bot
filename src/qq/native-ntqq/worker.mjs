@@ -761,7 +761,9 @@ function resizeAndReadImage(filePath, cacheKey) {
   const fd = fs.openSync(filePath, 'r');
   try { fs.readSync(fd, rawHead, 0, 16, 0); } finally { fs.closeSync(fd); }
   const origMime = detectImageMime(rawHead, filePath);
-  const isWebSafeMime = origMime === 'image/jpeg' || origMime === 'image/png' || origMime === 'image/webp' || origMime === 'image/gif';
+  // Note: Antigravity read_file ImageOptions supports png/jpeg/webp (NOT raw .gif),
+  // so GIFs are always converted to frame-0 .jpg here for reliable multimodal vision!
+  const isVisionSafeMime = origMime === 'image/jpeg' || origMime === 'image/png' || origMime === 'image/webp';
 
   if (process.platform === 'darwin' && fs.existsSync('/usr/bin/sips') && (stat.size > 220 * 1024 || (origMime !== 'image/jpeg' && origMime !== 'image/png'))) {
     try {
@@ -774,7 +776,7 @@ function resizeAndReadImage(filePath, cacheKey) {
         finalPath = resizedPath;
       }
     } catch {}
-  } else if (process.platform === 'win32' && (stat.size > 1024 * 1024 || !isWebSafeMime)) {
+  } else if (process.platform === 'win32' && (stat.size > 1024 * 1024 || !isVisionSafeMime)) {
     try {
       execFileSync(
         'powershell.exe',
@@ -1123,6 +1125,157 @@ async function resolveAndResizeImage({
   }
 
   return { ok: false, error: `Could not fetch image for msg_id=${lookupId || 'unknown'}` };
+}
+
+/**
+ * Resolves the untouched original image/sticker file (preserving animated GIF / WebP / PNG bytes!)
+ * AND produces a vision-ready static JPEG/PNG preview path for AI sticker safety & tagging audit.
+ */
+async function resolveRawStickerFile({
+  msg_id,
+  msgId,
+  index = 0,
+  url = '',
+  localPath = '',
+  ntMsgId = '',
+  elementId = '',
+  md5 = '',
+  chatType = 0,
+  peerUid = '',
+  msgTime = 0,
+} = {}) {
+  const lookupId = safeStr(msg_id || msgId).trim();
+  const ntLookup = safeStr(ntMsgId).trim();
+  const recovered = await recoverMsgEntryFromHistory({
+    lookupId,
+    ntMsgId: ntLookup,
+    chatType,
+    peerUid,
+    msgTime,
+    wantElementTypes: [2, 11],
+  });
+  const entry = recovered.entry;
+  const rawEls = Array.isArray(entry?.raw?.elements) ? entry.raw.elements : [];
+  const picEls = rawEls.filter((e) => Number(e?.elementType) === 2 && e.picElement);
+  const el = picEls[index] || picEls[0] || null;
+  const pe = el?.picElement || null;
+  const targetNtMsgId = safeStr(entry?.ntMsgId || ntLookup).trim();
+  const targetElementId = safeStr(el?.elementId || elementId).trim();
+  const targetMd5 = safeStr(pe?.md5HexStr || md5).trim().toLowerCase();
+
+  const isValidRawFile = (p) => {
+    if (!p) return false;
+    try {
+      const st = fs.statSync(p);
+      return st.isFile() && st.size >= 256 && st.size <= 8 * 1024 * 1024;
+    } catch {
+      return false;
+    }
+  };
+
+  // Prefer original sourcePath over static thumbnails so animated GIFs stay animated!
+  const checkRawCandidates = () => {
+    const list = [
+      safeStr(pe?.sourcePath).trim(),
+      safeStr(localPath).trim(),
+      targetMd5 ? findPicByMd5OnDisk(targetMd5) : '',
+    ].filter((p) => p && !/[\\/]Thumb(?:Temp)?[\\/]/i.test(p));
+    return list.find(isValidRawFile) || '';
+  };
+
+  let rawPath = checkRawCandidates();
+
+  const targetChatType = Number(recovered.targetChatType || entry?.chatType || chatType) || 2;
+  let targetPeerUid = safeStr(recovered.targetPeerUid || entry?.peerUid || peerUid).trim();
+  if (targetChatType === 1 && /^\d+$/.test(targetPeerUid)) {
+    targetPeerUid = (await ensureUidForUin(targetPeerUid)) || targetPeerUid;
+  }
+
+  if (!rawPath && targetNtMsgId && targetElementId && targetPeerUid && msgSvc && typeof msgSvc.getRichMediaElement === 'function') {
+    const waiter = waitRichMediaDownload(targetNtMsgId, targetElementId, 5500);
+    try {
+      const ret = msgSvc.getRichMediaElement({
+        fileModelId: '0',
+        downSourceType: 0,
+        downloadSourceType: 0,
+        triggerType: 1,
+        msgId: targetNtMsgId,
+        chatType: targetChatType,
+        peerUid: targetPeerUid,
+        elementId: targetElementId,
+        downloadType: 1,
+        downType: 1,
+        thumbSize: 0,
+      });
+      if (ret && typeof ret.catch === 'function') ret.catch(() => {});
+    } catch {}
+    const dl = await waiter;
+    if (isValidRawFile(dl)) rawPath = dl;
+    else rawPath = checkRawCandidates();
+  }
+
+  if (!rawPath) {
+    const urls = [];
+    const rawOrigin = safeStr(pe?.originImageUrl || pe?.url).trim();
+    if (rawOrigin) {
+      if (rawOrigin.startsWith('http://') || rawOrigin.startsWith('https://')) urls.push(rawOrigin);
+      else if (rawOrigin.startsWith('/download')) urls.push(`https://multimedia.nt.qq.com.cn${rawOrigin}`);
+      else if (rawOrigin.startsWith('/offpic_new/')) urls.push(`https://c2cpicdw.qpic.cn${rawOrigin}`);
+      else if (rawOrigin.startsWith('/')) {
+        urls.push(`https://gchat.qpic.cn${rawOrigin}`);
+        urls.push(`https://c2cpicdw.qpic.cn${rawOrigin}`);
+      }
+    }
+    const passedUrl = safeStr(url).trim();
+    if (passedUrl && /^https?:\/\//i.test(passedUrl) && !urls.includes(passedUrl)) urls.push(passedUrl);
+    if (targetMd5 && /^[0-9a-f]{32}$/i.test(targetMd5)) {
+      const upper = targetMd5.toUpperCase();
+      urls.push(`https://gchat.qpic.cn/gchatpic_new/0/0-0-${upper}/0`);
+      urls.push(`https://c2cpicdw.qpic.cn/offpic_new/0//0000000000-0000000000-${upper}/0`);
+    }
+    for (const u of urls) {
+      try {
+        const resp = await fetch(u, {
+          headers: { Referer: 'https://qzone.qq.com/', 'User-Agent': 'QQ/9.9.37' },
+          signal: AbortSignal.timeout(8000),
+        });
+        if (!resp.ok) continue;
+        const buf = Buffer.from(await resp.arrayBuffer());
+        if (buf.length < 256 || buf.length > 8 * 1024 * 1024) continue;
+        const info = readImageInfo(buf);
+        const dlRaw = path.join(mediaCacheDir, `stk_raw_${info.md5HexStr}.${info.ext}`);
+        fs.writeFileSync(dlRaw, buf);
+        rawPath = dlRaw;
+        break;
+      } catch {}
+    }
+  }
+
+  // Last resort: existing thumbnail if original wasn't downloadable
+  if (!rawPath) {
+    const thumbFallback = [safeStr(localPath).trim(), ...extractThumbPaths(pe?.thumbPath)].find(isValidRawFile);
+    if (thumbFallback) rawPath = thumbFallback;
+  }
+  if (!rawPath) {
+    return { ok: false, error: `Could not fetch raw sticker for msg_id=${lookupId || 'unknown'}` };
+  }
+
+  const rawBuf = fs.readFileSync(rawPath);
+  const info = readImageInfo(rawBuf, rawPath);
+  const preview = resizeAndReadImage(rawPath, `stk_prev_${info.md5HexStr}`);
+
+  return {
+    ok: true,
+    rawPath,
+    previewPath: preview?.localPath || rawPath,
+    previewMimeType: preview?.mimeType || detectImageMime(rawBuf, rawPath),
+    md5: targetMd5 || info.md5HexStr,
+    ext: info.ext,
+    mimeType: detectImageMime(rawBuf, rawPath),
+    width: info.picWidth,
+    height: info.picHeight,
+    fileSize: rawBuf.length,
+  };
 }
 
 async function resolveAndParseFile({
@@ -2440,6 +2593,11 @@ async function handleOneBotAction(packet) {
       const imgRes = await resolveAndResizeImage(params);
       if (!imgRes.ok) return replyErr(404, safeStr(imgRes.error || 'Image not found'));
       return replyOk(imgRes);
+    }
+    if (action === 'get_raw_sticker') {
+      const stkRes = await resolveRawStickerFile(params);
+      if (!stkRes.ok) return replyErr(404, safeStr(stkRes.error || 'Sticker not found'));
+      return replyOk(stkRes);
     }
     if (action === 'get_msg_file') {
       const fileRes = await resolveAndParseFile(params);
