@@ -1,19 +1,27 @@
-import { isChatAllowed, isChatSpeakAllowed, parseChatKey } from './onebot-http.mjs';
+import { isChatAllowed, parseChatKey } from './onebot-http.mjs';
+import { containsSticker } from './sticker-command.mjs';
 
 const reads = new Set(['memory_recall', 'qq_context']);
 const sameChatTools = new Set([...reads, 'memory_mutate', 'qq_sleep_hint', 'qq_send']);
 
 // Outbound DM permission does not grant the right to read that DM.
-// Unselected whitelisted groups (allow.speakGroups) remain readable from
-// authorized shared-group DMs, while outbound qq_send to them is blocked.
+// Both runtime paths share this policy. Each transport still enforces its
+// own whitelist and message/attachment checks.
 export function allowsChatTool({
-  source, target, tool, config, sharedGroups, consolidating = false,
+  source, target, tool, config, sharedGroups, consolidating = false, args = {},
 }) {
   if (!sameChatTools.has(tool) || !parseChatKey(source) || !parseChatKey(target)) return false;
   if (config && (!isChatAllowed(config, source) || !isChatAllowed(config, target))) return false;
-  if (tool === 'qq_send' && config && !isChatSpeakAllowed(config, target)) return false;
+  if ((tool === 'qq_send' && containsSticker(args?.messages)) ||
+      (tool === 'qq_context' && String(args?.action) === 'book') ||
+      (tool === 'memory_mutate' && String(args?.action) === 'tag_sticker')) {
+    return !consolidating && source === target;
+  }
   if (consolidating) return source === target && (reads.has(tool) || tool === 'memory_mutate');
   if (source === target) return true;
+  // Only the local confirmation handler can forward to a different QQ
+  // chat in the Antigravity runtime. Its recipient and text are immutable.
+  if (tool === 'qq_send' && config?.runtime?.mode === 'antigravity') return false;
 
   const toDm = target.startsWith('private:');
   const ownerDm = Boolean(config?.ownerQQ) && source === 'private:' + config.ownerQQ;

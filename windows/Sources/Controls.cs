@@ -135,9 +135,10 @@ namespace AntigravityQQStudio
                     case "qqlogin": return "[02]";
                     case "traces": return "[03]";
                     case "memory": return "[04]";
-                    case "persona": return "[05]";
-                    case "settings": return "[06]";
-                    case "simulator": return "[07]";
+                    case "collections": return "[05]";
+                    case "persona": return "[06]";
+                    case "settings": return "[07]";
+                    case "simulator": return "[08]";
                     case "refresh": return "↻";
                     case "shield": return "◈";
                     case "mute": return "⊘";
@@ -156,6 +157,7 @@ namespace AntigravityQQStudio
                     case "qqlogin": return "♡";
                     case "traces": return "✦";
                     case "memory": return "♪";
+                    case "collections": return "▤";
                     case "persona": return "★";
                     case "settings": return "❀";
                     case "simulator": return "◈";
@@ -175,6 +177,7 @@ namespace AntigravityQQStudio
                 case "qqlogin": return "◈";
                 case "traces": return "◇";
                 case "memory": return "❖";
+                case "collections": return "▤";
                 case "persona": return "✦";
                 case "settings": return "⚙";
                 case "simulator": return "▷";

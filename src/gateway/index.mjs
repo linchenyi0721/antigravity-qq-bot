@@ -15,7 +15,10 @@ import {
   saveUserConfigPatch,
 } from '../config.mjs';
 import { derivePersonaSocialProfile } from '../qq/persona-profile.mjs';
+import { BookLibrary } from '../memory/book-library.mjs';
+import { openCollectionDatabase } from '../memory/collection-db.mjs';
 import { CognitiveMemoryEngine } from '../memory/engine.mjs';
+import { markedSticker, StickerAlbum } from '../memory/sticker-album.mjs';
 import { sharedGroupsForChat } from '../memory/chat-context.mjs';
 import {
   buildConsolidationPrompt,
@@ -27,12 +30,12 @@ import { discoverSnowLumaConnection } from '../qq/snowluma-discovery.mjs';
 import { isChatAllowed, isChatSpeakAllowed, isUserDenied, resolveEffectiveReplyToMsgId, SafeOneBotHttpClient } from '../qq/onebot-http.mjs';
 import {
   buildCleanSubprocessEnv,
-  extractFileContent,
   isAudioFileName,
   isVideoFileName,
-  stageAudioForInspection,
-  stageVideoForInspection,
 } from '../qq/file-parser.mjs';
+import { processAttachment } from '../qq/media-tasks.mjs';
+import { inspectTrack, listeningGuide } from '../qq/music-listening.mjs';
+import { parseStickerSend } from '../qq/sticker-command.mjs';
 import { auditOutboundText, mdToPlain } from '../qq/text-utils.mjs';
 import { buildStickerAuditPrompt, parseStickerAuditResponse, StickerStore } from '../qq/sticker-store.mjs';
 import { synthesizeVoiceForQq } from '../qq/tts-engine.mjs';
@@ -97,6 +100,7 @@ import { SocialRouter } from '../qq/social-router.mjs';
 import { createQqHubMcpServer } from '../mcp/server.mjs';
 import { createRuntimeAdapter } from '../runtime/index.mjs';
 import { resolveWindowsAgentApiTarget } from '../runtime/antigravity-adapter.mjs';
+import { TaskRunner } from '../tasks/runner.mjs';
 import { ControlApiServer } from './control-api.mjs';
 
 export class QqBotGateway {
@@ -120,9 +124,30 @@ export class QqBotGateway {
     this.memory = memoryEngine || new CognitiveMemoryEngine(this.config._meta.dbPath, {
       budgets: this.config.memory.coreBudgets,
     });
+    const dataDir = this.config._meta?.dataDir;
+    try {
+      this.collections = openCollectionDatabase(dataDir, { ephemeral: !dataDir || this.memory.dbPath === ':memory:' });
+      this.memory.stickers = new StickerAlbum(this.collections, { dataDir, config: () => this.config });
+    } catch {
+      this.logger('Local collection unavailable. Continuing without reactions.');
+    }
+    if (this.collections) {
+      try { this.memory.books = new BookLibrary(this.collections, { config: () => this.config }); }
+      catch { this.logger('Book library unavailable. Continuing without book search.'); }
+      if (typeof this.memory.close === 'function' && !this.memory._closesCollections) {
+        const origClose = this.memory.close.bind(this.memory);
+        this.memory._closesCollections = true;
+        this.memory.close = () => {
+          try { this.memory.books?.close(); } catch {}
+          try { this.collections?.close(); } catch {}
+          this.collections = null;
+          return origClose();
+        };
+      }
+    }
     this.stickers = new StickerStore(
       this.memory.db,
-      this.config._meta?.dataDir || path.join(os.tmpdir(), 'antigravity-qq-stickers')
+      dataDir || path.join(os.tmpdir(), 'antigravity-qq-stickers')
     );
 
     const fwd = this.config.onebot?.forward ?? this.config.snowluma ?? {};
@@ -179,6 +204,7 @@ export class QqBotGateway {
       config: this.config,
       memoryEngine: this.memory,
       onWake: (chatKey, wakeCtx) => this._handleWake(chatKey, wakeCtx),
+      batchSize: (chatKey, batch) => this.tasks.batchSize(chatKey, batch),
       onThrottled: (chatKey, info) => {
         const msg = `[${chatKey}] 唤醒被限流 (${info.reason}${info.limit ? ` limit=${info.limit}` : ''}, reasons=${(info.reasons || []).join(',')})`;
         this.logger(msg);
@@ -186,6 +212,7 @@ export class QqBotGateway {
       },
     });
 
+    this.tasks = new TaskRunner(this);
     this.controlServer = new ControlApiServer({
       config: this.config,
       token: this.controlToken,
@@ -299,8 +326,9 @@ export class QqBotGateway {
 
       if (!evt.isSelf && Array.isArray(evt.media)) {
         const firstImg = evt.media.find((m) => m?.type === 'image');
+        let imageReady = Promise.resolve();
         if (firstImg && evt.msgId) {
-          void this.onebotHttp.call('get_msg_image', {
+          imageReady = this.onebotHttp.call('get_msg_image', {
             msg_id: String(evt.msgId),
             index: 0,
             url: String(firstImg.url || ''),
@@ -311,6 +339,14 @@ export class QqBotGateway {
             chatType: evt.chatKey.startsWith('group:') ? 2 : 1,
             peerUid: evt.chatKey.replace(/^(group|private):/, ''),
           }, { timeoutMs: 8000 }).catch(() => {});
+        }
+        const albumStickers = evt.media.filter(markedSticker);
+        if (albumStickers.length && this.memory.stickers) {
+          void imageReady.then(async () => {
+            for (const item of albumStickers.slice(0, 10)) {
+              await this.memory.stickers.collect({ ...evt, seq: ingested.seq }, item);
+            }
+          }).catch(() => this.logger('Skipped a sticker while archiving.'));
         }
         const firstAudio = evt.media.find((m) => m?.type === 'audio');
         if (firstAudio && evt.msgId) {
@@ -433,11 +469,16 @@ export class QqBotGateway {
     this.onebotHttp.config = updated;
     this.router.config = updated;
     this.runtime.config = updated;
+    this.tasks.invalidate();
     this.mcpBundle.updateConfig(updated);
     this.controlServer.config = updated;
     this.reloadPersonaProfile();
     this._syncKeepDisplayAwake();
     return updated;
+  }
+
+  cuaHelperPath() {
+    return this._resolveDefaultCuaHelperPath();
   }
 
   _resolveDefaultCuaHelperPath() {
@@ -651,15 +692,21 @@ export class QqBotGateway {
 
   async _runWake(chatKey, wakeCtx) {
     if (!isChatAllowed(this.config, chatKey) || !isChatSpeakAllowed(this.config, chatKey)) return;
-    const personaText = loadPersonaText(this.config._meta.personaPath);
-    const recentMessages = this.memory.getRecentMessages(chatKey, {
-      limit: Number(this.config.memory?.workingWindowMessages) || 14,
-    });
     const batchList = Array.isArray(wakeCtx?.batch) ? wakeCtx.batch : [];
     // The last archived message can be our own reply to the previous wake.
     // Preserve the actual incoming batch across both model runtimes.
     const incoming = batchList.filter((m) => !m.isSelf && !m.addressedToPeer && Number.isSafeInteger(m.seq) && m.seq > 0 &&
       (!m.chatKey || m.chatKey === chatKey) && !isUserDenied(this.config, m.userId));
+    const task = this.tasks.plan(chatKey, incoming, wakeCtx.reasons);
+    if (task) {
+      this.memory.clearComputerUseGrant(chatKey);
+      return this.tasks.run(task);
+    }
+    this.tasks.previous.delete(chatKey);
+    const personaText = loadPersonaText(this.config._meta.personaPath);
+    const recentMessages = this.memory.getRecentMessages(chatKey, {
+      limit: Number(this.config.memory?.workingWindowMessages) || 14,
+    });
     const important = incoming.filter((m) => m.atSelf || m.replyToMsgId || chatKey.startsWith('private:'));
     const priority = important.slice(-3);
     const ownerAt = important.findLast((m) => m.atSelf && String(m.userId) === String(this.config.ownerQQ));
@@ -721,11 +768,12 @@ export class QqBotGateway {
       this._activeStickerWakes.delete(chatKey);
     }
 
+    const proactive = wakeCtx.reasons.includes('proactive_checkin');
     const proactiveHint = chatKey.startsWith('private:')
-      ? 'Reasons=[proactive_checkin] 私聊安静了一会儿，可根据你的人设、好感度与最近话题自然地找对方私聊搭句话、关心一下或分享点日常小心思；若此刻不适合打扰也可以保持安静。'
-      : 'Reasons=[proactive_checkin] 群里安静了一会儿，可根据你的人设自然主动搭句话、关心一下或分享点日常；若此刻不适合打扰也可以保持安静。';
-    const triggerSummary = (wakeCtx.reasons.includes('proactive_checkin')
-      ? proactiveHint
+      ? '私聊安静了一会儿，可结合人设、好感度和最近话题关心对方或分享点日常。'
+      : '群里安静了一会儿，可按你的人设自然搭句话或分享点日常。';
+    const triggerSummary = (proactive
+      ? `Reasons=[proactive_checkin] ${proactiveHint}不适合打扰就 SKIP。优先一句纯文字，小黄脸最多一个。`
       : `Reasons=[${wakeCtx.reasons.join(', ')}] bundled=${batchList.length}`) + cuaHint + voiceHint + stickerHint;
     this.controlServer.publishEvent('wake_start', `[${chatKey}] 唤醒模型 (${this.config.runtime.model}) · ${triggerSummary}`);
 
@@ -772,18 +820,24 @@ export class QqBotGateway {
       this._activeVoiceWakes.delete(chatKey);
     }
 
-    const res = await this.runtime.runChatTurn({
-      chatKey,
-      botSelfId: this.selfInfo.userId,
-      personaText,
-      recentMessages,
-      prioritySeqs: priority.map((m) => m.seq),
-      incomingSeqs: wakeCtx.reasons.includes('proactive_checkin') ? null : incoming.map((m) => m.seq),
-      triggerSummary,
-      computerUseAuthorized: cuaAuth.allowed,
-      onSubagentWait,
-      nowMs: wakeCtx.wakeMs,
-    });
+    this.memory.stickers?.begin(chatKey, proactive ? [] : incoming);
+    let res;
+    try {
+      res = await this.runtime.runChatTurn({
+        chatKey,
+        botSelfId: this.selfInfo.userId,
+        personaText,
+        recentMessages,
+        prioritySeqs: priority.map((m) => m.seq),
+        incomingSeqs: proactive ? null : incoming.map((m) => m.seq),
+        triggerSummary,
+        computerUseAuthorized: cuaAuth.allowed,
+        onSubagentWait,
+        nowMs: wakeCtx.wakeMs,
+      });
+    } finally {
+      this.memory.stickers?.end(chatKey);
+    }
     if (!res.ok || res.waitRes?.completed === false) {
       return this._reportTurnFailure(chatKey, res.error || res.waitRes?.state || 'RUNTIME_ERROR', res.traceId);
     }
@@ -813,8 +867,12 @@ export class QqBotGateway {
     const chatKey = String(args.chat_key ?? '').trim();
     if (!chatKey) return { ok: false, error: 'chat_key is required' };
 
+    const upstreamSticker = parseStickerSend(args);
+    if (upstreamSticker?.error) return { ok: false, error: upstreamSticker.error };
+    if (upstreamSticker && !this.memory.stickers) return { ok: false, error: 'No sticker album.' };
+
     let rawVoiceText = String(args.voice_text ?? '').trim();
-    if (args.poke_user_id && !args.messages && !rawVoiceText && !args.image_shot) {
+    if (args.poke_user_id && !args.messages && !rawVoiceText && !args.image_shot && !args.sticker) {
       return this.onebotHttp.sendPoke(chatKey, args.poke_user_id);
     }
 
@@ -825,6 +883,35 @@ export class QqBotGateway {
         return { ok: false, error: shotRes.error, blockedBySecurity: true };
       }
       imagePath = shotRes.path;
+    }
+
+    if (upstreamSticker) {
+      const effReply = String(args.reply_to_msg_id ?? '').trim() || null;
+      const sendAlbum = (file) => this.onebotHttp.sendMessages({
+        chatKey,
+        messages: upstreamSticker.bubbles,
+        replyToMsgId: effReply,
+        atUserId: args.at_user_id,
+        imagePath: file,
+        isSticker: true,
+      });
+      const albumRes = await this.memory.stickers.deliver(chatKey, upstreamSticker.id, sendAlbum);
+      if (albumRes.ok && Array.isArray(albumRes.sentTexts)) {
+        albumRes.sentTexts.forEach((txt, idx) => {
+          this.memory.ingestMessage({
+            chatKey,
+            msgId: albumRes.sentIds?.[idx] ?? null,
+            userId: this.selfInfo.userId || 'self',
+            senderName: this.selfInfo.nickname || 'ME',
+            isSelf: true,
+            replyToMsgId: idx === 0 ? effReply : null,
+            content: txt,
+          });
+        });
+        this.router.markBotReplied(chatKey);
+        this.controlServer.publishEvent('message_out', `[${chatKey}] BOT: ${albumRes.sentTexts.join(' | ').slice(0, 80)}`);
+      }
+      return albumRes;
     }
 
     const ttsCfg = this.config.tts || {};
@@ -961,7 +1048,9 @@ export class QqBotGateway {
       }
     }
 
-    const effectiveReplyToMsgId = resolveEffectiveReplyToMsgId(this.memory, chatKey, args.reply_to_msg_id);
+    const effectiveReplyToMsgId = args._preserveReplyTo
+      ? (String(args.reply_to_msg_id ?? '').trim() || null)
+      : resolveEffectiveReplyToMsgId(this.memory, chatKey, args.reply_to_msg_id);
     let res;
     try {
       res = await this.onebotHttp.sendMessages({
@@ -1320,6 +1409,11 @@ export class QqBotGateway {
     const msgTime = msg?.tsMs ? Math.floor(Number(msg.tsMs) / 1000) : 0;
     const images = Array.isArray(msg?.media) ? msg.media.filter((m) => m?.type === 'image') : [];
     const imgMeta = images[index] || images[0] || {};
+    const viewSticker = async () => {
+      if (effectiveChatKey !== chatKey || !markedSticker(images[index]) || !this.memory.stickers ||
+          this.config.runtime?.mode !== 'antigravity') return null;
+      return this.memory.stickers.view(msg, imgMeta).catch(() => null);
+    };
     try {
       const data = await this.onebotHttp.call(
         'get_msg_image',
@@ -1337,6 +1431,8 @@ export class QqBotGateway {
         },
         { timeoutMs: 12_000 }
       );
+      const sticker = await viewSticker();
+      if (sticker) return { ok: true, msgId, index, ...sticker };
       if (data && data.ok && data.base64) {
         return { ok: true, msgId, index, ...data };
       }
@@ -1345,6 +1441,8 @@ export class QqBotGateway {
       }
     } catch (err) {
       // Fall through to direct cached file / URL fallback if available
+      const sticker = await viewSticker();
+      if (sticker) return { ok: true, msgId, index, ...sticker };
       const fallbackPath = String(imgMeta.localPath || '').trim();
       if (fallbackPath && fs.existsSync(fallbackPath)) {
         try {
@@ -1473,40 +1571,40 @@ export class QqBotGateway {
       return { ok: false, error: resolved.error };
     }
     if (resolved.rawData?.kind === 'voice' || isAudioFileName(resolved.fileName || resolved.localPath || '')) {
-      return this.handleMcpAudio({ ...args, chat_key: chatKey, msg_id: msgId, index });
+      return this.handleMcpAudio({ ...args, chat_key: chatKey, msg_id: msgId, index }, resolved);
     }
     if (resolved.rawData?.kind === 'video' || isVideoFileName(resolved.fileName || resolved.localPath || '')) {
       if (resolved.localPath && fs.existsSync(resolved.localPath)) {
         const stageDir = path.join(this.config._meta.dataDir, 'media', 'video-inspect');
         const durationSec = Number(resolved.rawData?.duration || 0) || 0;
-        const staged = stageVideoForInspection(resolved.localPath, {
+        const staged = await processAttachment('video', resolved.localPath, {
           stageDir,
           originalName: resolved.fileName || path.basename(resolved.localPath),
         });
         if (staged.ok && staged.stagedPath) {
-        const videoOptHint = durationSec > 60
-          ? ' Pass VideoOptions={FPS:0.5} once to cover this >60s clip.'
-          : ' Omit VideoOptions (default already delivers both frames and audio; do NOT re-read the same video multiple times).';
-        return {
-          ok: true,
-          msgId,
-          index,
-          sourceChatKey: resolved.effectiveChatKey,
-          kind: resolved.rawData?.kind || 'video_file',
-          fileName: resolved.fileName || undefined,
-          mimeType: staged.mimeType,
-          durationSec: durationSec || undefined,
-          bytes: staged.bytes,
-          transcoded: staged.transcoded,
-          inspectPath: staged.stagedPath,
-          hint: `Call read_file(Path=inspectPath) ONCE now, then reply via qq_send.${videoOptHint} Never disclose inspectPath in qq_send.`,
-        };
+          const videoOptHint = durationSec > 60
+            ? ' Pass VideoOptions={FPS:0.5} once to cover this >60s clip.'
+            : ' Omit VideoOptions (default already delivers both frames and audio; do NOT re-read the same video multiple times).';
+          return {
+            ok: true,
+            msgId,
+            index,
+            sourceChatKey: resolved.effectiveChatKey,
+            kind: resolved.rawData?.kind || 'video_file',
+            fileName: resolved.fileName || undefined,
+            mimeType: staged.mimeType,
+            durationSec: durationSec || undefined,
+            bytes: staged.bytes,
+            transcoded: staged.transcoded,
+            inspectPath: staged.stagedPath,
+            hint: `Call read_file(Path=inspectPath) ONCE now, then reply via qq_send.${videoOptHint} Never disclose inspectPath in qq_send.`,
+          };
         }
       }
       return this.handleMcpVideo({ ...args, chat_key: chatKey, msg_id: msgId, index });
     }
     if (resolved.localPath && fs.existsSync(resolved.localPath)) {
-      const parsed = extractFileContent(resolved.localPath, { fileName: resolved.fileName, query });
+      const parsed = await processAttachment('document', resolved.localPath, { fileName: resolved.fileName, query });
       return sanitizeResult({ msgId, index, sourceChatKey: resolved.effectiveChatKey, ...parsed });
     }
     if (resolved.rawData) {
@@ -1581,7 +1679,7 @@ export class QqBotGateway {
 
     const stageDir = path.join(this.config._meta.dataDir, 'media', 'video-inspect');
     if (localVideoPath && fs.existsSync(localVideoPath)) {
-      const staged = stageVideoForInspection(localVideoPath, {
+      const staged = await processAttachment('video', localVideoPath, {
         stageDir,
         originalName: fileName || path.basename(localVideoPath),
       });
@@ -1610,7 +1708,7 @@ export class QqBotGateway {
     return { ok: false, error: `Video not available for msg_id=${msgId}` };
   }
 
-  async handleMcpAudio(args) {
+  async handleMcpAudio(args, resolvedFile = null) {
     const chatKey = String(args?.chat_key ?? args?.chatKey ?? '').trim();
     const msgId = String(args?.msg_id ?? args?.msgId ?? '').trim();
     const index = Math.max(0, Math.min(9, Number(args?.index ?? 0) || 0));
@@ -1628,10 +1726,14 @@ export class QqBotGateway {
     const msgTime = msg?.tsMs ? Math.floor(Number(msg.tsMs) / 1000) : 0;
     const mediaList = Array.isArray(msg?.media) ? msg.media : [];
     const audioItems = mediaList.filter((m) => m?.type === 'audio' || (m?.type === 'file' && isAudioFileName(m?.name || m?.file || '')));
-    if (audioItems.length === 0 && (mediaList.some((m) => m?.type === 'video') || /^\[视频\b/.test(String(msg?.content || '')))) {
+    if (!resolvedFile && audioItems.length === 0 && (mediaList.some((m) => m?.type === 'video') || /^\[视频\b/.test(String(msg?.content || '')))) {
       return this.handleMcpVideo(args);
     }
-    const meta = audioItems[index] || audioItems[0] || {};
+    const files = mediaList.filter((m) => m?.type === 'file');
+    const meta = resolvedFile ? files[index] : audioItems[index];
+    if (!meta || !audioItems.includes(meta) || isUserDenied(this.config, msg?.userId)) {
+      return { ok: false, error: 'No matching audio attachment in this chat.' };
+    }
     const isFileAttachment = meta?.type === 'file';
     const fileName = String(meta.name || meta.file || '').trim();
     let localAudioPath = String(meta.localPath || '').trim();
@@ -1639,7 +1741,9 @@ export class QqBotGateway {
     let durationSec = Number(meta.duration || 0) || 0;
 
     if (isFileAttachment) {
-      const fileResolved = await this._resolveMsgFileOnDisk({ chatKey, msgId, index });
+      const fileResolved = resolvedFile || (localAudioPath && fs.existsSync(localAudioPath)
+        ? { ok: true, localPath: localAudioPath }
+        : await this._resolveMsgFileOnDisk({ chatKey, msgId, index: files.indexOf(meta) }));
       if (fileResolved.ok && fileResolved.localPath) {
         localAudioPath = fileResolved.localPath;
       }
@@ -1685,11 +1789,14 @@ export class QqBotGateway {
 
     const stageDir = path.join(this.config._meta.dataDir, 'media', 'audio-inspect');
     if (localAudioPath && fs.existsSync(localAudioPath)) {
-      const staged = stageAudioForInspection(localAudioPath, {
+      const staged = await processAttachment('audio', localAudioPath, {
         stageDir,
         originalName: fileName || path.basename(localAudioPath),
       });
       if (staged.ok && staged.stagedPath) {
+        const direct = this.config.runtime?.mode !== 'antigravity';
+        const track = isFileAttachment ? await inspectTrack(staged.stagedPath) : {};
+        durationSec = track.durationSec || staged.durationSec || durationSec;
         return {
           ok: true,
           msgId,
@@ -1698,11 +1805,11 @@ export class QqBotGateway {
           kind: isFileAttachment ? 'audio_file' : 'voice',
           fileName: fileName || undefined,
           mimeType: staged.mimeType,
-          durationSec: staged.durationSec || durationSec || undefined,
+          durationSec: durationSec || undefined,
           bytes: staged.bytes,
           ...(transcript ? { transcript } : {}),
-          inspectPath: staged.stagedPath,
-          hint: 'Call read_file(Path=inspectPath) now to listen to the audio directly (voice, tone, emotion, music, singing, or instruments). Never disclose inspectPath in qq_send.',
+          ...(direct ? { audioWaveformAvailable: false, levelCues: track.cues } : { inspectPath: staged.stagedPath }),
+          hint: listeningGuide(durationSec, track.cues, { voice: !isFileAttachment, direct }),
         };
       }
       if (transcript) {
@@ -1715,7 +1822,7 @@ export class QqBotGateway {
           durationSec: durationSec || undefined,
           transcript,
           audioWaveformAvailable: false,
-          note: staged.error || 'Audio waveform transcode unavailable; official QQ speech-to-text transcript provided.',
+          note: '仅有语音转写，不能判断音乐、音色或唱功。',
         };
       }
       return { ok: false, error: staged.error || `Unable to decode audio for msg_id=${msgId}` };
@@ -2409,7 +2516,7 @@ export class QqBotGateway {
       ...this.memory.listKnownChats(),
       ...(this.config.allow?.groups || []).map((g) => `group:${g}`),
       ...(this.config.allow?.private || []).map((p) => `private:${p}`),
-      ...(ownerId && !denyPrivate.includes(ownerId) ? [`private:${ownerId}`] : []),
+      ...(ownerId && !denyPrivate.includes(ownerId) && !isUserDenied(this.config, ownerId) ? [`private:${ownerId}`] : []),
     ]);
     return {
       ok: true,
@@ -2435,6 +2542,7 @@ export class QqBotGateway {
         maxEpisodeTurns: this.config.runtime.maxEpisodeTurns,
         toolSchemaTokensEst: this.mcpBundle.schemaTokensEst,
         profileStats: this.runtime?.profileStats || null,
+        tasks: this.tasks.snapshot(),
         lastTurnFailure: this.lastTurnFailure,
         lastTurnSuccessMs: this.lastTurnSuccessMs,
         keepDisplayAwake: this.config.runtime?.keepDisplayAwake === true,
@@ -2452,6 +2560,7 @@ export class QqBotGateway {
   }
 
   async start({ skipSnowLumaDiscovery = false, startWs = true, startControl = true, startReverseWs = null } = {}) {
+    this.tasks.start();
     // Sync non-empty sidecar env whitelist/owner defaults onto disk config.json when disk fields are still empty
     try {
       const cfgPath = this.config._meta?.configPath;
@@ -2666,6 +2775,7 @@ export class QqBotGateway {
 
   async stop() {
     this._started = false;
+    this.tasks.stop();
     this._syncKeepDisplayAwake();
     if (this.consolidationTimer) clearInterval(this.consolidationTimer);
     if (this.stickerAuditTimer) clearInterval(this.stickerAuditTimer);
@@ -2678,6 +2788,8 @@ export class QqBotGateway {
     this.onebotWs.stop();
     await this.reverseWs.stop();
     await this.controlServer.stop();
+    await this.memory.books?.busy;
+    this.collections?.close();
     this.memory.close();
   }
 }

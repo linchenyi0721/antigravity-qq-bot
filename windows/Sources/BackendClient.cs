@@ -304,6 +304,98 @@ namespace AntigravityQQStudio
             });
         }
 
+        public async Task<Dictionary<string, object>> UploadBinaryJsonAsync(
+            string pathAndQuery,
+            byte[] payload,
+            Dictionary<string, string> extraHeaders,
+            int timeoutMs)
+        {
+            ReloadEndpointsAndToken();
+            string resolvedBase = GatewayBase;
+            return await Task.Run(delegate()
+            {
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(resolvedBase + pathAndQuery);
+                req.Method = "POST";
+                req.Timeout = timeoutMs;
+                req.ReadWriteTimeout = timeoutMs;
+                req.ContentType = "application/octet-stream";
+                if (!string.IsNullOrEmpty(ControlToken))
+                {
+                    req.Headers["x-qq-control-token"] = ControlToken;
+                }
+                if (extraHeaders != null)
+                {
+                    foreach (KeyValuePair<string, string> kv in extraHeaders)
+                    {
+                        if (!string.IsNullOrEmpty(kv.Key) && kv.Value != null)
+                        {
+                            req.Headers[kv.Key] = kv.Value;
+                        }
+                    }
+                }
+                byte[] bytes = payload ?? new byte[0];
+                req.ContentLength = bytes.Length;
+                if (bytes.Length > 0)
+                {
+                    using (Stream rs = req.GetRequestStream())
+                    {
+                        rs.Write(bytes, 0, bytes.Length);
+                    }
+                }
+                try
+                {
+                    using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                    using (Stream s = resp.GetResponseStream())
+                    using (StreamReader sr = new StreamReader(s, Encoding.UTF8))
+                    {
+                        return ParseJsonObj(sr.ReadToEnd());
+                    }
+                }
+                catch (WebException wex)
+                {
+                    if (wex.Response != null)
+                    {
+                        using (Stream s = wex.Response.GetResponseStream())
+                        using (StreamReader sr = new StreamReader(s, Encoding.UTF8))
+                        {
+                            Dictionary<string, object> parsed = ParseJsonObj(sr.ReadToEnd());
+                            if (parsed != null && parsed.Count > 0) return parsed;
+                        }
+                    }
+                    throw;
+                }
+            });
+        }
+
+        public async Task<byte[]> DownloadBytesAsync(string pathAndQuery, int timeoutMs)
+        {
+            ReloadEndpointsAndToken();
+            string resolvedBase = GatewayBase;
+            return await Task.Run(delegate()
+            {
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(resolvedBase + pathAndQuery);
+                req.Method = "GET";
+                req.Timeout = timeoutMs;
+                req.ReadWriteTimeout = timeoutMs;
+                if (!string.IsNullOrEmpty(ControlToken))
+                {
+                    req.Headers["x-qq-control-token"] = ControlToken;
+                }
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (Stream s = resp.GetResponseStream())
+                using (MemoryStream ms = new MemoryStream())
+                {
+                    byte[] buf = new byte[16384];
+                    int read;
+                    while ((read = s.Read(buf, 0, buf.Length)) > 0)
+                    {
+                        ms.Write(buf, 0, read);
+                    }
+                    return ms.ToArray();
+                }
+            });
+        }
+
         public static JavaScriptSerializer CreateSerializer()
         {
             JavaScriptSerializer ser = new JavaScriptSerializer();

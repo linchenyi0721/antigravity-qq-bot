@@ -214,6 +214,14 @@ struct MainShellView: View {
                         }
                         .buttonStyle(GlassSecondaryButtonStyle())
 
+                        Button {
+                            Task { await client.runSelfCheckNow(autoHeal: true) }
+                        } label: {
+                            Label(client.isRunningSelfCheck ? "自检中..." : "一键自检", systemImage: "stethoscope")
+                        }
+                        .buttonStyle(GlassSecondaryButtonStyle())
+                        .disabled(client.isRunningSelfCheck)
+
                         Spacer()
 
                         Button {
@@ -251,6 +259,7 @@ struct MainShellView: View {
                         case .overview: OverviewWorkspaceView(client: client)
                         case .traces: TracesWorkspaceView(client: client)
                         case .memory: MemoryWorkspaceView(client: client)
+                        case .collections: CollectionsWorkspaceView(client: client, store: client.collections)
                         case .persona: PersonaWorkspaceView(client: client)
                         case .settings: SettingsWorkspaceView(client: client)
                         case .simulator: SimulatorWorkspaceView(client: client)

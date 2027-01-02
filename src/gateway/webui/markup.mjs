@@ -7,9 +7,11 @@
 
 import { BAND_COLORS as B, SKIN_CATALOG, TAB_BANDS as T } from './theme.mjs';
 import { pxUri } from './pixel-art.mjs';
+import { collectionPanel } from '../collections-ui.mjs';
+import { taskPanel } from '../tasks-ui.mjs';
 
 const UI_GLYPHS = Object.freeze({
-  overview: '◉', qqlogin: '◈', traces: '◇', memory: '❖', persona: '✦', settings: '⚙', simulator: '▷',
+  overview: '◉', qqlogin: '◈', traces: '◇', memory: '❖', collections: '▤', persona: '✦', settings: '⚙', simulator: '▷',
   refresh: '↻', shield: '✓', mute: '♪', moon: '☾', star: '✦', globe: '↗', pen: '✎',
   modeSimple: '✦', modePro: '⚙',
 });
@@ -25,9 +27,9 @@ function dualLabel(simpleText, proText) {
   return `<span class="lbl-simple">${simpleText}</span><span class="lbl-pro">${proText}</span>`;
 }
 
-function navBtn(tab, iconKey, simpleLabel, proLabel, active = false, proOnly = false) {
+function navBtn(tab, iconKey, simpleLabel, proLabel, active = false, proOnly = false, extraHtml = '') {
   const cls = `nav-btn${active ? ' active' : ''}${proOnly ? ' pro-only' : ''}`;
-  const labelHtml = simpleLabel === proLabel ? `<span>${proLabel}</span>` : dualLabel(simpleLabel, proLabel);
+  const labelHtml = simpleLabel === proLabel ? `<span>${proLabel}${extraHtml}</span>` : `${dualLabel(simpleLabel, proLabel)}${extraHtml}`;
   return `<button class="${cls}" data-tab="${tab}" style="--band:${T[tab]}" onclick="switchTab('${tab}')">${pxImg(iconKey)}${labelHtml}</button>`;
 }
 
@@ -91,8 +93,9 @@ export function renderBody(safeDefault) {
     ${navBtn('qqlogin', 'qqlogin', 'QQ 扫码与群开关', 'QQ 账号与登录')}
     ${navBtn('traces', 'traces', '思考过程与上下文', '思考过程与上下文', false, true)}
     ${navBtn('memory', 'memory', '记忆与好感度', '四层记忆管理')}
+    ${navBtn('collections', 'collections', '书库与表情', '书库与表情')}
     ${navBtn('persona', 'persona', '人设与性格', '人格设定工作室')}
-    ${navBtn('settings', 'settings', '常用设置', 'QQ 与系统配置')}
+    ${navBtn('settings', 'settings', '常用设置', 'QQ 与系统配置', false, false, '<span id="taskCount" style="color:var(--warn);font-size:11px;margin-left:4px"></span>')}
     ${navBtn('simulator', 'simulator', '上下文沙盒调试', '上下文沙盒调试', false, true)}
 
     <div class="side-footer">
@@ -409,6 +412,9 @@ export function renderBody(safeDefault) {
         </div>
       </section>
 
+      <!-- TAB: COLLECTIONS (Book Library & Verified Sticker Reactions) -->
+      ${collectionPanel}
+
       <!-- TAB: PERSONA -->
       <section class="tab" id="tab-persona" style="--band:${T.persona}">
         <div class="page-title"><h2>${pxImg('persona')} ${dualLabel('人设与说话性格', '人格设定工作室')}</h2><span class="sub only-pixel">CHARACTER SHEET</span><span class="sub only-cyber">// PERSONA.CORE</span></div>
@@ -444,6 +450,7 @@ export function renderBody(safeDefault) {
             ${SKIN_CATALOG.map((s) => `<button type="button" class="skin-pill" data-skin-id="${s.id}" onclick="applySkin('${s.id}')" style="flex-direction:column;align-items:flex-start;gap:3px;padding:8px 13px"><span class="row" style="gap:7px"><span class="skin-dot" style="background:${s.swatch}"></span><strong>${s.label}</strong></span><span class="muted" style="font-size:11px">${s.summary}</span></button>`).join('')}
           </div>
         </div>
+        ${taskPanel}
         <div class="card pro-only" style="--band:${B.morfonica}">
           <h3><span>原生 NTQQ 协议引擎 &amp; 桌面操控 (Computer Use) 实时自检</span><button class="btn sec sm" onclick="refreshCuaHealth()">${pxImg('refresh', 'px-ico sm')} 重新自检</button></h3>
           <div class="grid2">
@@ -690,6 +697,7 @@ export function renderBody(safeDefault) {
             <input id="simUserId" value="10001" placeholder="模拟发言者 QQ" style="width:140px" />
             <input id="simSender" value="测试群友" placeholder="发言者昵称" style="width:150px" />
             <input id="simText" placeholder="输入一句模拟群消息，例如：@你 你觉得电子工程和音乐有什么共同点？" style="flex:1;min-width:240px" />
+            ${sw('simAt', '@ 机器人', 'checked')}
           </div>
           <div class="row mt8">
             <button class="btn sec" onclick="simPreview(false)">仅预览上下文 (0 Token)</button>

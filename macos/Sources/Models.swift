@@ -5,6 +5,7 @@ enum WorkspaceTab: String, CaseIterable, Identifiable {
     case overview = "overview"
     case traces = "traces"
     case memory = "memory"
+    case collections = "collections"
     case persona = "persona"
     case settings = "settings"
     case simulator = "simulator"
@@ -17,6 +18,7 @@ enum WorkspaceTab: String, CaseIterable, Identifiable {
         case .overview: return "总览与实时事件"
         case .traces: return "思考过程与上下文"
         case .memory: return "四层记忆管理"
+        case .collections: return "书库与表情"
         case .persona: return "人格设定工作室"
         case .settings: return "模型与系统配置"
         case .simulator: return "上下文沙盒调试"
@@ -29,6 +31,7 @@ enum WorkspaceTab: String, CaseIterable, Identifiable {
         case .overview: return "chart.bar.xaxis"
         case .traces: return "brain.head.profile"
         case .memory: return "square.stack.3d.up"
+        case .collections: return "books.vertical"
         case .persona: return "sparkles"
         case .settings: return "gearshape.2"
         case .simulator: return "flask"
@@ -85,6 +88,8 @@ struct NtqqStatus: Codable, Equatable {
     var selfUid: String?
     var selfNick: String?
     var avatarUrl: String?
+    var msfOnline: Bool?
+    var kickedOffline: Bool?
     var reverseWsUrl: String?
     var reverseWsConnected: Bool?
     var qr: NtqqQrInfo?
@@ -104,11 +109,38 @@ struct NtqqStatus: Codable, Equatable {
     )
 }
 
+struct GatewayEventSnapshot: Codable {
+    var type: String?
+    var summary: String?
+    var tsMs: Double?
+}
+
+struct SelfCheckItem: Codable, Identifiable {
+    var id: String
+    var title: String
+    var status: String
+    var detail: String
+    var latencyMs: Int?
+}
+
+struct SelfCheckReport: Codable {
+    var ok: Bool?
+    var overall: String?
+    var summary: String?
+    var trigger: String?
+    var tsMs: Double?
+    var healedActions: [String]?
+    var checks: [SelfCheckItem]?
+}
+
 struct GatewayStatus: Codable {
     var ok: Bool?
     var onebot: OneBotStatus?
     var runtime: RuntimeStatus?
     var knownChats: [String]?
+    var activeChatKey: String?
+    var recentEvents: [GatewayEventSnapshot]?
+    var selfCheck: SelfCheckReport?
     var memory: MemoryStats?
     var router: RouterSnapshot?
 
@@ -137,6 +169,7 @@ struct GatewayStatus: Codable {
     }
 
     struct RuntimeStatus: Codable {
+        var tasks: TaskStatus?
         var mode: String?
         var model: String?
         var consolidatorModel: String?
@@ -388,6 +421,7 @@ struct AppConfigPayload: Codable {
     var ownerQQ: String?
     var botNames: [String]?
     var allow: AllowBlock?
+    var deny: DenyBlock?
     var onebot: OneBotBlock?
     var runtime: RuntimeBlock?
     var social: SocialBlock?
@@ -402,6 +436,10 @@ struct AppConfigPayload: Codable {
         }
     }
 
+    struct DenyBlock: Codable {
+        var users: [String]?
+    }
+
     struct OneBotBlock: Codable {
         var transport: String?
         var reverseWs: ReverseWsBlock?
@@ -413,6 +451,7 @@ struct AppConfigPayload: Codable {
     }
 
     struct RuntimeBlock: Codable {
+        var tasks: TaskOptions?
         var model: String?
         var consolidatorModel: String?
         var maxEpisodeTurns: Int?
@@ -443,6 +482,7 @@ struct ConfigResponse: Codable {
 }
 
 struct SimulatorResponse: Codable {
+    var task: TaskRoute?
     var ok: Bool?
     var error: String?
     var toolSchemaTokensEst: Int?
@@ -454,6 +494,68 @@ struct SimulatorResponse: Codable {
         var tokensEst: Int?
         var text: String?
     }
+}
+
+struct TaskOptions: Codable {
+    var access: String?
+    var maxPerHour: Int?
+}
+
+struct TaskRoute: Codable {
+    var kind: String
+    var model: String?
+    var reason: String?
+    var app: String?
+
+    var label: String {
+        let title = ["chat": "普通聊天", "summary": "聊天摘要", "numbers": "数字统计", "analysis": "分析", "document": "指定资料",
+                     "url": "阅读链接", "search": "联网检索", "stats": "消息统计",
+                     "approval": "主人确认", "clarify": "需要补充或权限不足", "desktop": "指定应用"]
+        return [title[kind] ?? kind, app ?? "", model ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+}
+
+struct TaskStatus: Codable {
+    var access: String
+    var pending: Int
+    var active: [TaskRoute]
+    var budget: Budget
+    var last: Last?
+
+    struct Budget: Codable {
+        var limit: Int
+        var used: Int
+    }
+
+    struct Last: Codable {
+        var kind: String
+        var requestedModel: String
+        var actualModel: String
+        var elapsedMs: Double
+        var state: String
+        var delivered: Bool
+        var archived: Bool?
+    }
+}
+
+struct TaskReview: Decodable, Identifiable {
+    let id: String
+    let chatKey: String
+    let userId: String
+    let request: String
+    let expiresAtMs: Double
+    let draft: Draft?
+
+    struct Draft: Decodable {
+        let target: String
+        let text: String
+    }
+}
+
+struct TaskReviewResult: Decodable {
+    let ok: Bool
+    let pending: [TaskReview]?
+    let error: String?
 }
 
 struct AnyCodableValue: Codable {

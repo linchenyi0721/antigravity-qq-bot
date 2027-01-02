@@ -13,7 +13,10 @@ import {
   savePersonaWithBackup,
 } from '../config.mjs';
 import { packChatTurn, resolveChatFrame, sharedGroupsForChat } from '../memory/chat-context.mjs';
+import { ModelChecks } from '../runtime/task-session.mjs';
 import { parsePromptSections } from '../runtime/transcript-reader.mjs';
+import { describePlan } from '../tasks/routing.mjs';
+import { serveCollections } from './collections-api.mjs';
 import { renderManagementWebUi } from './webui.mjs';
 
 function readBody(req, maxBytes = 512 * 1024) {
@@ -52,6 +55,7 @@ export class ControlApiServer {
     this.server = null;
     this.sseClients = new Set();
     this.recentEvents = [];
+    this.modelChecks = new ModelChecks();
   }
 
   publishEvent(type, summary, data = {}) {
@@ -152,6 +156,35 @@ export class ControlApiServer {
       }
 
       try {
+        if (url.pathname.startsWith('/api/tasks/') || url.pathname === '/api/mcp/app') {
+          if (!this._isLoopbackRequest(req) || !this._isHeaderAuthorized(req)) {
+            return sendJson(res, 401, { ok: false, error: 'Local control header required.' });
+          }
+          if (req.method === 'GET' && url.pathname === '/api/tasks/reviews') {
+            return sendJson(res, 200, { ok: true, pending: this.gateway.tasks.reviews.list() });
+          }
+          if (req.method === 'POST') {
+            const body = JSON.parse((await readBody(req, url.pathname === '/api/tasks/reviews' ? 8192 : 512)) || '{}');
+            if (url.pathname === '/api/tasks/probe') return sendJson(res, 200, await this.modelChecks.check(this.gateway.runtime, body));
+            if (url.pathname === '/api/tasks/reviews') {
+              const result = await this.gateway.tasks.reviews.decide(body);
+              this.publishEvent('task_review', result.ok ? '已处理本机确认请求' : '确认未完成，请核对请求');
+              return sendJson(res, 200, result);
+            }
+            if (url.pathname === '/api/mcp/app') return sendJson(res, 200, await this.gateway.tasks.appRequest(body));
+          }
+          return sendJson(res, 404, { ok: false });
+        }
+        if (url.pathname.startsWith('/api/collections/')) {
+          if (!this._isLoopbackRequest(req) || !this._isHeaderAuthorized(req)) {
+            return sendJson(res, 401, { ok: false, error: 'Local control header required.' });
+          }
+          try {
+            return await serveCollections({ memory: this.gateway.memory, req, res, url, sendJson, readBody });
+          } catch {
+            return sendJson(res, 400, { ok: false, error: '本机资料操作失败，请检查文件和可用空间' });
+          }
+        }
         if (req.method === 'GET' && url.pathname === '/') {
           res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
           res.end(renderManagementWebUi(this._defaultChatKey()));
@@ -373,6 +406,8 @@ export class ControlApiServer {
             userId: String(body.userId || '10001'),
             senderName: String(body.senderName || '测试群友'),
             isSelf: false,
+            atSelf: body.atSelf === true,
+            wakeReason: body.replyToBot === true ? 'reply_to_bot' : undefined,
             content: String(body.content || ''),
             tsMs: nowMs,
           };
@@ -392,12 +427,13 @@ export class ControlApiServer {
           });
           const { text, chars, tokensEst, autoRecalls } = packChatTurn(memory, config, info, {
             recentMessages: recent, triggerSummary: 'Dry-Run Simulator Preview', nowMs,
-            incomingSeqs: mockMsg.content ? [mockMsg.seq] : null,
+            incomingSeqs: mockMsg.content ? [mockMsg.seq] : null, preview: true,
           });
           const frame = { text, chars, tokensEst };
           return sendJson(res, 200, {
             ok: true,
             frame,
+            task: describePlan(this.gateway.tasks?.plan(chatKey, [mockMsg], [])),
             toolSchemaTokensEst: this.gateway.mcpBundle.schemaTokensEst,
             autoRecalls,
             sections: parsePromptSections(frame.text),
@@ -458,6 +494,18 @@ export class ControlApiServer {
             out
           );
           return sendJson(res, 200, { ok: true, ...out });
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/mcp/book') {
+          const body = JSON.parse((await readBody(req, 8192)) || '{}');
+          const out = this.gateway.memory.books?.lookup(String(body.chat_key), body.query, body.limit);
+          return sendJson(res, 200, out || { ok: false, error: 'Book library unavailable.' });
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/mcp/sticker') {
+          const body = JSON.parse((await readBody(req)) || '{}');
+          const out = this.gateway.memory.stickers?.learn(String(body.chat_key), body.term, body.meaning);
+          return sendJson(res, 200, out || { ok: false, error: 'Sticker album unavailable.' });
         }
 
         if (req.method === 'POST' && url.pathname === '/api/mcp/send') {

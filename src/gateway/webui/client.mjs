@@ -8,7 +8,7 @@
 function clientMain() {
   const token = new URLSearchParams(location.search).get('token') || '';
   const NTQQ_DIRECT = 'http://127.0.0.1:3191';
-  const TAB_IDS = ['overview', 'qqlogin', 'traces', 'memory', 'persona', 'settings', 'simulator'];
+  const TAB_IDS = ['overview', 'qqlogin', 'traces', 'memory', 'collections', 'persona', 'settings', 'simulator'];
   const PALETTE = [BAND.popipa, BAND.roselia, BAND.pasupare, BAND.hhw, BAND.morfonica, BAND.afterglow, BAND.ras, BAND.mujica];
   let activeTraceId = null;
   let ntqqAllowGroups = [];
@@ -211,6 +211,10 @@ function clientMain() {
     });
   }
 
+  // ---------------- standalone tasks & collections ----------------
+  const taskCenter = installTaskCenter(api, toast, refreshAll);
+  const reloadCollections = installCollections(api, esc, token);
+
   // ---------------- tabs ----------------
   function switchTab(name) {
     if (!TAB_IDS.includes(name)) return;
@@ -219,6 +223,7 @@ function clientMain() {
     if (name === 'qqlogin') ntqqRefresh();
     if (name === 'traces') loadTraces();
     if (name === 'memory') loadMemoryTab();
+    if (name === 'collections') reloadCollections();
     if (name === 'persona') loadPersonaTab();
     if (name === 'settings') loadSettingsTab();
   }
@@ -488,6 +493,7 @@ function clientMain() {
     ].join('');
     $('statusJson').textContent = JSON.stringify({ onebot: st.onebot, runtime: st.runtime, router: st.router }, null, 2);
     renderSelfCheckReport(st.selfCheck);
+    taskCenter.render(st.runtime && st.runtime.tasks);
 
     if (!statusOnly) {
       const cfgRes = await api('/api/config');
@@ -914,6 +920,7 @@ function clientMain() {
     $('cfgCuaOwnerGroupAt').checked = rt.computerUseAllowOwnerGroupAt !== false;
     $('cfgKeepDisplayAwake').checked = rt.keepDisplayAwake === true;
     if ($('cfgArchiveRetiredEpisodes')) $('cfgArchiveRetiredEpisodes').checked = rt.archiveRetiredEpisodes !== false;
+    taskCenter.load(rt.tasks);
     $('cfgTransport').value = ob.transport || 'reverse-ws';
     $('cfgReverseWsPort').value = (ob.reverseWs && ob.reverseWs.port) ?? 3021;
     $('cfgReverseWsPath').value = (ob.reverseWs && ob.reverseWs.path) || '/onebot/v11/ws';
@@ -1151,6 +1158,7 @@ function clientMain() {
         computerUseAllowOwnerGroupAt: $('cfgCuaOwnerGroupAt').checked,
         keepDisplayAwake: $('cfgKeepDisplayAwake').checked,
         archiveRetiredEpisodes: $('cfgArchiveRetiredEpisodes') ? $('cfgArchiveRetiredEpisodes').checked : true,
+        tasks: taskCenter.patch(),
       },
       social: {
         personaDrivenEngagement: $('cfgPersonaDriven').checked,
@@ -1176,14 +1184,16 @@ function clientMain() {
     const sender = $('simSender').value.trim() || '测试群友';
     const content = $('simText').value.trim();
     if (!content) return toast('先输入一句模拟群消息吧 ♪');
+    const atSelf = $('simAt') ? $('simAt').checked : true;
     const r = await api('/api/simulator/preview', {
       method: 'POST',
-      body: JSON.stringify({ chatKey: getChatKey(), userId: $('simUserId').value.trim() || '10001', senderName: sender, content, persist }),
+      body: JSON.stringify({ chatKey: getChatKey(), userId: $('simUserId').value.trim() || '10001', senderName: sender, content, persist, atSelf }),
     });
     if (!r || !r.ok) { toast('失败: ' + ((r && r.error) || '')); return; }
+    const taskLine = r.task ? (' · 任务分流：' + esc(taskCenter.desc(r.task))) : '';
     $('simOut').innerHTML =
       '<div class="chat"><div class="bubble in"><span class="who">' + esc(sender) + '</span>' + esc(content) + '</div>'
-      + '<div class="bubble out"><span class="who">★ Agent 将看到</span>总估算 ' + esc(r.frame && r.frame.tokensEst) + ' tokens (+ ~' + esc(r.toolSchemaTokensEst) + ' 工具 Schema) · 自动预召回 ' + ((r.autoRecalls && r.autoRecalls.length) || 0) + ' 条</div></div>'
+      + '<div class="bubble out"><span class="who">★ Agent 将看到</span>总估算 ' + esc(r.frame && r.frame.tokensEst) + ' tokens (+ ~' + esc(r.toolSchemaTokensEst) + ' 工具 Schema) · 自动预召回 ' + ((r.autoRecalls && r.autoRecalls.length) || 0) + ' 条' + taskLine + '</div></div>'
       + (r.sections || []).map((s, idx) =>
           '<div class="ctx-section"><div class="ctx-head" data-act="toggle-next"><span><span style="color:' + PALETTE[idx % PALETTE.length] + '">★</span> [' + esc(s.name) + ']</span><span class="muted">' + s.chars + ' 字符 · ~' + s.tokensEst + ' tok</span></div><div class="ctx-body">' + esc(s.content) + '</div></div>').join('');
     if (persist) refreshAll();
@@ -1192,7 +1202,7 @@ function clientMain() {
   // ---------------- live feed / SSE ----------------
   const EVT_COLOR = {
     message_in: BAND.popipa, message_out: BAND.pasupare, send: BAND.pasupare, turn_start: BAND.morfonica,
-    turn_done: BAND.pasupare, consolidate_done: BAND.hhw, sticker_collected: BAND.hhw, episodes_swept: BAND.morfonica, selfcheck: BAND.ras, error: BAND.afterglow, warn: BAND.hhw,
+    turn_done: BAND.pasupare, consolidate_done: BAND.hhw, sticker_collected: BAND.hhw, task_review: BAND.hhw, episodes_swept: BAND.morfonica, selfcheck: BAND.ras, error: BAND.afterglow, warn: BAND.hhw,
   };
   function feedRowHtml(ev) {
     const c = EVT_COLOR[ev.type] || (String(ev.type || '').includes('error') ? BAND.afterglow : BAND.roselia);
@@ -1212,7 +1222,7 @@ function clientMain() {
         try {
           const evt = JSON.parse(e.data);
           appendFeed(evt);
-          if (evt.type === 'turn_done' || evt.type === 'message_in') refreshAll();
+          if (evt.type === 'turn_done' || evt.type === 'message_in' || evt.type === 'task_review') refreshAll();
           if (evt.type === 'sticker_collected' && isTabActive('settings')) loadStickerGallery();
         } catch {}
       };
@@ -1280,10 +1290,12 @@ function clientMain() {
 }
 
 import { pxUri } from './pixel-art.mjs';
+import { installCollections } from '../collections-ui.mjs';
+import { installTaskCenter } from '../tasks-ui.mjs';
 
 export function renderClientScript(bandColors) {
   const src = clientMain.toString();
   const body = src.slice(src.indexOf('{') + 1, src.lastIndexOf('}'));
   const modeIcons = { simple: pxUri('modeSimple'), pro: pxUri('modePro') };
-  return `const BAND = ${JSON.stringify(bandColors)};\nconst PX_MODE_ICONS = ${JSON.stringify(modeIcons)};\n${body}`;
+  return `const BAND = ${JSON.stringify(bandColors)};\nconst PX_MODE_ICONS = ${JSON.stringify(modeIcons)};\n${installTaskCenter.toString()}\n${installCollections.toString()}\n${body}`;
 }

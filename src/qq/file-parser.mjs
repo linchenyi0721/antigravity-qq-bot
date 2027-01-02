@@ -1095,6 +1095,7 @@ export function stageAudioForInspection(
         }
       } catch {}
     }
+    try { fs.unlinkSync(outWav); } catch {}
     return {
       ok: false,
       sourceFormat: 'silk_v3',
@@ -1103,6 +1104,7 @@ export function stageAudioForInspection(
   }
 
   // 3. AMR-NB / AMR-WB / WMA / CAF / AIFF / WEBM -> 24kHz 16-bit mono WAV via FFmpeg (or macOS afconvert)
+  let converted = false;
   try {
     execFileSync(
       'ffmpeg',
@@ -1114,7 +1116,9 @@ export function stageAudioForInspection(
         env: cleanEnv,
       }
     );
+    converted = true;
   } catch {
+    try { fs.unlinkSync(outWav); } catch {}
     if (process.platform === 'darwin' && fs.existsSync('/usr/bin/afconvert')) {
       try {
         execFileSync('/usr/bin/afconvert', ['-f', 'WAVE', '-d', 'LEI16@24000', srcPath, outWav], {
@@ -1122,11 +1126,12 @@ export function stageAudioForInspection(
           stdio: 'ignore',
           env: cleanEnv,
         });
+        converted = true;
       } catch {}
     }
   }
 
-  if (fs.existsSync(outWav)) {
+  if (converted && fs.existsSync(outWav)) {
     const outStat = fs.statSync(outWav);
     if (outStat.size > 44) {
       return {
@@ -1142,6 +1147,7 @@ export function stageAudioForInspection(
     }
   }
 
+  try { fs.unlinkSync(outWav); } catch {}
   return {
     ok: false,
     sourceFormat: fmt.ext.replace(/^\./, '') || 'unknown',

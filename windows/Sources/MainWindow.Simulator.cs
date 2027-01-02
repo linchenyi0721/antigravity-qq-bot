@@ -15,6 +15,7 @@ namespace AntigravityQQStudio
         private TextBox _simUserBox;
         private TextBox _simSenderBox;
         private TextBox _simInputBox;
+        private CheckBox _simAtSelfChk;
         private StackPanel _simOutput;
 
         private UIElement BuildSimulatorTab()
@@ -29,6 +30,8 @@ namespace AntigravityQQStudio
             _simSenderBox = Ui.Input("测试群友", 150);
             r1.Children.Add(Ui.Field("模拟发言者 QQ", _simUserBox));
             r1.Children.Add(Ui.Field("发言者昵称", _simSenderBox));
+            _simAtSelfChk = new CheckBox { Content = "@ 机器人（模拟直接点名 / 预览独立任务分流）", IsChecked = true, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(6, 0, 0, 8) };
+            r1.Children.Add(_simAtSelfChk);
             body.Children.Add(r1);
             _simInputBox = Ui.Input("周末去哪聚餐比较好？", 0);
             body.Children.Add(Ui.Field("模拟群消息（例如：@你 你觉得电子工程和音乐有什么共同点？）", _simInputBox));
@@ -59,6 +62,7 @@ namespace AntigravityQQStudio
                 body["senderName"] = sender;
                 body["content"] = content;
                 body["persist"] = persist;
+                body["atSelf"] = _simAtSelfChk == null || _simAtSelfChk.IsChecked == true;
                 Dictionary<string, object> res = await _client.RequestJsonAsync(_client.GatewayBase, "/api/simulator/preview", "POST", body, 8000);
                 if (!BackendClient.GetBool(res, "ok", false))
                 {
@@ -66,11 +70,14 @@ namespace AntigravityQQStudio
                     return;
                 }
                 Dictionary<string, object> frame = BackendClient.GetObj(res, "frame");
+                Dictionary<string, object> taskPlan = BackendClient.GetObj(res, "task");
+                string taskDesc = FormatTaskPlanDesc(taskPlan);
+                string taskSuffix = string.IsNullOrEmpty(taskDesc) ? "" : (" · 任务分流：" + taskDesc);
                 ArrayList recalls = BackendClient.GetList(res, "autoRecalls");
                 _simOutput.Children.Clear();
                 _simOutput.Children.Add(Ui.Bubble(sender, content, false));
                 _simOutput.Children.Add(Ui.Bubble("★ Agent 将看到",
-                    "总估算 " + BackendClient.GetInt(frame, "tokensEst", 0) + " tokens (+ ~" + BackendClient.GetInt(res, "toolSchemaTokensEst", 0) + " 工具 Schema) · 自动预召回 " + recalls.Count + " 条",
+                    "总估算 " + BackendClient.GetInt(frame, "tokensEst", 0) + " tokens (+ ~" + BackendClient.GetInt(res, "toolSchemaTokensEst", 0) + " 工具 Schema) · 自动预召回 " + recalls.Count + " 条" + taskSuffix,
                     true));
                 ArrayList sections = BackendClient.GetList(res, "sections");
                 for (int i = 0; i < sections.Count; i++)

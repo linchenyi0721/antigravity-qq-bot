@@ -25,6 +25,7 @@ namespace AntigravityQQStudio
         private static readonly string[] TtsEdgeVoiceIds = new string[] { "zh-CN-XiaoyiNeural", "zh-CN-XiaoxiaoNeural", "zh-CN-XiaoshuangNeural", "ja-JP-NanamiNeural" };
         private static readonly string[] TtsLangValues = new string[] { "zh", "ja", "auto" };
         private static readonly string[] StickerSendModeValues = new string[] { "mixed", "pure_only", "with_text" };
+        private static readonly string[] TaskAccessValues = new string[] { "owner", "allowlist", "off" };
 
         private TextBox _cfgOwnerBox, _cfgGroupsBox, _cfgPrivateBox, _cfgDenyUsersBox, _cfgBotNamesBox;
         private ComboBox _cfgModelBox, _cfgConsModelBox, _cfgTransportCombo;
@@ -47,6 +48,11 @@ namespace AntigravityQQStudio
         private WrapPanel _cuaChips;
         private TextBlock _cuaHint;
         private StackPanel _settingsSpeakPanel;
+        private ComboBox _cfgTaskAccessCombo;
+        private TextBox _cfgTaskLimitBox;
+        private TextBlock _lblTaskUsage, _lblLastTask, _lblReviewHeading;
+        private StackPanel _taskReviewsPanel;
+        private int _lastKnownTaskPending = -1;
         private readonly List<string> _draftSpeakGroups = new List<string>();
         private readonly Dictionary<string, Button> _skinSwatchBtns = new Dictionary<string, Button>();
 
@@ -96,6 +102,58 @@ namespace AntigravityQQStudio
                 "🎨 界面主题与看板挂件切换（纯净无小人 / 软萌团子喵 / 赛博战术雷达 / 千早爱音像素舞台）",
                 "🎨 界面主题与专属看板引擎 (布局材质、标题品牌、像素舞台与左下角看板挂件整套联动切换)",
                 BandColors.Mujica, skinWrap, null));
+
+            // ----- Standalone Verified Tasks & Local Forwarding Approval Center -----
+            StackPanel taskBody = new StackPanel();
+            _cfgTaskAccessCombo = Ui.Combo(0, false, new string[]
+            {
+                "仅主人（安全默认 · 仅 ownerQQ 可触发独立任务）",
+                "所有白名单群成员和好友（含群内每位成员）",
+                "关闭独立任务"
+            });
+            _cfgTaskAccessCombo.SelectedIndex = 0;
+            _cfgTaskLimitBox = Ui.Input("24", 0);
+            taskBody.Children.Add(Ui.Columns(
+                Ui.Field("谁可以发起独立任务", _cfgTaskAccessCombo),
+                Ui.Field("每小时新建对话上限 (1~120)", _cfgTaskLimitBox),
+                1.4, 1));
+
+            TextBlock taskHint = Ui.Muted("普通聊天沿用主模型；检索和分析自动分流 Neon / Carbon 的 Low·Medium；简单计数直接查本机 SQLite 归档。群内操作电脑须本人 @ 机器人并点名应用，任务只执行已绑定动作，不开放全部桌面工具。");
+            taskHint.LineHeight = 19;
+            taskHint.Margin = new Thickness(0, 2, 0, 6);
+            taskBody.Children.Add(taskHint);
+
+            _lblLastTask = Ui.Text("还没有执行独立任务", 12, FontWeights.SemiBold, "Bd.Primary");
+            _lblLastTask.Margin = new Thickness(0, 0, 0, 10);
+            taskBody.Children.Add(_lblLastTask);
+
+            DockPanel revHdr = new DockPanel { Margin = new Thickness(0, 2, 0, 6) };
+            Button btnRefreshRev = Ui.SmallBtn("刷新待确认", null);
+            btnRefreshRev.Margin = new Thickness(0);
+            btnRefreshRev.Click += async delegate { await LoadTaskReviewsAsync(); };
+            DockPanel.SetDock(btnRefreshRev, Dock.Right);
+            revHdr.Children.Add(btnRefreshRev);
+            _lblReviewHeading = Ui.Text("需主人确认 · 0", 12.5, FontWeights.Black, "Bd.Text");
+            _lblReviewHeading.VerticalAlignment = VerticalAlignment.Center;
+            revHdr.Children.Add(_lblReviewHeading);
+            taskBody.Children.Add(revHdr);
+
+            TextBlock revRule = Ui.Muted("只有明确号码和原文的白名单请求可以确认代发，例如「发给 QQ 号码：原文」。付款、删改、系统设置由你亲自接手，10 分钟后自动过期。");
+            revRule.LineHeight = 18;
+            revRule.Margin = new Thickness(0, 0, 0, 8);
+            taskBody.Children.Add(revRule);
+
+            _taskReviewsPanel = new StackPanel();
+            _taskReviewsPanel.Children.Add(Ui.Muted("暂无需要处理的请求"));
+            Border revWell = Ui.Well(_taskReviewsPanel);
+            revWell.Margin = new Thickness(0);
+            taskBody.Children.Add(revWell);
+
+            _lblTaskUsage = Ui.Muted("近一小时 0 / 24 · 运行中 0");
+            page.Children.Add(DualCard(
+                "独立任务与需主人确认代发（检索/分析自动分流 · 跨人传话须主人本机确认）",
+                "独立核实任务分流 (TaskRunner · Neon/Carbon) & 本机主人确认代发中心",
+                BandColors.Morfonica, taskBody, _lblTaskUsage));
 
             // ----- Engine & CUA health (Pro Only) -----
             StackPanel engL = new StackPanel();
@@ -591,6 +649,18 @@ namespace AntigravityQQStudio
                     _cfgKeepAwakeChk.IsChecked = BackendClient.GetBool(rt, "keepDisplayAwake", false);
                     _cfgArchiveEpChk.IsChecked = BackendClient.GetBool(rt, "archiveRetiredEpisodes", true);
 
+                    Dictionary<string, object> rtTasks = BackendClient.GetObj(rt, "tasks");
+                    if (_cfgTaskAccessCombo != null)
+                    {
+                        int taIdx = Array.IndexOf(TaskAccessValues, BackendClient.GetStr(rtTasks, "access", "owner"));
+                        _cfgTaskAccessCombo.SelectedIndex = taIdx >= 0 ? taIdx : 0;
+                    }
+                    if (_cfgTaskLimitBox != null)
+                    {
+                        _cfgTaskLimitBox.Text = BackendClient.GetInt(rtTasks, "maxPerHour", 24).ToString(CultureInfo.InvariantCulture);
+                    }
+                    await LoadTaskReviewsAsync();
+
                     Dictionary<string, object> ob = BackendClient.GetObj(cfg, "onebot");
                     string trn = BackendClient.GetStr(ob, "transport", "reverse-ws");
                     int tIdx = Array.IndexOf(TransportValues, trn);
@@ -762,6 +832,17 @@ namespace AntigravityQQStudio
                 rt["computerUseAllowOwnerGroupAt"] = _cfgCuaGroupChk.IsChecked == true;
                 rt["keepDisplayAwake"] = _cfgKeepAwakeChk.IsChecked == true;
                 rt["archiveRetiredEpisodes"] = _cfgArchiveEpChk.IsChecked == true;
+                if (_cfgTaskAccessCombo != null && _cfgTaskLimitBox != null)
+                {
+                    int taIdx = _cfgTaskAccessCombo.SelectedIndex;
+                    int taskLimit;
+                    if (!int.TryParse((_cfgTaskLimitBox.Text ?? "").Trim(), out taskLimit)) taskLimit = 24;
+                    taskLimit = Math.Max(1, Math.Min(120, taskLimit));
+                    Dictionary<string, object> tasksPatch = new Dictionary<string, object>();
+                    tasksPatch["access"] = (taIdx >= 0 && taIdx < TaskAccessValues.Length) ? TaskAccessValues[taIdx] : "owner";
+                    tasksPatch["maxPerHour"] = taskLimit;
+                    rt["tasks"] = tasksPatch;
+                }
 
                 int maxWakesHr;
                 if (!int.TryParse(_cfgMaxWakesHrBox.Text.Trim(), out maxWakesHr)) maxWakesHr = 240;
@@ -1186,6 +1267,232 @@ namespace AntigravityQQStudio
                 ShowToast("表情包图库已刷新 ★");
             }
             catch { }
+        }
+
+        internal static string FormatTaskPlanDesc(Dictionary<string, object> p)
+        {
+            if (p == null) return "";
+            string rawKind = BackendClient.GetStr(p, "kind", "");
+            string kindLabel = rawKind;
+            switch (rawKind)
+            {
+                case "chat": kindLabel = "普通聊天"; break;
+                case "summary": kindLabel = "聊天摘要"; break;
+                case "numbers": kindLabel = "数字统计"; break;
+                case "search": kindLabel = "联网检索"; break;
+                case "url": kindLabel = "网页阅读"; break;
+                case "analysis": kindLabel = "分析"; break;
+                case "desktop": kindLabel = "指定应用"; break;
+                case "stats": kindLabel = "消息统计"; break;
+                case "document": kindLabel = "指定资料"; break;
+                case "approval": kindLabel = "交给主人确认"; break;
+                case "clarify": kindLabel = "需要补充或权限不足"; break;
+            }
+            List<string> parts = new List<string>();
+            if (!string.IsNullOrEmpty(kindLabel)) parts.Add(kindLabel);
+            string app = BackendClient.GetStr(p, "app", "");
+            if (!string.IsNullOrEmpty(app)) parts.Add(app);
+            string model = BackendClient.GetStr(p, "model", "");
+            if (!string.IsNullOrEmpty(model)) parts.Add(model);
+            return string.Join(" · ", parts.ToArray());
+        }
+
+        private void RenderTaskRuntimeStatus(Dictionary<string, object> tasks)
+        {
+            if (tasks == null) return;
+            Dictionary<string, object> budget = BackendClient.GetObj(tasks, "budget");
+            ArrayList active = BackendClient.GetList(tasks, "active");
+            Dictionary<string, object> last = BackendClient.GetObj(tasks, "last");
+            int pending = BackendClient.GetInt(tasks, "pending", 0);
+
+            if (_lblTaskUsage != null)
+            {
+                _lblTaskUsage.Text = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "近一小时 {0} / {1} · 运行中 {2}",
+                    BackendClient.GetInt(budget, "used", 0),
+                    BackendClient.GetInt(budget, "limit", 24),
+                    active.Count);
+            }
+            if (_lblLastTask != null)
+            {
+                if (active.Count > 0)
+                {
+                    List<string> actNames = new List<string>();
+                    for (int i = 0; i < active.Count; i++)
+                    {
+                        string d = FormatTaskPlanDesc(active[i] as Dictionary<string, object>);
+                        if (!string.IsNullOrEmpty(d)) actNames.Add(d);
+                    }
+                    _lblLastTask.Text = "正在执行：" + string.Join("，", actNames.ToArray());
+                }
+                else if (last != null && last.Count > 0)
+                {
+                    List<string> lp = new List<string>();
+                    lp.Add("最近一次");
+                    string ld = FormatTaskPlanDesc(last);
+                    if (!string.IsNullOrEmpty(ld)) lp.Add(ld);
+                    string reqM = BackendClient.GetStr(last, "requestedModel", "");
+                    lp.Add(string.IsNullOrEmpty(reqM) ? "本机" : reqM);
+                    string actM = BackendClient.GetStr(last, "actualModel", "");
+                    if (!string.IsNullOrEmpty(actM)) lp.Add("实际 " + actM);
+                    string st = BackendClient.GetStr(last, "state", "");
+                    if (!string.IsNullOrEmpty(st)) lp.Add(st);
+                    double elSec = BackendClient.GetDouble(last, "elapsedMs", 0) / 1000.0;
+                    lp.Add(elSec.ToString("0.0", CultureInfo.InvariantCulture) + " 秒");
+                    lp.Add(BackendClient.GetBool(last, "delivered", false) ? "已送达" : "未确认送达");
+                    _lblLastTask.Text = string.Join(" · ", lp.ToArray());
+                }
+                else
+                {
+                    _lblLastTask.Text = "还没有执行独立任务";
+                }
+            }
+            if (_lblReviewHeading != null)
+            {
+                _lblReviewHeading.Text = "需主人确认 · " + pending.ToString(CultureInfo.InvariantCulture);
+            }
+            if (_navTaskBadge != null)
+            {
+                _navTaskBadge.Text = pending > 0 ? ("(" + pending.ToString(CultureInfo.InvariantCulture) + " 待处理)") : "";
+            }
+            if (_lastKnownTaskPending != pending && _activeTab == "settings")
+            {
+                Fire(LoadTaskReviewsAsync());
+            }
+            _lastKnownTaskPending = pending;
+        }
+
+        private async Task LoadTaskReviewsAsync()
+        {
+            if (_taskReviewsPanel == null) return;
+            try
+            {
+                Dictionary<string, object> data = await _client.RequestJsonAsync(_client.GatewayBase, "/api/tasks/reviews", "GET", null, 5000);
+                if (!BackendClient.GetBool(data, "ok", false))
+                {
+                    _taskReviewsPanel.Children.Clear();
+                    _taskReviewsPanel.Children.Add(Ui.Muted("无法读取待确认请求，请点击刷新重试。"));
+                    return;
+                }
+                _taskReviewsPanel.Children.Clear();
+                ArrayList pending = BackendClient.GetList(data, "pending");
+                if (pending.Count == 0)
+                {
+                    _taskReviewsPanel.Children.Add(Ui.Muted("暂无需要处理的请求"));
+                    return;
+                }
+                for (int i = 0; i < pending.Count; i++)
+                {
+                    Dictionary<string, object> item = pending[i] as Dictionary<string, object>;
+                    if (item == null) continue;
+                    string itemId = BackendClient.GetStr(item, "id", "");
+                    string ck = BackendClient.GetStr(item, "chatKey", "");
+                    string uid = BackendClient.GetStr(item, "userId", "");
+                    double expMs = BackendClient.GetDouble(item, "expiresAtMs", 0);
+                    string reqText = BackendClient.GetStr(item, "request", "");
+                    Dictionary<string, object> draft = BackendClient.GetObj(item, "draft");
+
+                    StackPanel row = new StackPanel();
+                    row.Children.Add(Ui.Muted(ck + " · 发起人 " + uid + " · " + FmtClock(expMs) + " 截止"));
+                    TextBlock reqBox = Ui.Text(reqText, 12, FontWeights.Normal, "Bd.CodeText");
+                    reqBox.FontFamily = Ui.MonoFont;
+                    reqBox.Margin = new Thickness(0, 5, 0, 6);
+                    row.Children.Add(reqBox);
+
+                    WrapPanel btns = Ui.Row();
+                    if (draft != null)
+                    {
+                        string target = BackendClient.GetStr(draft, "target", "");
+                        string draftTxt = BackendClient.GetStr(draft, "text", "");
+                        row.Children.Add(Ui.Text("收件人 " + target, 12, FontWeights.Black, "Bd.Primary"));
+                        TextBlock dtBox = Ui.Text(draftTxt, 12.5, FontWeights.SemiBold, "Bd.Text");
+                        dtBox.Margin = new Thickness(0, 4, 0, 8);
+                        row.Children.Add(dtBox);
+
+                        Button btnSend = Ui.SmallBtn("核对并发送", "primary");
+                        string capIdS = itemId;
+                        Dictionary<string, object> capDraft = draft;
+                        WrapPanel capBtnsS = btns;
+                        btnSend.Click += async delegate { await DecideTaskReviewAsync(capIdS, "send", capDraft, capBtnsS); };
+                        btns.Children.Add(btnSend);
+                    }
+
+                    Button btnTake = Ui.SmallBtn("我来接手", null);
+                    string capIdT = itemId;
+                    WrapPanel capBtnsT = btns;
+                    btnTake.Click += async delegate { await DecideTaskReviewAsync(capIdT, "takeover", null, capBtnsT); };
+                    btns.Children.Add(btnTake);
+
+                    Button btnDeny = Ui.SmallBtn("拒绝", "danger");
+                    btnDeny.Margin = new Thickness(0);
+                    string capIdD = itemId;
+                    WrapPanel capBtnsD = btns;
+                    btnDeny.Click += async delegate { await DecideTaskReviewAsync(capIdD, "deny", null, capBtnsD); };
+                    btns.Children.Add(btnDeny);
+
+                    row.Children.Add(btns);
+
+                    Border card = new Border
+                    {
+                        CornerRadius = new CornerRadius(ThemeManager.Current.InputRadius),
+                        BorderThickness = new Thickness(1),
+                        Padding = new Thickness(10, 8, 10, 8),
+                        Margin = new Thickness(0, 0, 0, i == pending.Count - 1 ? 0 : 8),
+                        Child = row
+                    };
+                    card.SetResourceReference(Border.BackgroundProperty, "Bd.Card2");
+                    card.SetResourceReference(Border.BorderBrushProperty, "Bd.Border");
+                    _taskReviewsPanel.Children.Add(card);
+                }
+            }
+            catch
+            {
+                _taskReviewsPanel.Children.Clear();
+                _taskReviewsPanel.Children.Add(Ui.Muted("无法读取待确认请求，请点击刷新重试。"));
+            }
+        }
+
+        private async Task DecideTaskReviewAsync(string id, string decision, Dictionary<string, object> draft, WrapPanel btns)
+        {
+            Dictionary<string, object> body = new Dictionary<string, object>();
+            body["id"] = id;
+            body["decision"] = decision;
+            if (decision == "send" && draft != null)
+            {
+                string target = BackendClient.GetStr(draft, "target", "");
+                string text = BackendClient.GetStr(draft, "text", "");
+                bool ok = await ConfirmAsync("核对并发送代发消息", "确认发送到 " + target + "？\n\n原文：\n" + text, "确认发送");
+                if (!ok) return;
+                body["target"] = target;
+                body["text"] = text;
+            }
+            if (btns != null)
+            {
+                for (int i = 0; i < btns.Children.Count; i++)
+                {
+                    Control ctl = btns.Children[i] as Control;
+                    if (ctl != null) ctl.IsEnabled = false;
+                }
+            }
+            try
+            {
+                Dictionary<string, object> r = await _client.RequestJsonAsync(_client.GatewayBase, "/api/tasks/reviews", "POST", body, 10000);
+                if (BackendClient.GetBool(r, "ok", false))
+                {
+                    ShowToast(decision == "send" ? "✅ 已确认并送达目标会话" : "✓ 已处理（未发送代发消息）");
+                }
+                else
+                {
+                    ShowToast("处理失败: " + BackendClient.GetStr(r, "error", "未知错误"));
+                }
+            }
+            catch
+            {
+                ShowToast("状态未确认，请先核对记录");
+            }
+            await LoadTaskReviewsAsync();
+            await RefreshLiveStatusAsync(false);
         }
     }
 }

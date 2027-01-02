@@ -54,6 +54,7 @@ namespace AntigravityQQStudio
                     case "qqlogin": return Hex("#6366F1");
                     case "traces": return Hex("#8B5CF6");
                     case "memory": return Hex("#10B981");
+                    case "collections": return Hex("#14B88A");
                     case "persona": return Hex("#EC4899");
                     case "settings": return Hex("#38BDF8");
                     case "simulator": return Hex("#F59E0B");
@@ -68,6 +69,7 @@ namespace AntigravityQQStudio
                     case "qqlogin": return Hex("#00FF9D");
                     case "traces": return Hex("#38BDF8");
                     case "memory": return Hex("#00FF9D");
+                    case "collections": return Hex("#00F0FF");
                     case "persona": return Hex("#FCEE0A");
                     case "settings": return Hex("#00F0FF");
                     case "simulator": return Hex("#FF2A85");
@@ -80,6 +82,7 @@ namespace AntigravityQQStudio
                 case "qqlogin": return Popipa;
                 case "traces": return Roselia;
                 case "memory": return Pasupare;
+                case "collections": return Pasupare;
                 case "persona": return Afterglow;
                 case "settings": return Morfonica;
                 case "simulator": return Mygo;
@@ -95,6 +98,7 @@ namespace AntigravityQQStudio
                 case "qqlogin": return "qqlogin";
                 case "traces": return "traces";
                 case "memory": return "memory";
+                case "collections": return "collections";
                 case "persona": return "persona";
                 case "settings": return "settings";
                 case "simulator": return "simulator";

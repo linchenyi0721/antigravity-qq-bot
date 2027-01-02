@@ -8,6 +8,7 @@ final class BackendClient: ObservableObject {
     let gatewayBase = "http://127.0.0.1:3190"
     let ntqqBase = "http://127.0.0.1:3191"
     private(set) var controlToken: String = ""
+    let collections = CollectionStore()
 
     @Published var selectedTab: WorkspaceTab = .qqLogin
     @Published var chatKey: String = "group:123456789"
@@ -16,6 +17,13 @@ final class BackendClient: ObservableObject {
     @Published var ntqqDaemonOnline: Bool = false
 
     @Published var gatewayStatus: GatewayStatus?
+    @Published var taskAccess = "owner"
+    @Published var taskLimit = 24
+    @Published var taskReviews: [TaskReview] = []
+    @Published var taskReviewBusy = false
+    private var reviewVersion = 0
+    @Published var selfCheckReport: SelfCheckReport?
+    @Published var isRunningSelfCheck: Bool = false
     @Published var ntqqStatus: NtqqStatus = .empty
     @Published var diagnosticsJson: String = "等待连接 Gateway (127.0.0.1:3190)..."
     @Published var liveEvents: [LiveEventItem] = []
@@ -32,6 +40,7 @@ final class BackendClient: ObservableObject {
 
     @Published var allowGroups: [String] = []
     @Published var allowPrivate: [String] = []
+    @Published var denyUsers: [String] = []
     @Published var ownerQQ: String = ""
     @Published var botNamesText: String = ""
     @Published var chatModel: String = "gemini-helium-low"
@@ -46,8 +55,8 @@ final class BackendClient: ObservableObject {
     @Published var transportMode: String = "reverse-ws"
     @Published var reverseWsPort: Int = 3021
     @Published var reverseWsPath: String = "/onebot/v11/ws"
-    @Published var maxWakesPerHour: Int = 60
-    @Published var maxSendsPerMinute: Int = 8
+    @Published var maxWakesPerHour: Int = 240
+    @Published var maxSendsPerMinute: Int = 32
     @Published var activeReplyProbability: Double = 0.85
     @Published var ambientReplyProbability: Double = 0.38
     @Published var personaDrivenEngagement: Bool = true
@@ -93,6 +102,10 @@ final class BackendClient: ObservableObject {
         if let owner = json["ownerQQ"] as? String, !owner.isEmpty {
             ownerQQ = owner
         }
+        if let deny = json["deny"] as? [String: Any],
+           let users = deny["users"] as? [String] {
+            denyUsers = users
+        }
         if let allow = json["allow"] as? [String: Any] {
             if let priv = allow["private"] as? [String] {
                 allowPrivate = priv
@@ -103,6 +116,9 @@ final class BackendClient: ObservableObject {
                     chatKey = "group:\(first)"
                 }
             }
+        }
+        if allowGroups.isEmpty && !ownerQQ.isEmpty {
+            chatKey = "private:\(ownerQQ)"
         }
     }
 
@@ -220,6 +236,36 @@ final class BackendClient: ObservableObject {
         return try JSONDecoder().decode(T.self, from: data)
     }
 
+    func collectionRequest(_ endpoint: String, body: [String: Any]? = nil, file: URL? = nil) async throws -> Data {
+        let payload = try body.map { try JSONSerialization.data(withJSONObject: $0) }
+        guard var request = makeRequest(base: gatewayBase, path: "/api/collections/" + endpoint,
+                                        method: body == nil && file == nil ? "GET" : "POST",
+                                        body: payload, timeout: file == nil ? 60 : 180) else { throw URLError(.badURL) }
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        let result: (Data, URLResponse)
+        if let file {
+            let info = try file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            guard file.isFileURL, info.isRegularFile == true, let size = info.fileSize, size > 0, size <= 64 * 1024 * 1024 else {
+                throw CollectionError("请选择非空文件，每本最多 64 MB")
+            }
+            let encoded = file.lastPathComponent.addingPercentEncoding(withAllowedCharacters:
+                CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"))
+            request.setValue(encoded, forHTTPHeaderField: "x-book-name")
+            request.setValue("application/octet-stream", forHTTPHeaderField: "content-type")
+            request.setValue(String(size), forHTTPHeaderField: "content-length")
+            result = try await URLSession.shared.upload(for: request, fromFile: file)
+        } else {
+            result = try await URLSession.shared.data(for: request)
+        }
+        guard let response = result.1 as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        if response.mimeType?.hasPrefix("image/") == true && response.statusCode == 200 { return result.0 }
+        let receipt = try JSONDecoder().decode(CollectionReceipt.self, from: result.0)
+        guard receipt.ok, response.statusCode == 200 else {
+            throw CollectionError(receipt.error ?? "操作失败，请刷新后重试")
+        }
+        return result.0
+    }
+
     // MARK: - Live SSE Streams
 
     func startSseStreams() {
@@ -261,7 +307,7 @@ final class BackendClient: ObservableObject {
                 let ts = (obj["tsMs"] as? Double) ?? (Date().timeIntervalSince1970 * 1000)
                 liveEvents.insert(LiveEventItem(type: type, summary: summary, tsMs: ts), at: 0)
                 if liveEvents.count > 100 { liveEvents.removeLast(liveEvents.count - 100) }
-                if type == "turn_done" || type == "message_in" || type == "onebot_connected" || type == "onebot_disconnected" {
+                if ["turn_done", "turn_error", "task_start", "task_review", "message_in", "onebot_connected", "onebot_disconnected"].contains(type) {
                     await refreshAll()
                 }
             }
@@ -399,6 +445,28 @@ final class BackendClient: ObservableObject {
             gatewayOnline = true
             let st = try JSONDecoder().decode(GatewayStatus.self, from: data)
             gatewayStatus = st
+            if selectedTab == .settings, let count = st.runtime?.tasks?.pending, count != taskReviews.count {
+                await loadTaskReviews()
+            }
+            if let sc = st.selfCheck {
+                selfCheckReport = sc
+            }
+            if chatKey == "group:123456789" {
+                let candidate = (st.activeChatKey?.isEmpty == false ? st.activeChatKey : nil)
+                    ?? st.knownChats?.first(where: { !$0.isEmpty && $0 != "group:123456789" })
+                if let candidate, candidate != "group:123456789" {
+                    chatKey = candidate
+                }
+            }
+            if liveEvents.isEmpty, let recent = st.recentEvents, !recent.isEmpty {
+                liveEvents = recent.reversed().map { ev in
+                    LiveEventItem(
+                        type: ev.type ?? "event",
+                        summary: ev.summary ?? "",
+                        tsMs: ev.tsMs ?? (Date().timeIntervalSince1970 * 1000)
+                    )
+                }
+            }
             if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let pretty = try? JSONSerialization.data(withJSONObject: [
                    "onebot": obj["onebot"] ?? NSNull(),
@@ -641,12 +709,41 @@ final class BackendClient: ObservableObject {
         }
     }
 
+    func runSelfCheckNow(autoHeal: Bool = true) async {
+        isRunningSelfCheck = true
+        defer { isRunningSelfCheck = false }
+        do {
+            let report = try await fetchDecoded(
+                SelfCheckReport.self,
+                base: gatewayBase,
+                path: "/api/selfcheck",
+                method: "POST",
+                bodyObj: ["autoHeal": autoHeal],
+                timeout: 18
+            )
+            selfCheckReport = report
+            await refreshAll()
+            await loadNtqqStatus()
+            if report.overall == "healthy" {
+                showToast("全链路 5 项自检全部通过")
+            } else {
+                showToast("自检结果: \(report.summary ?? report.overall ?? "异常")")
+            }
+        } catch {
+            showToast("自检失败: \(error.localizedDescription)")
+        }
+    }
+
     func reloadAndSelfCheck() async {
         await refreshAll()
         await loadConfig()
         await loadNtqqStatus()
         await loadCuaStatus(force: true)
-        showToast("已完成配置重载与权限自检")
+        if gatewayOnline {
+            await runSelfCheckNow(autoHeal: true)
+        } else {
+            showToast("已完成配置重载与权限自检")
+        }
     }
 
     func triggerConsolidate() async {
@@ -694,9 +791,12 @@ final class BackendClient: ObservableObject {
             guard let c = resp.config else { return }
             allowGroups = c.allow?.groups ?? []
             allowPrivate = c.allow?.privateList ?? []
+            denyUsers = c.deny?.users ?? []
             ownerQQ = c.ownerQQ ?? ""
             botNamesText = (c.botNames ?? []).joined(separator: ", ")
             chatModel = c.runtime?.model ?? "gemini-helium-low"
+            taskAccess = c.runtime?.tasks?.access ?? "owner"
+            taskLimit = min(120, max(1, c.runtime?.tasks?.maxPerHour ?? 24))
             consolidatorModel = c.runtime?.consolidatorModel ?? "gemini-helium-medium"
             maxEpisodeTurns = c.runtime?.maxEpisodeTurns ?? 6
             allowWebSearch = c.runtime?.allowWebSearch ?? true
@@ -707,8 +807,8 @@ final class BackendClient: ObservableObject {
             transportMode = c.onebot?.transport ?? "reverse-ws"
             reverseWsPort = c.onebot?.reverseWs?.port ?? 3021
             reverseWsPath = c.onebot?.reverseWs?.path ?? "/onebot/v11/ws"
-            maxWakesPerHour = c.social?.rateLimit?.maxWakesPerHour ?? 60
-            maxSendsPerMinute = c.social?.rateLimit?.maxSendsPerMinute ?? 8
+            maxWakesPerHour = c.social?.rateLimit?.maxWakesPerHour ?? 240
+            maxSendsPerMinute = c.social?.rateLimit?.maxSendsPerMinute ?? 32
             activeReplyProbability = c.social?.activeReplyProbability ?? 0.85
             ambientReplyProbability = c.social?.ambientReplyProbability ?? 0.38
             personaDrivenEngagement = c.social?.personaDrivenEngagement ?? true
@@ -716,13 +816,51 @@ final class BackendClient: ObservableObject {
         } catch {}
     }
 
-    func saveConfig(patch: [String: Any]) async {
+    @discardableResult func saveConfig(patch: [String: Any]) async -> Bool {
         do {
             let _ = try await fetchDecoded(AnyCodableValue.self, base: gatewayBase, path: "/api/config", method: "POST", bodyObj: patch)
             await refreshAll()
+            return true
         } catch {
             showToast("保存配置失败: \(error.localizedDescription)")
+            return false
         }
+    }
+
+    func loadTaskReviews() async {
+        reviewVersion += 1
+        let stamp = reviewVersion
+        do {
+            let result = try await fetchDecoded(TaskReviewResult.self, base: gatewayBase, path: "/api/tasks/reviews")
+            guard stamp == reviewVersion else { return }
+            taskReviews = result.pending ?? []
+        } catch {
+            if stamp == reviewVersion {
+                taskReviews = []
+                showToast("无法读取待确认的请求")
+            }
+        }
+    }
+
+    func decideTask(_ item: TaskReview, _ decision: String) async {
+        guard !taskReviewBusy else { return }
+        taskReviewBusy = true
+        defer { taskReviewBusy = false }
+        var args = ["id": item.id, "decision": decision]
+        if decision == "send" {
+            guard let draft = item.draft else { return }
+            args["target"] = draft.target
+            args["text"] = draft.text
+        }
+        do {
+            let result = try await fetchDecoded(TaskReviewResult.self, base: gatewayBase,
+                path: "/api/tasks/reviews", method: "POST", bodyObj: args, timeout: 25)
+            showToast(result.ok ? (decision == "send" ? "已确认送达" : "已处理，未发送") : (result.error ?? "处理失败"))
+        } catch {
+            showToast("状态未确认，请先核对 QQ 记录")
+        }
+        await loadTaskReviews()
+        await refreshAll()
     }
 
     func saveAllSettings() async {
@@ -734,6 +872,9 @@ final class BackendClient: ObservableObject {
                 "groups": allowGroups,
                 "private": allowPrivate,
             ],
+            "deny": [
+                "users": denyUsers,
+            ],
             "onebot": [
                 "transport": transportMode,
                 "reverseWs": [
@@ -743,6 +884,7 @@ final class BackendClient: ObservableObject {
             ],
             "runtime": [
                 "model": chatModel,
+                "tasks": ["access": taskAccess, "maxPerHour": taskLimit],
                 "consolidatorModel": consolidatorModel,
                 "maxEpisodeTurns": maxEpisodeTurns,
                 "allowWebSearch": allowWebSearch,
@@ -762,16 +904,16 @@ final class BackendClient: ObservableObject {
                 ],
             ],
         ]
-        await saveConfig(patch: patch)
-        showToast("配置已保存并热生效")
+        if await saveConfig(patch: patch) { showToast("配置已保存并热生效") }
     }
 
-    func runSimulator(userId: String, senderName: String, content: String, persist: Bool) async {
+    func runSimulator(userId: String, senderName: String, content: String, atSelf: Bool, persist: Bool) async {
         do {
             let resp = try await fetchDecoded(SimulatorResponse.self, base: gatewayBase, path: "/api/simulator/preview", method: "POST", bodyObj: [
                 "chatKey": chatKey,
                 "userId": userId,
                 "senderName": senderName,
+                "atSelf": atSelf,
                 "content": content,
                 "persist": persist,
             ])

@@ -54,6 +54,8 @@ export const DEFAULT_CONFIG = Object.freeze({
   runtime: {
     mode: 'antigravity',
     model: 'gemini-helium-low',
+    // Distribute owner-only. Opt in to all explicitly allowed chats locally.
+    tasks: { access: 'owner', maxPerHour: 24, timeoutMs: 90_000 },
     modelPinned: false,
     consolidatorModel: 'gemini-helium-medium',
     allowWebSearch: true,
@@ -215,11 +217,11 @@ export function readJsonSafe(filePath, fallback = null) {
   }
 }
 
-export function atomicWriteFile(filePath, content) {
+export function atomicWriteFile(filePath, content, { mode } = {}) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
   try {
-    fs.writeFileSync(tmp, content, 'utf8');
+    fs.writeFileSync(tmp, content, mode ? { encoding: 'utf8', mode } : 'utf8');
     fs.renameSync(tmp, filePath);
   } catch (err) {
     try { fs.unlinkSync(tmp); } catch {}
@@ -228,7 +230,7 @@ export function atomicWriteFile(filePath, content) {
 }
 
 export function atomicWriteJson(filePath, obj) {
-  atomicWriteFile(filePath, JSON.stringify(obj, null, 2) + '\n');
+  atomicWriteFile(filePath, JSON.stringify(obj, null, 2) + '\n', { mode: 0o600 });
 }
 
 export function resolveConfigPath(explicitPath = null) {
@@ -388,7 +390,7 @@ export function loadOrCreateControlToken(config) {
     if (/^[A-Za-z0-9_-]{16,128}$/.test(existing)) return existing;
   } catch {}
   const token = crypto.randomBytes(24).toString('hex');
-  atomicWriteFile(tokenFile, token + '\n');
+  atomicWriteFile(tokenFile, token + '\n', { mode: 0o600 });
   return token;
 }
 

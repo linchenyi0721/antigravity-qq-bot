@@ -37,7 +37,7 @@ namespace AntigravityQQStudio
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
-        private static readonly string[] TabOrder = new string[] { "overview", "qqlogin", "traces", "memory", "persona", "settings", "simulator" };
+        private static readonly string[] TabOrder = new string[] { "overview", "qqlogin", "traces", "memory", "collections", "persona", "settings", "simulator" };
 
         private readonly BackendClient _client;
         private readonly DispatcherTimer _pollTimer;
@@ -135,6 +135,7 @@ namespace AntigravityQQStudio
         private Border _stageSkylineLayer;
         private Border _stageLightsLayer;
         private readonly Dictionary<string, TextBlock> _navArrows = new Dictionary<string, TextBlock>();
+        private TextBlock _navTaskBadge;
 
         // Cached state flags for tray
         private bool _isGlobalMuted;
@@ -181,6 +182,7 @@ namespace AntigravityQQStudio
                 await RefreshLiveStatusAsync(false);
                 if (_activeTab == "traces" && _pollTick % 2 == 0) await LoadTracesAsync();
                 else if (_activeTab == "memory" && _pollTick % 5 == 0) await LoadMemoryOverviewAsync(true);
+                else if (_activeTab == "collections" && _pollTick % 6 == 0) await LoadCollectionsTabAsync();
             };
 
             Loaded += async delegate
@@ -426,6 +428,8 @@ namespace AntigravityQQStudio
             _navLabels.Clear();
             _navArrows.Clear();
             _navStars.Clear();
+            _navTaskBadge = null;
+            _lastKnownTaskPending = -1;
             _tabViews.Clear();
             _memPanes.Clear();
             _memTabs.Clear();
@@ -980,6 +984,7 @@ namespace AntigravityQQStudio
             RegisterTabView(contentHost, "qqlogin", BuildQqLoginTab());
             RegisterTabView(contentHost, "traces", BuildTracesTab());
             RegisterTabView(contentHost, "memory", BuildMemoryTab());
+            RegisterTabView(contentHost, "collections", BuildCollectionsTab());
             RegisterTabView(contentHost, "persona", BuildPersonaTab());
             RegisterTabView(contentHost, "settings", BuildSettingsTab());
             RegisterTabView(contentHost, "simulator", BuildSimulatorTab());
@@ -1182,6 +1187,7 @@ namespace AntigravityQQStudio
             AddNavButton(navStack, "qqlogin", "QQ 扫码与群开关", "QQ 账号与登录", false);
             AddNavButton(navStack, "traces", "思考过程与上下文", "思考过程与上下文", true);
             AddNavButton(navStack, "memory", "记忆与好感度", "四层记忆管理", false);
+            AddNavButton(navStack, "collections", "书库与表情", "书库与表情", false);
             AddNavButton(navStack, "persona", "人设与性格", "人格设定工作室", false);
             AddNavButton(navStack, "settings", "常用设置", "QQ 与系统配置", false);
             AddNavButton(navStack, "simulator", "上下文沙盒调试", "上下文沙盒调试", true);
@@ -1559,8 +1565,22 @@ namespace AntigravityQQStudio
             TextBlock lbl = Ui.Text(_isSimpleMode ? simpleTitle : proTitle, 12.5, sk == SkinStyleKind.ModernGlass ? FontWeights.SemiBold : FontWeights.Bold, "Bd.Text");
             lbl.TextWrapping = TextWrapping.NoWrap;
             RegisterDualText(lbl, simpleTitle, proTitle);
-            Grid.SetColumn(lbl, 2);
-            content.Children.Add(lbl);
+            if (key == "settings")
+            {
+                StackPanel lblWrap = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                lblWrap.Children.Add(lbl);
+                _navTaskBadge = Ui.Text("", 11, FontWeights.Black, "Bd.Warn");
+                _navTaskBadge.Margin = new Thickness(5, 0, 0, 0);
+                _navTaskBadge.TextWrapping = TextWrapping.NoWrap;
+                lblWrap.Children.Add(_navTaskBadge);
+                Grid.SetColumn(lblWrap, 2);
+                content.Children.Add(lblWrap);
+            }
+            else
+            {
+                Grid.SetColumn(lbl, 2);
+                content.Children.Add(lbl);
+            }
 
             TextBlock arr = new TextBlock
             {
@@ -1614,6 +1634,7 @@ namespace AntigravityQQStudio
             else if (key == "qqlogin") Fire(RefreshNtqqAsync());
             else if (key == "traces") Fire(LoadTracesAsync());
             else if (key == "memory") Fire(LoadMemoryOverviewAsync(false));
+            else if (key == "collections") Fire(LoadCollectionsTabAsync());
             else if (key == "persona") Fire(LoadPersonaAsync());
             else if (key == "settings") Fire(LoadConfigAsync());
         }

@@ -9,8 +9,14 @@ This repository (`antigravity-qq-bot`) is actively co-developed by **Google Anti
 - **4-layer security isolation**: Never weaken `excludeDefaultComponents: true` / `tools: []` in `plugin/agents/*.md`, `agent_permissions` in `plugin/sidecars/qq-gateway/sidecar.json`, `src/hooks/pre-tool-guard.mjs`, or fail-closed whitelist & outbound secret auditing in `src/qq/onebot-http.mjs`.
 - **Cross-platform macOS + Windows parity**:
   - macOS native (zero Docker) uses built-in Reverse WS (`src/qq/onebot-reverse-ws.mjs`) + `Lagrange.OneBot`.
-  - Windows uses Forward WS + HTTP (`src/qq/snowluma-discovery.mjs` + `src/qq/onebot-ws.mjs`).
+  - Windows uses Forward WS + HTTP (`src/qq/snowluma-discovery.mjs` + `src/qq/onebot-ws.mjs`) or embedded `win-ntqq`.
   - Keep `.sh` scripts LF-only (`.gitattributes` enforces `eol=lf`).
+
+### Task permissions before release
+
+- Keep `runtime.tasks.access` set to `owner` in both `src/config.mjs` and `config.example.json`. A private installation may deliberately opt into `allowlist` in its untracked `config.json`. This authorizes **every member** of each explicitly allowed group and every explicitly allowed friend. Never infer the publication default from a running machine. Use `off` to disable standalone jobs.
+- Preserve the local approval boundary. Antigravity chat tools reply only to the originating chat. The only assisted forwarding path requires the owner to confirm an immutable allowlisted QQ number and exact plain text on the local console. Payments, original-file changes and system settings remain manual. Never use real chat messages, recipients or desktop actions in smoke tests.
+- Keep normal chat and consolidation separate from one-shot Neon and Carbon tasks. Restrict task tiers to Low and Medium. Keep the scoped hook, deadline, permission recheck and single delivery across model fallback, timeout and restart.
 
 ## 2. Antigravity Plugin Schema Rules
 If modifying anything under `plugin/`:

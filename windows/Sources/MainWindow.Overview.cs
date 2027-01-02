@@ -208,6 +208,7 @@ namespace AntigravityQQStudio
                     SetDot(_dotModel, "good");
                     _lblModel.Text = model;
                     if (_trayModelLine != null) _trayModelLine.Text = "模型: " + model;
+                    RenderTaskRuntimeStatus(BackendClient.GetObj(rt, "tasks"));
 
                     Dictionary<string, object> router = BackendClient.GetObj(st, "router");
                     _isGlobalMuted = BackendClient.GetBool(router, "globalMuted", false);
@@ -320,7 +321,9 @@ namespace AntigravityQQStudio
                 case "send":
                 case "turn_done": return BandColors.Pasupare;
                 case "turn_start": return BandColors.Morfonica;
-                case "consolidate_done": return BandColors.Hhw;
+                case "consolidate_done":
+                case "sticker_collected":
+                case "task_review": return BandColors.Hhw;
                 case "selfcheck": return BandColors.Ras;
                 default:
                     return (type ?? "").IndexOf("error", StringComparison.OrdinalIgnoreCase) >= 0 ? BandColors.Afterglow : ThemeManager.Current.RoseliaText;

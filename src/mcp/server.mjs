@@ -11,7 +11,9 @@ import { sharedGroupsForChat as resolveSharedGroups } from '../memory/chat-conte
 import { formatCompactMessageLine } from '../memory/prompt-packer.mjs';
 import { estimateTokens } from '../memory/tokenizer.mjs';
 import { isChatAllowed, resolveEffectiveReplyToMsgId, SafeOneBotHttpClient } from '../qq/onebot-http.mjs';
+import { MAX_QQ_FACES } from '../qq/qq-faces.mjs';
 import { discoverSnowLumaConnection } from '../qq/snowluma-discovery.mjs';
+import { parseStickerSend } from '../qq/sticker-command.mjs';
 import { LeanMcpServer } from './jsonrpc-stdio.mjs';
 
 export function createQqHubMcpServer({
@@ -128,7 +130,7 @@ export function createQqHubMcpServer({
   // 1. Unified Send Tool (plain text, burst, sticker meme, voice PTT, reply, @mention, poke, CUA shot)
   server.registerTool({
     name: 'qq_send',
-    description: 'Send QQ text/sticker/voice/poke.',
+    description: `Text [表情:偷笑] (max ${MAX_QQ_FACES}), sticker, voice, shot, poke`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -147,10 +149,13 @@ export function createQqHubMcpServer({
     handler: async (args) => {
       const chatKey = String(args.chat_key ?? '').trim();
       if (!chatKey) return { ok: false, error: 'chat_key is required' };
+      const sticker = parseStickerSend(args);
+      if (sticker?.error) return { ok: false, error: sticker.error };
       const viaGw = await tryGatewayRpc('/api/mcp/send', args, {
-        timeoutMs: (args.image_shot || args.voice_text) ? 35_000 : 20_000,
+        timeoutMs: (args.image_shot || args.voice_text || args.sticker || sticker) ? 45_000 : 20_000,
       });
       if (viaGw.reached) return viaGw.data;
+      if (sticker || args.image_shot) return { ok: false, error: 'Gateway required for images.' };
 
       const client = await ensureOneBot();
       if (args.poke_user_id && !args.messages && !args.voice_text && !args.image_shot) {
@@ -184,15 +189,15 @@ export function createQqHubMcpServer({
     },
   });
 
-  // 2. On-Demand Deeper Context Tool (history, members, forward, image, video, audio, file, url)
+  // 2. On-Demand Deeper Context Tool (history, members, forward, image, video, audio, file, url, book, app)
   server.registerTool({
     name: 'qq_context',
-    description: 'Get history, members, media, file, URL.',
+    description: 'Chat, media, file, URL, book.',
     inputSchema: {
       type: 'object',
       properties: {
         chat_key: { type: 'string' },
-        action: { type: 'string', enum: ['history', 'members', 'message_detail', 'forward', 'image', 'video', 'audio', 'file', 'url'] },
+        action: { type: 'string', enum: ['history', 'members', 'message_detail', 'forward', 'image', 'video', 'audio', 'file', 'url', 'book', 'app'] },
         limit: { type: 'integer' },
         before_seq: { type: 'integer' },
         msg_id: { type: 'string' },
@@ -210,6 +215,14 @@ export function createQqHubMcpServer({
       const action = String(args.action ?? '');
       if (!isChatAllowed(cfg, chatKey)) {
         return { ok: false, error: `Refused: ${chatKey} is not allowed by whitelist policy.` };
+      }
+      if (action === 'app') {
+        const rpc = await tryGatewayRpc('/api/mcp/app', { chat_key: chatKey, msg_id: args.msg_id, query: args.query });
+        return rpc.data || { ok: false, error: 'Standalone desktop task required.' };
+      }
+      if (action === 'book') {
+        const rpc = await tryGatewayRpc('/api/mcp/book', { chat_key: chatKey, query: args.query, limit: args.limit });
+        return rpc.data || { ok: false, error: 'Gateway required for books.' };
       }
       if (action === 'history') {
         const rows = memory.getRecentMessages(chatKey, {
@@ -290,6 +303,7 @@ export function createQqHubMcpServer({
                 mimeType: data.mimeType || 'image/jpeg',
                 bytes: data.bytes || 0,
                 fileName: data.fileName || '',
+                ...(data.stickerHint ? { stickerHint: data.stickerHint } : {}),
               }),
             },
             {
@@ -321,7 +335,7 @@ export function createQqHubMcpServer({
           chat_key: chatKey,
           msg_id: msgId,
           index: args.index ?? 0,
-        });
+        }, { timeoutMs: 80_000 });
         if (!viaGw.reached) {
           return { ok: false, error: 'Gateway is not running; cannot read QQ audio.' };
         }
@@ -335,7 +349,7 @@ export function createQqHubMcpServer({
           msg_id: msgId,
           index: args.index ?? 0,
           query: args.query ?? '',
-        }, { timeoutMs: 45_000 });
+        }, { timeoutMs: 80_000 });
         if (!viaGw.reached) {
           return { ok: false, error: 'Gateway is not running; cannot read QQ file.' };
         }
@@ -347,7 +361,7 @@ export function createQqHubMcpServer({
         const viaGw = await tryGatewayRpc('/api/mcp/url', {
           chat_key: chatKey,
           url: targetUrl,
-        });
+        }, { timeoutMs: 45_000 });
         if (!viaGw.reached) {
           return { ok: false, error: 'Gateway is not running; cannot read URL.' };
         }
@@ -398,12 +412,12 @@ export function createQqHubMcpServer({
   // 4. Hermes + Mem0 + Graphiti Structured Memory & Affinity Mutation Tool
   server.registerTool({
     name: 'memory_mutate',
-    description: 'Edit memory/affinity.',
+    description: 'Edit memory/tag sticker.',
     inputSchema: {
       type: 'object',
       properties: {
         chat_key: { type: 'string' },
-        action: { type: 'string', enum: ['upsert_fact', 'forget_fact', 'set_core_block', 'set_speaker_card', 'upsert_slang', 'update_affinity'] },
+        action: { type: 'string', enum: ['upsert_fact', 'forget_fact', 'set_core_block', 'set_speaker_card', 'upsert_slang', 'update_affinity', 'tag_sticker'] },
         entity_id: { type: 'string' },
         kind: { type: 'string', enum: ['fact', 'preference', 'event', 'relationship', 'impression', 'episode', 'slang'] },
         content: { type: 'string' },
@@ -430,6 +444,10 @@ export function createQqHubMcpServer({
       const action = String(args.action ?? '');
       if (!isChatAllowed(cfg, chatKey)) {
         return { ok: false, error: `Refused: ${chatKey} is not allowed by whitelist policy.` };
+      }
+      if (action === 'tag_sticker') {
+        const rpc = await tryGatewayRpc('/api/mcp/sticker', { chat_key: chatKey, term: args.term, meaning: args.meaning });
+        return rpc.data || { ok: false, error: 'Gateway required for stickers.' };
       }
       if (action === 'upsert_fact') {
         // Optional provenance in the existing content field keeps the tool

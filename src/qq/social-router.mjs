@@ -10,11 +10,12 @@ import { looksLikeUnfinished } from './text-utils.mjs';
 const DIRECT_QUESTION_RE = /[？?]$|(?:怎么看|觉得呢|知不知道|是不是|对不对|真的假的|怎么回事|为啥|为什么)/;
 
 export class SocialRouter {
-  constructor({ config, memoryEngine, onWake, onThrottled = null, personaProfile = null, rng = Math.random, now = Date.now }) {
+  constructor({ config, memoryEngine, onWake, onThrottled = null, batchSize = null, personaProfile = null, rng = Math.random, now = Date.now }) {
     this.config = config;
     this.memory = memoryEngine;
     this.onWake = onWake;
     this.onThrottled = onThrottled;
+    this.batchSize = batchSize;
     this.personaProfile = personaProfile;
     this.rng = rng;
     this.now = now;
@@ -185,6 +186,11 @@ export class SocialRouter {
     // Soft mute blocks non-explicit ambient triggers
     if (st.muteUntilMs > nowMs || st.mode === 'quiet') {
       return { shouldWake: false, reason: 'quiet_or_muted', priority: 0 };
+    }
+
+    if (/^\/(?:任务|task)(?:[\s:：]|$)/i.test(text) && !replyTargetIsOther && !evt.atUserIds?.length &&
+        this.config.runtime?.mode === 'antigravity' && this.config.runtime?.tasks?.access !== 'off') {
+      return { shouldWake: true, reason: 'task_command', priority: 9 };
     }
 
     // Bot name / alias mention (includes auto-extracted persona character names)
@@ -426,7 +432,7 @@ export class SocialRouter {
     const reasons = [...st.pendingReasons];
     const pureAmbientChimeIn = reasons.length > 0 && reasons.every((r) => r === 'ambient' || r === 'peer_chatter_chimein');
     const isExplicitDirect = reasons.some(
-      (r) => r === 'at_mention' || r === 'reply_to_bot' || r === 'poke_self' || r === 'private_message' || r.startsWith('name:')
+      (r) => r === 'at_mention' || r === 'reply_to_bot' || r === 'poke_self' || r === 'private_message' || r === 'task_command' || r.startsWith('name:')
     );
     const ownerQQ = String(this.config.ownerQQ || '').trim();
     const isOwnerDirect = Boolean(ownerQQ) && (
@@ -456,10 +462,12 @@ export class SocialRouter {
       return;
     }
 
-    const batch = st.pendingBuffer.splice(0, st.pendingBuffer.length);
-    st.pendingReasons.clear();
-    st.firstPendingMs = 0;
-    if (pureAmbientChimeIn) {
+    const size = this.batchSize?.(chatKey, st.pendingBuffer) || st.pendingBuffer.length;
+    const batch = st.pendingBuffer.splice(0, size);
+    const actual = st.pendingBuffer.length ? [...new Set(batch.map((m) => m.wakeReason).filter(Boolean))] : reasons;
+    st.pendingReasons = new Set(st.pendingBuffer.map((m) => m.wakeReason).filter(Boolean));
+    st.firstPendingMs = st.pendingBuffer.length ? nowMs : 0;
+    if (actual.length && actual.every((r) => r === 'ambient' || r === 'peer_chatter_chimein')) {
       st.lastChimeInMs = nowMs;
       st.consecutivePeerMsgs = 0;
     }
@@ -470,7 +478,7 @@ export class SocialRouter {
     try {
       await this.onWake(chatKey, {
         chatKey,
-        reasons,
+        reasons: actual,
         batch,
         wakeMs: nowMs,
       });

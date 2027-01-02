@@ -86,7 +86,7 @@ export class DirectLlmRuntimeAdapter {
         remaining();
         const tool = tc.function?.name;
         const allowed = allowsChatTool({
-          source: chatKey, target: String(parsedArgs?.chat_key ?? '').trim(), tool, config: this.config,
+          source: chatKey, target: String(parsedArgs?.chat_key ?? '').trim(), tool, args: parsedArgs, config: this.config,
           sharedGroups, consolidating,
         });
         let content = '{"ok":false,"error":"Chat access denied for this session."}';

@@ -1,7 +1,13 @@
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { qqFaceIdToName, splitTextWithQqFaces } from './qq-faces.mjs';
+import {
+  faceBubble,
+  MAX_QQ_FACES,
+  parseFaceMarkers,
+  stripValidFaceMarkers,
+} from './qq-faces.mjs';
 import { rateWindow } from './rate-window.mjs';
+import { containsSticker } from './sticker-command.mjs';
 import { auditOutboundText, mdToPlain, splitForQQ } from './text-utils.mjs';
 
 export function parseChatKey(chatKey) {
@@ -12,31 +18,27 @@ export function parseChatKey(chatKey) {
 
 /**
  * Strips robotic redundant QQ quote-reply boxes (`reply_to_msg_id`):
- * - In 1-on-1 private chat (`private:*`), never quote-reply the latest 3 human bubbles;
- *   only keep `reply_to_msg_id` if explicitly reaching back 3+ human messages to an older topic.
- * - In group chat (`group:*`), omit `reply_to_msg_id` when the target speaker's message is still
- *   right at the bottom of the chat with zero other human speakers intervening after it.
+ * - In `private:*`, never quote-reply the latest 3 human bubbles; only keep `reply_to_msg_id`
+ *   when explicitly reaching back 3+ human messages to an older topic.
+ * - In `group:*`, strip `reply_to_msg_id` when replying uninterrupted to the speaker at the
+ *   bottom of the chat, and preserve it when another group member intervened in between.
  */
 export function resolveEffectiveReplyToMsgId(memory, chatKey, rawReplyToMsgId) {
   const clean = String(rawReplyToMsgId ?? '').trim();
   if (!clean) return null;
-  if (!memory || typeof memory.getRecentMessages !== 'function') {
-    return String(chatKey || '').startsWith('private:') ? null : clean;
-  }
+  const isPrivate = String(chatKey || '').startsWith('private:');
+  if (!memory || typeof memory.getRecentMessages !== 'function') return isPrivate ? null : clean;
   const recent = memory.getRecentMessages(chatKey, { limit: 8 });
   const idx = recent.findLastIndex((m) => m?.msgId != null && String(m.msgId) === clean);
-  if (String(chatKey || '').startsWith('private:')) {
+  if (isPrivate) {
     if (idx === -1) return null;
     const humanAfter = recent.slice(idx + 1).filter((m) => !m.isSelf).length;
     return humanAfter >= 3 ? clean : null;
   }
-  if (idx !== -1) {
-    const targetUser = String(recent[idx]?.userId ?? '');
-    const after = recent.slice(idx + 1).filter((m) => !m.isSelf);
-    const otherSpeakersAfter = after.filter((m) => String(m.userId ?? '') !== targetUser).length;
-    if (otherSpeakersAfter === 0 && after.length <= 1) return null;
-  }
-  return clean;
+  if (idx === -1) return clean;
+  const targetAuthor = String(recent[idx]?.userId ?? '');
+  const otherHumanSpokeAfter = recent.slice(idx + 1).some((m) => !m.isSelf && String(m.userId ?? '') !== targetAuthor);
+  return otherHumanSpokeAfter ? clean : null;
 }
 
 export function isUserDenied(config, userId) {
@@ -140,7 +142,7 @@ export class SafeOneBotHttpClient {
   }
 
   async call(action, params = {}, { timeoutMs = 10_000 } = {}) {
-    // Prefer active Reverse WS action RPC (Lagrange.OneBot / NapCat on macOS) when available!
+    // Prefer active Reverse WS action RPC (Lagrange.OneBot / NapCat / native-ntqq) when available!
     if (typeof this.wsActionCaller === 'function') {
       const wsRes = await this.wsActionCaller(action, params, { timeoutMs });
       if (wsRes && wsRes.handled) return wsRes.data;
@@ -219,12 +221,13 @@ export class SafeOneBotHttpClient {
 
   /**
    * Unified safe message sender:
-   * - Validates fail-closed whitelist
+   * - Validates fail-closed whitelist & speakGroups
    * - Enforces rate limits
    * - Strips Markdown -> QQ plain text
-   * - Audits outbound text against known secrets & local paths
-   * - Splits long lines without breaking UTF-16 emoji surrogate pairs
-   * - Supports optional quote-reply and @mention on first bubble
+   * - Validates/limits native QQ faces (MAX_QQ_FACES = 2) or strips when allowSystemFaces === false
+   * - Audits outbound text against known secrets & local paths (including joined text across faces/bubbles)
+   * - Splits long lines without breaking UTF-16 pairs or native QQ faces
+   * - Supports optional quote-reply, @mention, screenshot/sticker image, StickerStore meme, and SILK voice PTT
    */
   async sendMessages({
     chatKey,
@@ -232,6 +235,7 @@ export class SafeOneBotHttpClient {
     replyToMsgId = null,
     atUserId = null,
     imagePath = null,
+    isSticker = false,
     stickerItem = null,
     voiceItem = null,
     nowMs = Date.now(),
@@ -248,24 +252,47 @@ export class SafeOneBotHttpClient {
     const allowSystemFaces = this.config?.stickers?.allowSystemFaces !== false;
     const rawList = messages == null ? [] : (Array.isArray(messages) ? messages : [messages]);
     const cleanBubbles = [];
+    const secrets = [...this.knownSecrets];
+    const visibleTexts = [];
+    let remaining = MAX_QQ_FACES;
+
     for (const item of rawList) {
+      if (item != null && typeof item !== 'string') return { ok: false, error: 'Use text bubbles in messages.' };
       let plain = mdToPlain(String(item ?? ''));
-      if (!allowSystemFaces && (plain.includes('[表情') || /\[CQ:face/i.test(plain))) {
-        plain = plain.replace(/(?:\[表情[:：]\s*[^\]\s]{1,16}\s*\]|\[CQ:face,id=[^\]]*\])/gi, '').replace(/ {2,}/g, ' ').trim();
+      if (!allowSystemFaces && plain) {
+        plain = stripValidFaceMarkers(plain);
       }
       if (!plain) continue;
-      const audit = auditOutboundText(plain, [...this.knownSecrets]);
-      if (!audit.ok) {
-        return { ok: false, error: audit.reason, blockedBySecurity: true };
+      if (containsSticker(plain)) return { ok: false, error: 'Invalid sticker reference.' };
+      const plan = parseFaceMarkers(plain, remaining);
+      if (plan.error) return { ok: false, error: plan.error };
+      if (isSticker && plan.faces.length) return { ok: false, error: 'Choose either QQ faces or a sticker.' };
+      remaining -= plan.faces.length;
+      const fragments = [];
+      let start = 0;
+      for (const chunk of splitForQQ(plan.text, 3800)) {
+        const bubble = faceBubble(chunk, plan.faces, start);
+        cleanBubbles.push(bubble);
+        if (plan.faces.length) {
+          for (const seg of bubble.segments) if (seg.type === 'text') fragments.push(seg.data.text);
+        }
+        start += chunk.length;
       }
-      for (const chunk of splitForQQ(plain, 3800)) {
-        cleanBubbles.push(chunk);
+      const visible = plan.faces.length ? fragments.join('') : plain;
+      visibleTexts.push(visible);
+      for (const text of plan.faces.length ? [plain, ...fragments, visible] : [plain]) {
+        const audit = auditOutboundText(text, secrets);
+        if (!audit.ok) return { ok: false, error: audit.reason, blockedBySecurity: true };
       }
+    }
+    if (remaining < MAX_QQ_FACES && visibleTexts.length > 1) {
+      const audit = auditOutboundText(visibleTexts.join(''), secrets);
+      if (!audit.ok) return { ok: false, error: audit.reason, blockedBySecurity: true };
     }
 
     const cleanVoicePath = voiceItem?.path ? String(voiceItem.path).trim() : '';
     if (cleanVoicePath) {
-      const vAudit = auditOutboundText(String(voiceItem?.spokenText ?? ''), [...this.knownSecrets]);
+      const vAudit = auditOutboundText(String(voiceItem?.spokenText ?? ''), secrets);
       if (!vAudit.ok) {
         return { ok: false, error: vAudit.reason, blockedBySecurity: true };
       }
@@ -288,7 +315,7 @@ export class SafeOneBotHttpClient {
       }
 
       if (i > 0 && this.paceMs > 0) {
-        const delay = Math.min(1400, Math.max(300, Math.round(this.paceMs + cleanBubbles[i].length * 18)));
+        const delay = Math.min(1400, Math.max(300, Math.round(this.paceMs + cleanBubbles[i].content.length * 18)));
         await new Promise((r) => setTimeout(r, delay));
       }
 
@@ -300,9 +327,7 @@ export class SafeOneBotHttpClient {
         segments.push({ type: 'at', data: { qq: String(atUserId).trim() } });
         segments.push({ type: 'text', data: { text: ' ' } });
       }
-      const bubbleSegs = splitTextWithQqFaces(cleanBubbles[i], { allowFaces: allowSystemFaces });
-      if (bubbleSegs.length === 0) continue;
-      segments.push(...bubbleSegs);
+      segments.push(...cleanBubbles[i].segments);
 
       const payload = parsed.kind === 'group'
         ? { group_id: Number(parsed.id), message: segments }
@@ -322,8 +347,7 @@ export class SafeOneBotHttpClient {
       }
       this.sendTimestamps.push(Date.now());
       sentIds.push(data?.message_id != null ? String(data.message_id) : null);
-      const renderedText = bubbleSegs.map((s) => (s.type === 'face' ? `[表情:${qqFaceIdToName(s.data.id) || s.data.id}]` : s.data.text)).join('');
-      sentTexts.push(renderedText);
+      sentTexts.push(cleanBubbles[i].content);
     }
 
     let sentImage = false;
@@ -336,7 +360,19 @@ export class SafeOneBotHttpClient {
         await new Promise((r) => setTimeout(r, Math.min(600, this.paceMs)));
       }
       const fileUri = pathToFileURL(path.resolve(cleanImagePath)).href;
-      const imgSegments = [{ type: 'image', data: { file: fileUri, path: cleanImagePath } }];
+      const imgSegments = [];
+      if (isSticker && !cleanBubbles.length) {
+        if (String(replyToMsgId ?? '').trim()) imgSegments.push({ type: 'reply', data: { id: String(replyToMsgId).trim() } });
+        if (parsed.kind === 'group' && String(atUserId ?? '').trim()) imgSegments.push({ type: 'at', data: { qq: String(atUserId).trim() } });
+      }
+      imgSegments.push({
+        type: 'image',
+        data: {
+          file: fileUri,
+          path: cleanImagePath,
+          ...(isSticker ? { subType: 1, summary: '[动画表情]' } : {}),
+        },
+      });
       const imgPayload = parsed.kind === 'group'
         ? { group_id: Number(parsed.id), message: imgSegments }
         : { user_id: Number(parsed.id), message: imgSegments };
@@ -344,7 +380,7 @@ export class SafeOneBotHttpClient {
         const imgData = await this.call(action, imgPayload, { timeoutMs: 30_000 });
         this.sendTimestamps.push(Date.now());
         sentIds.push(imgData?.message_id != null ? String(imgData.message_id) : null);
-        sentTexts.push('[图片:桌面截图]');
+        sentTexts.push(isSticker ? '[表情包]' : '[图片:桌面截图]');
         sentImage = true;
       } catch (err) {
         return {
@@ -353,7 +389,7 @@ export class SafeOneBotHttpClient {
           sentIds,
           sentTexts,
           sentImage: false,
-          error: `Image send failed: ${err?.message ?? String(err)}`,
+          error: isSticker ? 'Sticker delivery unconfirmed. Check history before retrying.' : `Image send failed: ${err?.message ?? String(err)}`,
         };
       }
     }

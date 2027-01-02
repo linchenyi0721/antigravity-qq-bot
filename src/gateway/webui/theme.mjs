@@ -8,6 +8,7 @@
 //   - 8-frame animated chibi pink-haired guitarist & floating Star-Beat sprites
 
 import { pxCssUrl } from './pixel-art.mjs';
+import { collectionStyles } from '../collections-ui.mjs';
 
 export const BAND_COLORS = Object.freeze({
   popipa: '#FF6B9E',     // Poppin'Party Starlight Pink
@@ -26,6 +27,7 @@ export const TAB_BANDS = Object.freeze({
   qqlogin: BAND_COLORS.popipa,
   traces: BAND_COLORS.roselia,
   memory: BAND_COLORS.pasupare,
+  collections: BAND_COLORS.pasupare,
   persona: BAND_COLORS.afterglow,
   settings: BAND_COLORS.morfonica,
   simulator: BAND_COLORS.mygo,
@@ -175,6 +177,10 @@ export function renderStyles() {
   :root[data-skin="cyber-terminal"] { ${CYBER_TERMINAL_VARS}; }
   :root[data-skin="pixel-stage"] { ${PIXEL_STAGE_VARS}; }
   :root {
+    --panel: var(--card2);
+    --accent: var(--primary);
+    --teal: var(--good);
+    --rose: var(--bad);
     --px-crest: ${pxCssUrl('crest')};
     --px-lv999: ${pxCssUrl('badgeLv999')};
     --px-stage-badge: ${pxCssUrl('badgeStage')};
@@ -908,6 +914,13 @@ export function renderStyles() {
   @keyframes pip-pulse { 0%, 100% { filter: brightness(.85); } 50% { filter: brightness(1.22); } }
   @keyframes port-twinkle { 0%, 100% { opacity: .28; } 45% { opacity: var(--scene-opacity); } 75% { opacity: .45; } }
   @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+
+  ${collectionStyles}
+  #tab-collections dialog { background: var(--popover); color: var(--text); }
+  :root[data-skin="pixel-stage"] #tab-collections .shelf-tile,
+  :root[data-skin="cyber-terminal"] #tab-collections .shelf-tile,
+  :root[data-skin="pixel-stage"] #tab-collections dialog,
+  :root[data-skin="cyber-terminal"] #tab-collections dialog { border-radius: 0 !important; }
 
   @media (max-width: 980px) {
     .shell { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
